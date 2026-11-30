@@ -243,7 +243,7 @@ def attribute_closing_fills(
 
 
 # Σ own-entry gross of a shared close may differ from the exchange's realizedPnl by rounding only.
-SHARED_PNL_TOLERANCE_ABS = Decimal("0.01")
+SHARED_PNL_TOLERANCE_ABS = Decimal("0.0001")
 SHARED_PNL_TOLERANCE_REL = Decimal("0.001")
 
 

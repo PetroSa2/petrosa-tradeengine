@@ -143,12 +143,16 @@ def attribute_closing_fills(
     position: dict[str, Any],
     trades: list[dict[str, Any]],
     other_positions: list[dict[str, Any]],
+    closing_group: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the closure record for ``position`` from the symbol's trade history.
 
     ``other_positions`` are the other strategy positions the manager holds
     (open, or evicted in the same reconcile pass). Any of them on the same
-    symbol and side shares the closing fills, so attribution is refused.
+    symbol and side shares the closing fills, so attribution is refused, unless
+    every one of them is in ``closing_group`` (closed in the same pass): then the
+    whole exchange position on that side closed, and the fills are split pro rata
+    (:func:`attribute_shared_closing_fills`, #831).
     """
     candidates = closing_fill_candidates(position, trades)
     summaries = [_fill_summary(t) for t in candidates]
@@ -164,6 +168,21 @@ def attribute_closing_fills(
         and str(other.get("side", "")).upper() == side
     )
     if sharing:
+        closing_ids = {
+            str(member.get("strategy_position_id")) for member in closing_group or []
+        }
+        if (
+            closing_group
+            and spid is not None
+            and set(sharing) | {str(spid)} <= closing_ids
+        ):
+            group = [
+                member
+                for member in closing_group
+                if member.get("symbol") == symbol
+                and str(member.get("side", "")).upper() == side
+            ]
+            return attribute_shared_closing_fills(position, trades, group)
         return {
             "pnl_source": PNL_SOURCE_UNATTRIBUTED,
             "reason": "symbol_side_shared",
@@ -221,6 +240,116 @@ def attribute_closing_fills(
     }
 
 
+def attribute_shared_closing_fills(
+    position: dict[str, Any],
+    trades: list[dict[str, Any]],
+    group: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Split the fills that closed a shared exchange position pro rata by remaining quantity (#831).
+
+    ``group`` is every strategy position on the symbol and side, all closed in the same
+    pass, so the exchange position on that side is gone. The fills that closed it are the
+    closing-side fills since the group's earliest entry (the group's own entry orders
+    excluded). Only when they add up exactly to the group's remaining quantity is anything
+    booked: each position gets the fills' volume-weighted exit price, gross P&L from its own
+    entry price, and its quantity share of the commission. Anything else stays unattributed.
+    """
+    spid = str(position.get("strategy_position_id"))
+    side = str(position.get("side", "")).upper()
+    members = sorted(str(m.get("strategy_position_id")) for m in group)
+    opens = [position_open_ms(m) for m in group]
+    if any(o is None for o in opens):
+        return {
+            "pnl_source": PNL_SOURCE_UNATTRIBUTED,
+            "reason": "shared_entry_time_unknown",
+            "sharing_positions": members,
+        }
+    entry_orders = {
+        str(m.get("entry_order_id")) for m in group if m.get("entry_order_id")
+    }
+    earliest = {
+        "symbol": position.get("symbol"),
+        "side": side,
+        "entry_time": min(o for o in opens if o is not None),
+    }
+    candidates = [
+        t
+        for t in closing_fill_candidates(earliest, trades)
+        if str(t.get("orderId")) not in entry_orders
+    ]
+    summaries = [_fill_summary(t) for t in candidates]
+    group_remaining = sum((remaining_quantity(m) for m in group), Decimal("0"))
+    total_qty = sum((_dec(t["qty"]) or Decimal("0")) for t in candidates)
+    own_remaining = remaining_quantity(position)
+    entry_price = _dec(position.get("entry_price"))
+    if not candidates or total_qty != group_remaining or group_remaining <= 0:
+        return {
+            "pnl_source": PNL_SOURCE_UNATTRIBUTED,
+            "reason": "shared_quantity_mismatch",
+            "sharing_positions": members,
+            "group_remaining_quantity": str(group_remaining),
+            "closing_quantity": str(total_qty),
+            "candidate_fills": summaries,
+        }
+    if entry_price is None or entry_price <= 0 or own_remaining <= 0:
+        return {
+            "pnl_source": PNL_SOURCE_UNATTRIBUTED,
+            "reason": "shared_entry_unknown",
+            "sharing_positions": members,
+            "candidate_fills": summaries,
+        }
+
+    share = own_remaining / total_qty
+    exit_price = (
+        sum(
+            (
+                (_dec(t["price"]) or Decimal("0")) * (_dec(t["qty"]) or Decimal("0"))
+                for t in candidates
+            ),
+            Decimal("0"),
+        )
+        / total_qty
+    )
+    direction = Decimal("1") if side == "LONG" else Decimal("-1")
+    commission_by_asset: dict[str, Decimal] = {}
+    for trade in candidates:
+        amount = _dec(trade.get("commission"))
+        if amount is None:
+            continue
+        asset = str(trade.get("commissionAsset") or "UNKNOWN")
+        commission_by_asset[asset] = (
+            commission_by_asset.get(asset, Decimal("0")) + amount * share
+        )
+    exit_ms = max(_to_ms(t.get("time")) or 0 for t in candidates)
+    order_ids: list[str] = []
+    for trade in candidates:
+        order_id = str(trade.get("orderId"))
+        if order_id not in order_ids:
+            order_ids.append(order_id)
+    logger.info(
+        "SHARED_EXCHANGE_CLOSE_ALLOCATED %s/%s spid=%s share=%s exit_price=%s group=%s",
+        position.get("symbol"),
+        side,
+        spid,
+        share,
+        exit_price,
+        members,
+    )
+    return {
+        "pnl_source": PNL_SOURCE_EXCHANGE_FILLS,
+        # The stored external-close record keeps ``reason`` and ``sharing_positions``.
+        "reason": "pro_rata_shared",
+        "sharing_positions": [m for m in members if m != spid],
+        "exit_price": exit_price,
+        "exit_quantity": own_remaining,
+        "realized_pnl": (exit_price - entry_price) * own_remaining * direction,
+        "commission_by_asset": commission_by_asset,
+        "exit_time": datetime.fromtimestamp(exit_ms / 1000, tz=UTC),
+        "exit_order_ids": order_ids,
+        "fills": summaries,
+    }
+
+
 # (symbol, start_ms) -> the symbol's userTrades rows since start_ms.
 FillsFetcher = Callable[[str, int], Awaitable[list[dict[str, Any]]]]
 
@@ -230,6 +359,7 @@ async def fetch_closure(
     position: dict[str, Any],
     other_positions: list[dict[str, Any]],
     cache: dict[str, tuple[int, list[dict[str, Any]] | str]] | None = None,
+    closing_group: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Read the symbol's trades and attribute them: the one helper both reconcilers use.
 
@@ -266,7 +396,7 @@ async def fetch_closure(
             cache[symbol] = (open_ms, trades)
     if isinstance(trades, str):
         return missing_closure(trades)
-    return attribute_closing_fills(position, trades, other_positions)
+    return attribute_closing_fills(position, trades, other_positions, closing_group)
 
 
 def net_realized_pnl(

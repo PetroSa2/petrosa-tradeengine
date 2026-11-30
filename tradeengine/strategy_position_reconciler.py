@@ -300,7 +300,13 @@ class StrategyPositionReconciler:
             for pos in evictable:
                 spid = str(pos["strategy_position_id"])
                 closure = await fetch_closure(
-                    self._fills_fetcher, pos, open_positions, trades_cache
+                    self._fills_fetcher,
+                    pos,
+                    open_positions,
+                    trades_cache,
+                    # #831: positions sharing a symbol and side that all close in this
+                    # pass split the fills pro rata; a sibling still open keeps it refused.
+                    closing_group=evictable,
                 )
                 ok = await self._manager.evict_ghost_position(
                     strategy_position_id=spid,

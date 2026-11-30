@@ -547,9 +547,11 @@ class TestExternalCloseFills831:
         )
 
     @pytest.mark.asyncio
-    async def test_two_ghosts_on_one_symbol_side_are_unattributed_one_read(
+    async def test_two_ghosts_on_one_symbol_side_split_the_fills_pro_rata_one_read(
         self,
     ) -> None:
+        """#831: both positions sharing the symbol/side close in this pass, and the fills
+        add up to their remaining quantity, so each gets its share instead of no P&L."""
         older = _spos("g1", entry_time=datetime.now(UTC) - timedelta(hours=3))
         newer = _spos("g2", entry_time=datetime.now(UTC) - timedelta(hours=1))
         store = await _build_store()
@@ -566,9 +568,47 @@ class TestExternalCloseFills831:
         assert result["evicted"] == 2
         assert fetcher.await_count == 1
         assert fetcher.await_args.args[1] == int(older["entry_time"].timestamp() * 1000)
-        for call in mgr._update_strategy_position_closure.await_args_list:
-            row = call.args[1]
-            assert row["realized_pnl"] is None
+        rows = [
+            c.args[1] for c in mgr._update_strategy_position_closure.await_args_list
+        ]
+        assert len(rows) == 2
+        for row in rows:
             record = row["strategy_metadata"]["external_close"]
-            assert record["pnl_source"] == "unattributed"
-            assert record["reason"] == "symbol_side_shared"
+            assert record["pnl_source"] == "exchange_fills"
+            assert record["reason"] == "pro_rata_shared"
+            assert len(record["sharing_positions"]) == 1
+            # gross (51000 - 50000) * 0.01 = 10, minus half the 0.02 commission
+            assert float(row["realized_pnl"]) == pytest.approx(9.99, abs=1e-6)
+        # the two shares add up to the exchange's own realized P&L (20.0) minus commission
+        assert sum(float(r["realized_pnl"]) for r in rows) == pytest.approx(
+            19.98, abs=1e-6
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_sibling_still_open_keeps_the_shared_close_unattributed(
+        self,
+    ) -> None:
+        """#831: a position on the same symbol/side that is not closing in this pass (too
+        young to evict) means the fills can't be split: no P&L is booked."""
+        older = _spos("g1", entry_time=datetime.now(UTC) - timedelta(hours=3))
+        young = _spos("g2", entry_time=datetime.now(UTC) - timedelta(seconds=5))
+        store = await _build_store()
+        mgr = _manager_with(older, young)
+        mgr._update_strategy_position_closure = AsyncMock(return_value=None)
+        fetcher = AsyncMock(
+            return_value=[
+                _sell_fill(
+                    1, "0.02", "51000", "20.0", datetime.now(UTC) - timedelta(minutes=1)
+                )
+            ]
+        )
+        recon = StrategyPositionReconciler(mgr, store, fills_fetcher=fetcher)
+
+        result = await recon.reconcile_once()
+
+        assert result["evicted"] == 1
+        (call,) = mgr._update_strategy_position_closure.await_args_list
+        record = call.args[1]["strategy_metadata"]["external_close"]
+        assert call.args[1]["realized_pnl"] is None
+        assert record["pnl_source"] == "unattributed"
+        assert record["reason"] == "symbol_side_shared"

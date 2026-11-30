@@ -404,9 +404,11 @@ class OpenRowReconciler:
     async def _closures(self, plan: RowPlan) -> dict[str, dict[str, Any]]:
         """#831: the closing-fills closure for every row this plan takes off.
 
-        Each row is matched on its own (entry time, the quantity taken off). Every other
-        open row on the same (symbol, side) shares the fills, so attribution is refused
-        whenever one exists: no P&L is split by guesswork.
+        Each row is matched on its own (entry time, the quantity taken off). Another open row
+        on the same (symbol, side) shares the fills, so attribution is refused, unless the
+        exchange is flat on that side and the plan closes every row there in full: then the
+        fills are split pro rata under te#862's guards (concurrency, exact quantity, the
+        exchange's own realizedPnl), petrosa-tradeengine#863.
         """
         records = getattr(self._pm, "position_records", {}) or {}
         same_side = [
@@ -422,19 +424,31 @@ class OpenRowReconciler:
         ]
         cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
         closures: dict[str, dict[str, Any]] = {}
+        rows: list[dict[str, Any]] = []
         for action in plan.actions:
             record = records.get(action.position_id) or {}
-            row = {
-                "strategy_position_id": action.position_id,
-                "symbol": plan.symbol,
-                "side": plan.side,
-                "entry_time": record.get("entry_time"),
-                "entry_quantity": action.quantity,
-                "exit_quantity": 0,
-                "entry_order_id": record.get("entry_order_id")
-                or record.get("order_id"),
-            }
-            closures[action.position_id] = await fetch_closure(
-                self._fills_fetcher, row, same_side, cache
+            rows.append(
+                {
+                    "strategy_position_id": action.position_id,
+                    "symbol": plan.symbol,
+                    "side": plan.side,
+                    "entry_time": record.get("entry_time"),
+                    "entry_quantity": action.quantity,
+                    "exit_quantity": 0,
+                    "entry_price": record.get("entry_price") or record.get("avg_price"),
+                    "entry_order_id": record.get("entry_order_id")
+                    or record.get("order_id"),
+                }
+            )
+        # Only a fully flat side closed in full is a shared close the fills can be split for.
+        closing_group = (
+            rows
+            if plan.exchange_quantity == 0
+            and all(action.action == "close" for action in plan.actions)
+            else None
+        )
+        for row in rows:
+            closures[str(row["strategy_position_id"])] = await fetch_closure(
+                self._fills_fetcher, row, same_side, cache, closing_group=closing_group
             )
         return closures

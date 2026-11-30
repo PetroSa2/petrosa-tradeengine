@@ -99,19 +99,56 @@ async def test_single_row_books_the_closing_fills() -> None:
 
 
 @pytest.mark.asyncio
-async def test_two_rows_on_one_side_stay_unknown_with_a_named_reason() -> None:
+async def test_two_rows_closed_on_a_flat_side_split_the_fills_pro_rata() -> None:
+    """petrosa-tradeengine#863: the side is flat and the plan closes both rows in full, the
+    fills add up and their realizedPnl (0.5) equals (275 - 270) * 0.10, so each row books its
+    share instead of no P&L."""
     pm = _manager([_row("a", 0.05), _row("b", 0.05, ENTRY + timedelta(minutes=5))])
     fetcher = AsyncMock(return_value=[_fill(1, "0.10", "275.0")])
-    before = _count("unattributed", "symbol_side_shared")
+    before = _count("exchange_fills", "pro_rata_shared")
 
     await _reconciler(pm, fetcher).reconcile(_flat())
 
     assert fetcher.await_count == 1  # one read per symbol per pass
     closes = [c.kwargs for c in pm.record_position_close.await_args_list]
     assert [c["position_id"] for c in closes] == ["a", "b"]
+    assert all(c["pnl_unknown"] is False for c in closes)
+    assert all(c["exit_price"] == 275.0 for c in closes)
+    assert _count("exchange_fills", "pro_rata_shared") == before + 2
+
+
+@pytest.mark.asyncio
+async def test_two_rows_whose_split_disagrees_with_the_exchange_stay_unknown() -> None:
+    """The exchange realized 5.0, the rows' own entries imply 0.5: nothing is booked."""
+    pm = _manager([_row("a", 0.05), _row("b", 0.05, ENTRY + timedelta(minutes=5))])
+    fetcher = AsyncMock(
+        return_value=[{**_fill(1, "0.10", "275.0"), "realizedPnl": "5.0"}]
+    )
+    before = _count("unattributed", "shared_pnl_mismatch")
+
+    await _reconciler(pm, fetcher).reconcile(_flat())
+
+    closes = [c.kwargs for c in pm.record_position_close.await_args_list]
     assert all(c["pnl_unknown"] is True for c in closes)
     assert all(c["exit_price"] == 268.0 for c in closes)  # mark price, as before
-    assert _count("unattributed", "symbol_side_shared") == before + 2
+    assert _count("unattributed", "shared_pnl_mismatch") == before + 2
+
+
+@pytest.mark.asyncio
+async def test_a_partial_reduce_on_a_held_side_keeps_shared_closes_unattributed() -> (
+    None
+):
+    """Only a flat side closed in full is split; a held side keeps the refusal."""
+    pm = _manager([_row("a", 0.05), _row("b", 0.05, ENTRY + timedelta(minutes=5))])
+    fetcher = AsyncMock(return_value=[_fill(1, "0.05", "275.0")])
+    held = {("BCHUSDT", "LONG"): {"positionAmt": "0.05", "markPrice": "268.0"}}
+    before = _count("unattributed", "symbol_side_shared")
+
+    await _reconciler(pm, fetcher).reconcile(held)
+
+    closes = [c.kwargs for c in pm.record_position_close.await_args_list]
+    assert closes and all(c["pnl_unknown"] is True for c in closes)
+    assert _count("unattributed", "symbol_side_shared") >= before + 1
 
 
 @pytest.mark.asyncio
@@ -174,3 +211,43 @@ async def test_bnb_commission_is_not_netted_as_usdt() -> None:
     assert data["fee_status"] == "unknown"  # the BNB fee is not converted
     assert data["fee_asset"] == "BNB"
     assert data["final_commission"] == 0.0  # nothing subtracted as if it were USDT
+
+
+@pytest.mark.asyncio
+async def test_real_position_manager_books_every_member_of_a_shared_close() -> None:
+    """Review of #864: members share the exit order; each must still be booked."""
+    pm = PositionManager()
+    pm.position_records = {
+        "a": _row("a", 0.05),
+        "b": _row("b", 0.05, ENTRY + timedelta(minutes=5)),
+    }
+    pm.publish_unattributed_exchange_close = AsyncMock()  # type: ignore[method-assign]
+    fetcher = AsyncMock(return_value=[_fill(1, "0.10", "275.0")])
+
+    with patch(
+        "tradeengine.position_manager.position_client.update_position",
+        new=AsyncMock(return_value=MagicMock(ok=True)),
+    ) as update:
+        plans = await _reconciler(pm, fetcher).reconcile(_flat())
+
+    assert plans[0]["applied"] is True
+    booked = [call.args[1] for call in update.await_args_list]
+    closed = [d for d in booked if d.get("status") == "closed"]
+    assert len(closed) == 2  # not one of two
+    for data in closed:
+        assert data["pnl_unknown"] is False
+        assert data["exit_price"] == 275.0
+        assert data["pnl"] == pytest.approx(0.25)  # (275 - 270) * 0.05 each
+        assert data["final_commission"] == pytest.approx(0.007)  # half the 0.014
+
+
+@pytest.mark.asyncio
+async def test_a_young_sibling_keeps_the_shared_close_unattributed() -> None:
+    """A row inside the grace period is open on the pair but not in the plan."""
+    pm = _manager([_row("a", 0.05), _row("b", 0.05, NOW - timedelta(seconds=10))])
+    fetcher = AsyncMock(return_value=[_fill(1, "0.10", "275.0")])
+
+    await _reconciler(pm, fetcher).reconcile(_flat())
+
+    closes = [c.kwargs for c in pm.record_position_close.await_args_list]
+    assert closes and all(c["pnl_unknown"] is True for c in closes)

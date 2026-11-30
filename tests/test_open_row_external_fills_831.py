@@ -211,3 +211,43 @@ async def test_bnb_commission_is_not_netted_as_usdt() -> None:
     assert data["fee_status"] == "unknown"  # the BNB fee is not converted
     assert data["fee_asset"] == "BNB"
     assert data["final_commission"] == 0.0  # nothing subtracted as if it were USDT
+
+
+@pytest.mark.asyncio
+async def test_real_position_manager_books_every_member_of_a_shared_close() -> None:
+    """Review of #864: members share the exit order; each must still be booked."""
+    pm = PositionManager()
+    pm.position_records = {
+        "a": _row("a", 0.05),
+        "b": _row("b", 0.05, ENTRY + timedelta(minutes=5)),
+    }
+    pm.publish_unattributed_exchange_close = AsyncMock()  # type: ignore[method-assign]
+    fetcher = AsyncMock(return_value=[_fill(1, "0.10", "275.0")])
+
+    with patch(
+        "tradeengine.position_manager.position_client.update_position",
+        new=AsyncMock(return_value=MagicMock(ok=True)),
+    ) as update:
+        plans = await _reconciler(pm, fetcher).reconcile(_flat())
+
+    assert plans[0]["applied"] is True
+    booked = [call.args[1] for call in update.await_args_list]
+    closed = [d for d in booked if d.get("status") == "closed"]
+    assert len(closed) == 2  # not one of two
+    for data in closed:
+        assert data["pnl_unknown"] is False
+        assert data["exit_price"] == 275.0
+        assert data["pnl"] == pytest.approx(0.25)  # (275 - 270) * 0.05 each
+        assert data["final_commission"] == pytest.approx(0.007)  # half the 0.014
+
+
+@pytest.mark.asyncio
+async def test_a_young_sibling_keeps_the_shared_close_unattributed() -> None:
+    """A row inside the grace period is open on the pair but not in the plan."""
+    pm = _manager([_row("a", 0.05), _row("b", 0.05, NOW - timedelta(seconds=10))])
+    fetcher = AsyncMock(return_value=[_fill(1, "0.10", "275.0")])
+
+    await _reconciler(pm, fetcher).reconcile(_flat())
+
+    closes = [c.kwargs for c in pm.record_position_close.await_args_list]
+    assert closes and all(c["pnl_unknown"] is True for c in closes)

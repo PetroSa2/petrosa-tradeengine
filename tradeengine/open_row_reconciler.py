@@ -326,6 +326,11 @@ class OpenRowReconciler:
                     trade_id = ",".join(
                         str(fill.get("trade_id")) for fill in closure.get("fills", [])
                     )
+                    if closure.get("reason") == "pro_rata_shared":
+                        # Every member shares the exit order and carries no fills, so give
+                        # each its own fill key, or record_position_close drops all but the
+                        # first as a duplicate (review of #864).
+                        trade_id = f"pro_rata:{action.position_id}:{','.join(map(str, order_ids))}"
                     by_asset = closure.get("commission_by_asset") or {}
                     # Only a quote-asset (USDT) commission is netted. A BNB-paid or
                     # mixed-asset fee is not converted: commission stays None, so the
@@ -435,7 +440,9 @@ class OpenRowReconciler:
                     "entry_time": record.get("entry_time"),
                     "entry_quantity": action.quantity,
                     "exit_quantity": 0,
-                    "entry_price": record.get("entry_price") or record.get("avg_price"),
+                    # The same lookup record_position_close books from (key presence), so
+                    # the price the split is checked on is the price it is booked from.
+                    "entry_price": record.get("entry_price", record.get("avg_price")),
                     "entry_order_id": record.get("entry_order_id")
                     or record.get("order_id"),
                 }

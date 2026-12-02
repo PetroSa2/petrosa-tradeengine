@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -25,7 +26,7 @@ except ImportError:
 
 
 from petrosa_contracts import Signal
-from prometheus_client import Counter
+from prometheus_client import Counter, Histogram
 
 from shared.config import settings
 from tradeengine.defaults import DEFAULT_TRADING_PARAMETERS
@@ -43,6 +44,38 @@ messages_processed = Counter(
     ["status"],
 )
 nats_errors = Counter("tradeengine_nats_errors_total", "Total NATS errors", ["type"])
+nats_message_size_bytes = Histogram(
+    "tradeengine_nats_message_size_bytes",
+    "NATS message size in bytes",
+    ["environment", "service", "nats_subject_family"],
+    buckets=[0, 128, 512, 2048, 8192, 32768, 131072, 524288, 2097152],
+)
+nats_consumer_latency_seconds = Histogram(
+    "tradeengine_nats_consumer_latency_seconds",
+    "NATS message consumer processing latency in seconds",
+    ["environment", "service", "nats_subject_family"],
+    buckets=[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0],
+)
+
+
+def _nats_subject_family(subject: str) -> str:
+    if subject.startswith("cio.position."):
+        return "cio.position"
+    if subject.startswith("cio.heartbeat"):
+        return "cio.heartbeat"
+    if subject.startswith("signals.trading."):
+        return "signals.trading"
+    return "other"
+
+
+def _observe_nats_message_metrics(subject: str, size: int, started: float) -> None:
+    labels = {
+        "environment": settings.environment,
+        "service": "tradeengine",
+        "nats_subject_family": _nats_subject_family(subject),
+    }
+    nats_message_size_bytes.labels(**labels).observe(size)
+    nats_consumer_latency_seconds.labels(**labels).observe(time.perf_counter() - started)
 
 
 class SignalConsumer:
@@ -225,8 +258,11 @@ class SignalConsumer:
 
     async def _message_handler(self, msg: Any) -> None:
         """Handle incoming NATS messages with trace context extraction"""
+        started = time.perf_counter()
+        subject = msg.subject if msg else ""
+        size = len(msg.data) if msg and msg.data else 0
         # CRITICAL: Log at the very start to see if handler is called at all
-        logger.debug("HANDLER CALLED | Subject: %s", msg.subject if msg else "None")
+        logger.debug("HANDLER CALLED | Subject: %s", subject or "None")
         try:
             logger.info(
                 "📨 NATS MESSAGE RECEIVED | Subject: %s | Size: %d bytes",
@@ -546,6 +582,8 @@ class SignalConsumer:
                     logger.info("📤 NATS ERROR RESPONSE SENT to %s", msg.reply)
                 except (TimeoutError, Exception):
                     pass  # Don't block on error ACK
+        finally:
+            _observe_nats_message_metrics(subject, size, started)
 
     async def _position_lifecycle_handler(self, msg: Any) -> None:
         """Handle a CIO in-position governance command (petrosa_k8s#1130).
@@ -560,7 +598,9 @@ class SignalConsumer:
         `strategy_id` field of its own, so `strategy_id` is taken from the
         subject exclusively, never from the payload.
         """
+        started = time.perf_counter()
         subject = msg.subject if msg else ""
+        size = len(msg.data) if msg and msg.data else 0
         logger.info(
             "📨 CIO POSITION LIFECYCLE MESSAGE | Subject: %s | Size: %d bytes",
             subject,
@@ -615,6 +655,8 @@ class SignalConsumer:
                 exc_info=True,
             )
             nats_errors.labels(type="position_lifecycle").inc()
+        finally:
+            _observe_nats_message_metrics(subject, size, started)
 
     async def stop_consuming(self) -> None:
         """Stop the consumer"""

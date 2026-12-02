@@ -17,7 +17,12 @@ _RECENT_TS = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
 from petrosa_contracts import Signal  # noqa: E402
 
 from contracts.order import TradeOrder  # noqa: E402
-from tradeengine.consumer import SignalConsumer  # noqa: E402
+from tradeengine.consumer import (  # noqa: E402
+    SignalConsumer,
+    _nats_subject_family,
+    nats_consumer_latency_seconds,
+    nats_message_size_bytes,
+)
 
 
 @pytest.fixture
@@ -67,6 +72,46 @@ async def test_consumer_initialization(consumer: SignalConsumer) -> None:
     assert hasattr(consumer, "dispatcher")
     assert hasattr(consumer, "initialize")
     assert hasattr(consumer, "start_consuming")
+
+
+def test_nats_subject_family_is_bounded() -> None:
+    assert _nats_subject_family("signals.trading.rsi_reversal") == "signals.trading"
+    assert _nats_subject_family("cio.position.exit_now.strategy-a") == "cio.position"
+    assert _nats_subject_family("cio.heartbeat") == "cio.heartbeat"
+    assert _nats_subject_family("secret.subject.with.user-data") == "other"
+
+
+def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
+    assert nats_message_size_bytes._upper_bounds == [
+        0,
+        128,
+        512,
+        2048,
+        8192,
+        32768,
+        131072,
+        524288,
+        2097152,
+        float("inf"),
+    ]
+    assert nats_consumer_latency_seconds._upper_bounds == [
+        0.001,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        5.0,
+        float("inf"),
+    ]
+    assert nats_message_size_bytes._labelnames == (
+        "environment",
+        "service",
+        "nats_subject_family",
+    )
 
 
 @pytest.mark.asyncio

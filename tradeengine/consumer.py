@@ -511,7 +511,7 @@ class SignalConsumer:
             messages_processed.labels(status="error").inc()
             nats_errors.labels(type="processing").inc()
 
-        except BaseException as e:
+        except Exception as e:
             logger.debug("HANDLER EXCEPTION: %s", e)
             logger.warning(
                 "EXECUTE DROPPED | subject=%s strategy=%s symbol=%s decision_id=%s "
@@ -587,15 +587,11 @@ class SignalConsumer:
             )
             decision_payload = {}
 
-            if not self.dispatcher:
-                logger.error(
-                    "cio_position_handler.no_dispatcher action=%s strategy_id=%s — "
-                    "cannot execute; message dropped",
-                    action,
-                    strategy_id,
-                )
-                return
+        if not self.dispatcher:
+            logger.error("cio_position_handler.no_dispatcher — message dropped")
+            return
 
+        try:
             result = await self.dispatcher.handle_cio_position_lifecycle_action(
                 action=action,
                 strategy_id=strategy_id,

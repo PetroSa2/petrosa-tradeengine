@@ -1,3 +1,4 @@
+import logging
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -5,6 +6,8 @@ from typing import Any
 from prometheus_client import Histogram
 
 from shared.config import settings
+
+logger = logging.getLogger(__name__)
 
 nats_message_size_bytes = Histogram(
     "petrosa_nats_message_size_bytes",
@@ -35,9 +38,12 @@ def instrument_nats_callback(callback: Callable[[Any], Awaitable[None]]) -> Any:
                 if subject.startswith("qa.")
                 else "production",
             }
-            nats_message_size_bytes.labels(**labels).observe(size)
-            nats_consumer_latency_seconds.labels(**labels).observe(
-                time.perf_counter() - started
-            )
+            try:
+                nats_message_size_bytes.labels(**labels).observe(size)
+                nats_consumer_latency_seconds.labels(**labels).observe(
+                    time.perf_counter() - started
+                )
+            except Exception:
+                logger.exception("Unable to record NATS callback metrics")
 
     return wrapped

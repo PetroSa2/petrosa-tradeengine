@@ -75,28 +75,46 @@ async def test_consumer_initialization(consumer: SignalConsumer) -> None:
 
 
 def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
-    assert nats_message_size_bytes._upper_bounds == [
-        256,
-        1024,
-        4096,
-        16384,
-        65536,
-        262144,
-        1048576,
-        float("inf"),
+    labels = {
+        "environment": "qa",
+        "service": "petrosa-tradeengine",
+        "nats_subject_family": "qa",
+    }
+    nats_message_size_bytes.labels(**labels).observe(1)
+    nats_consumer_latency_seconds.labels(**labels).observe(0.001)
+    families = {family.name: family for family in REGISTRY.collect()}
+    size_bounds = [
+        sample.labels["le"]
+        for sample in families["petrosa_nats_message_size_bytes"].samples
+        if sample.name.endswith("_bucket")
     ]
-    assert nats_consumer_latency_seconds._upper_bounds == [
-        0.005,
-        0.01,
-        0.025,
-        0.05,
-        0.1,
-        0.25,
-        0.5,
-        1.0,
-        2.5,
-        5.0,
-        float("inf"),
+    latency_bounds = [
+        sample.labels["le"]
+        for sample in families["petrosa_nats_consumer_latency_seconds"].samples
+        if sample.name.endswith("_bucket")
+    ]
+    assert size_bounds == [
+        "256.0",
+        "1024.0",
+        "4096.0",
+        "16384.0",
+        "65536.0",
+        "262144.0",
+        "1.048576e+06",
+        "+Inf",
+    ]
+    assert latency_bounds == [
+        "0.005",
+        "0.01",
+        "0.025",
+        "0.05",
+        "0.1",
+        "0.25",
+        "0.5",
+        "1.0",
+        "2.5",
+        "5.0",
+        "+Inf",
     ]
     assert nats_message_size_bytes._labelnames == (
         "environment",
@@ -108,18 +126,43 @@ def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
 def test_nats_histograms_export_through_prometheus_registry() -> None:
     labels = {
         "environment": "qa",
-        "service": "tradeengine",
+        "service": "petrosa-tradeengine",
         "nats_subject_family": "qa",
     }
+    before_size = next(
+        s.value
+        for s in REGISTRY.collect()
+        for s in s.samples
+        if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
+    )
+    before_latency = next(
+        s.value
+        for s in REGISTRY.collect()
+        for s in s.samples
+        if s.name == "petrosa_nats_consumer_latency_seconds_count"
+        and s.labels == labels
+    )
     nats_message_size_bytes.labels(**labels).observe(1024)
     nats_consumer_latency_seconds.labels(**labels).observe(0.25)
 
     families = {family.name: family for family in REGISTRY.collect()}
     size_samples = families["petrosa_nats_message_size_bytes"].samples
     latency_samples = families["petrosa_nats_consumer_latency_seconds"].samples
-    assert any(sample.labels == labels and sample.value > 0 for sample in size_samples)
-    assert any(
-        sample.labels == labels and sample.value > 0 for sample in latency_samples
+    assert (
+        next(
+            sample.value
+            for sample in size_samples
+            if sample.name.endswith("_count") and sample.labels == labels
+        )
+        == before_size + 1
+    )
+    assert (
+        next(
+            sample.value
+            for sample in latency_samples
+            if sample.name.endswith("_count") and sample.labels == labels
+        )
+        == before_latency + 1
     )
 
 

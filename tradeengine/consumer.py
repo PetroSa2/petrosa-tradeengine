@@ -116,7 +116,7 @@ class SignalConsumer:
                 await self.dispatcher.initialize()
 
             return True
-        except Exception as e:  # noqa: B025
+        except Exception as e:
             logger.error("Failed to initialize NATS consumer: %s", str(e))
             nats_errors.labels(type="initialization").inc()
             return False
@@ -216,7 +216,7 @@ class SignalConsumer:
 
             logger.info("NATS consumer loop exited (self.running=False)")
 
-        except Exception as e:  # noqa: B025
+        except Exception as e:
             logger.error("❌ NATS CONSUMER ERROR | Error: %s", str(e), exc_info=True)
             nats_errors.labels(type="consumer_loop").inc()
         finally:
@@ -581,7 +581,7 @@ class SignalConsumer:
             decision_payload = json.loads(msg.data.decode())
             if not isinstance(decision_payload, dict):
                 decision_payload = {}
-        except BaseException as e:
+        except Exception as e:
             logger.error(
                 "cio_position_handler.parse_error subject=%s error=%s", subject, e
             )

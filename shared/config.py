@@ -13,9 +13,9 @@ class Settings(BaseSettings):
 
     # Environment
     deployment_tier: Literal["production", "qa"] = Field(
-        default="qa", validation_alias="DEPLOYMENT_TIER"
+        validation_alias="DEPLOYMENT_TIER"
     )
-    environment: str = "qa"
+    environment: str = "development"
     debug: bool = False
     log_level: str = "INFO"
     te_position_persist_failure_threshold: int = Field(

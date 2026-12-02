@@ -75,7 +75,9 @@ def _observe_nats_message_metrics(subject: str, size: int, started: float) -> No
         "nats_subject_family": _nats_subject_family(subject),
     }
     nats_message_size_bytes.labels(**labels).observe(size)
-    nats_consumer_latency_seconds.labels(**labels).observe(time.perf_counter() - started)
+    nats_consumer_latency_seconds.labels(**labels).observe(
+        time.perf_counter() - started
+    )
 
 
 class SignalConsumer:

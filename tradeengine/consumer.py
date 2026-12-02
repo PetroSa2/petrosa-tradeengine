@@ -45,27 +45,21 @@ messages_processed = Counter(
 )
 nats_errors = Counter("tradeengine_nats_errors_total", "Total NATS errors", ["type"])
 nats_message_size_bytes = Histogram(
-    "tradeengine_nats_message_size_bytes",
+    "petrosa_nats_message_size_bytes",
     "NATS message size in bytes",
     ["environment", "service", "nats_subject_family"],
-    buckets=[0, 128, 512, 2048, 8192, 32768, 131072, 524288, 2097152],
+    buckets=[256, 1024, 4096, 16384, 65536, 262144, 1048576],
 )
 nats_consumer_latency_seconds = Histogram(
-    "tradeengine_nats_consumer_latency_seconds",
+    "petrosa_nats_consumer_latency_seconds",
     "NATS message consumer processing latency in seconds",
     ["environment", "service", "nats_subject_family"],
-    buckets=[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
 )
 
 
 def _nats_subject_family(subject: str) -> str:
-    if subject.startswith("cio.position."):
-        return "cio.position"
-    if subject.startswith("cio.heartbeat"):
-        return "cio.heartbeat"
-    if subject.startswith("signals.trading."):
-        return "signals.trading"
-    return "other"
+    return "qa" if subject.startswith("qa.") else "production"
 
 
 def _observe_nats_message_metrics(subject: str, size: int, started: float) -> None:

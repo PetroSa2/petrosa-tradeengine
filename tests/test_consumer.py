@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from prometheus_client import REGISTRY
 
 from shared.constants import UTC
 
@@ -75,27 +76,23 @@ async def test_consumer_initialization(consumer: SignalConsumer) -> None:
 
 
 def test_nats_subject_family_is_bounded() -> None:
-    assert _nats_subject_family("signals.trading.rsi_reversal") == "signals.trading"
-    assert _nats_subject_family("cio.position.exit_now.strategy-a") == "cio.position"
-    assert _nats_subject_family("cio.heartbeat") == "cio.heartbeat"
-    assert _nats_subject_family("secret.subject.with.user-data") == "other"
+    assert _nats_subject_family("qa.signals.trading.rsi_reversal") == "qa"
+    assert _nats_subject_family("signals.trading.rsi_reversal") == "production"
+    assert _nats_subject_family("cio.position.exit_now.strategy-a") == "production"
 
 
 def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
     assert nats_message_size_bytes._upper_bounds == [
-        0,
-        128,
-        512,
-        2048,
-        8192,
-        32768,
-        131072,
-        524288,
-        2097152,
+        256,
+        1024,
+        4096,
+        16384,
+        65536,
+        262144,
+        1048576,
         float("inf"),
     ]
     assert nats_consumer_latency_seconds._upper_bounds == [
-        0.001,
         0.005,
         0.01,
         0.025,
@@ -104,6 +101,7 @@ def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
         0.25,
         0.5,
         1.0,
+        2.5,
         5.0,
         float("inf"),
     ]
@@ -111,6 +109,24 @@ def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
         "environment",
         "service",
         "nats_subject_family",
+    )
+
+
+def test_nats_histograms_export_through_prometheus_registry() -> None:
+    labels = {
+        "environment": "qa",
+        "service": "tradeengine",
+        "nats_subject_family": "qa",
+    }
+    nats_message_size_bytes.labels(**labels).observe(1024)
+    nats_consumer_latency_seconds.labels(**labels).observe(0.25)
+
+    families = {family.name: family for family in REGISTRY.collect()}
+    size_samples = families["petrosa_nats_message_size_bytes"].samples
+    latency_samples = families["petrosa_nats_consumer_latency_seconds"].samples
+    assert any(sample.labels == labels and sample.value > 0 for sample in size_samples)
+    assert any(
+        sample.labels == labels and sample.value > 0 for sample in latency_samples
     )
 
 

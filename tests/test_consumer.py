@@ -74,6 +74,46 @@ async def test_consumer_initialization(consumer: SignalConsumer) -> None:
     assert hasattr(consumer, "start_consuming")
 
 
+@pytest.mark.asyncio
+async def test_all_nats_handlers_record_through_wrapper() -> None:
+    from tradeengine.nats_metrics import instrument_nats_callback
+
+    async def handler(msg: MagicMock) -> None:
+        if msg.subject == "qa.fail":
+            raise RuntimeError("expected")
+
+    labels = {
+        "environment": "qa",
+        "service": "petrosa-tradeengine",
+        "nats_subject_family": "production",
+    }
+    before = next(
+        (
+            s.value
+            for f in REGISTRY.collect()
+            for s in f.samples
+            if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
+        ),
+        0,
+    )
+    wrapped = instrument_nats_callback(handler)
+    for subject in (
+        "signals.trading.x",
+        "cio.position.exit_now.strategy",
+        "cio.heartbeat",
+    ):
+        await wrapped(MagicMock(subject=subject, data=b"payload"))
+    with pytest.raises(RuntimeError):
+        await wrapped(MagicMock(subject="qa.fail", data=b"payload"))
+    after = next(
+        s.value
+        for f in REGISTRY.collect()
+        for s in f.samples
+        if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
+    )
+    assert after == before + 3
+
+
 def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
     labels = {
         "environment": "qa",
@@ -87,11 +127,13 @@ def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
         sample.labels["le"]
         for sample in families["petrosa_nats_message_size_bytes"].samples
         if sample.name.endswith("_bucket")
+        and all(sample.labels.get(key) == labels[key] for key in labels)
     ]
     latency_bounds = [
         sample.labels["le"]
         for sample in families["petrosa_nats_consumer_latency_seconds"].samples
         if sample.name.endswith("_bucket")
+        and all(sample.labels.get(key) == labels[key] for key in labels)
     ]
     assert size_bounds == [
         "256.0",

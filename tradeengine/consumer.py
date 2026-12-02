@@ -588,7 +588,12 @@ class SignalConsumer:
             decision_payload = {}
 
         if not self.dispatcher:
-            logger.error("cio_position_handler.no_dispatcher — message dropped")
+            logger.error(
+                "cio_position_handler.no_dispatcher action=%s strategy_id=%s — "
+                "cannot execute; message dropped",
+                action,
+                strategy_id,
+            )
             return
 
         try:
@@ -606,8 +611,8 @@ class SignalConsumer:
         except Exception as e:
             logger.error(
                 "cio_position_handler.failed action=%s strategy_id=%s error=%s",
-                locals().get("action", "unknown"),
-                locals().get("strategy_id", "unknown"),
+                action,
+                strategy_id,
                 e,
                 exc_info=True,
             )

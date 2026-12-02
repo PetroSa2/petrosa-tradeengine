@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -26,11 +25,12 @@ except ImportError:
 
 
 from petrosa_contracts import Signal
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter
 
 from shared.config import settings
 from tradeengine.defaults import DEFAULT_TRADING_PARAMETERS
 from tradeengine.dispatcher import Dispatcher
+from tradeengine.nats_metrics import instrument_nats_callback
 
 logger = logging.getLogger(__name__)
 
@@ -44,34 +44,6 @@ messages_processed = Counter(
     ["status"],
 )
 nats_errors = Counter("tradeengine_nats_errors_total", "Total NATS errors", ["type"])
-nats_message_size_bytes = Histogram(
-    "petrosa_nats_message_size_bytes",
-    "NATS message size in bytes",
-    ["environment", "service", "nats_subject_family"],
-    buckets=[256, 1024, 4096, 16384, 65536, 262144, 1048576],
-)
-nats_consumer_latency_seconds = Histogram(
-    "petrosa_nats_consumer_latency_seconds",
-    "NATS message consumer processing latency in seconds",
-    ["environment", "service", "nats_subject_family"],
-    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
-)
-
-
-def _nats_subject_family(subject: str) -> str:
-    return "qa" if subject.startswith("qa.") else "production"
-
-
-def _observe_nats_message_metrics(subject: str, size: int, started: float) -> None:
-    labels = {
-        "environment": settings.environment,
-        "service": "tradeengine",
-        "nats_subject_family": _nats_subject_family(subject),
-    }
-    nats_message_size_bytes.labels(**labels).observe(size)
-    nats_consumer_latency_seconds.labels(**labels).observe(
-        time.perf_counter() - started
-    )
 
 
 class SignalConsumer:
@@ -144,7 +116,7 @@ class SignalConsumer:
                 await self.dispatcher.initialize()
 
             return True
-        except Exception as e:
+        except Exception as e:  # noqa: B025
             logger.error("Failed to initialize NATS consumer: %s", str(e))
             nats_errors.labels(type="initialization").inc()
             return False
@@ -199,7 +171,7 @@ class SignalConsumer:
             self.subscription = await self.nc.subscribe(
                 subscribe_subject,
                 queue="tradeengine-workers",
-                cb=self._message_handler,
+                cb=instrument_nats_callback(self._message_handler),
             )
 
             logger.info(
@@ -219,7 +191,7 @@ class SignalConsumer:
             self.position_subscription = await self.nc.subscribe(
                 "cio.position.>",
                 queue="tradeengine-workers",
-                cb=self._position_lifecycle_handler,
+                cb=instrument_nats_callback(self._position_lifecycle_handler),
             )
             logger.info(
                 "✅ NATS SUBSCRIPTION ACTIVE | Subject: cio.position.> | "
@@ -244,7 +216,7 @@ class SignalConsumer:
 
             logger.info("NATS consumer loop exited (self.running=False)")
 
-        except Exception as e:
+        except Exception as e:  # noqa: B025
             logger.error("❌ NATS CONSUMER ERROR | Error: %s", str(e), exc_info=True)
             nats_errors.labels(type="consumer_loop").inc()
         finally:
@@ -254,9 +226,7 @@ class SignalConsumer:
 
     async def _message_handler(self, msg: Any) -> None:
         """Handle incoming NATS messages with trace context extraction"""
-        started = time.perf_counter()
         subject = msg.subject if msg else ""
-        size = len(msg.data) if msg and msg.data else 0
         # CRITICAL: Log at the very start to see if handler is called at all
         logger.debug("HANDLER CALLED | Subject: %s", subject or "None")
         try:
@@ -541,7 +511,7 @@ class SignalConsumer:
             messages_processed.labels(status="error").inc()
             nats_errors.labels(type="processing").inc()
 
-        except Exception as e:
+        except BaseException as e:
             logger.debug("HANDLER EXCEPTION: %s", e)
             logger.warning(
                 "EXECUTE DROPPED | subject=%s strategy=%s symbol=%s decision_id=%s "
@@ -576,10 +546,8 @@ class SignalConsumer:
                         timeout=0.5,
                     )
                     logger.info("📤 NATS ERROR RESPONSE SENT to %s", msg.reply)
-                except (TimeoutError, Exception):
+                except Exception:
                     pass  # Don't block on error ACK
-        finally:
-            _observe_nats_message_metrics(subject, size, started)
 
     async def _position_lifecycle_handler(self, msg: Any) -> None:
         """Handle a CIO in-position governance command (petrosa_k8s#1130).
@@ -594,43 +562,40 @@ class SignalConsumer:
         `strategy_id` field of its own, so `strategy_id` is taken from the
         subject exclusively, never from the payload.
         """
-        started = time.perf_counter()
         subject = msg.subject if msg else ""
-        size = len(msg.data) if msg and msg.data else 0
-        logger.info(
-            "📨 CIO POSITION LIFECYCLE MESSAGE | Subject: %s | Size: %d bytes",
-            subject,
-            len(msg.data) if msg and msg.data else 0,
-        )
-        parts = subject.split(".")
-        if len(parts) < 4 or parts[0] != "cio" or parts[1] != "position":
-            logger.warning(
-                "cio_position_handler.unexpected_subject subject=%s — ignoring", subject
-            )
-            return
-        action = parts[2]
-        strategy_id = ".".join(parts[3:])
-
         try:
+            logger.info(
+                "📨 CIO POSITION LIFECYCLE MESSAGE | Subject: %s | Size: %d bytes",
+                subject,
+                len(msg.data) if msg and msg.data else 0,
+            )
+            parts = subject.split(".")
+            if len(parts) < 4 or parts[0] != "cio" or parts[1] != "position":
+                logger.warning(
+                    "cio_position_handler.unexpected_subject subject=%s — ignoring",
+                    subject,
+                )
+                return
+            action = parts[2]
+            strategy_id = ".".join(parts[3:])
             decision_payload = json.loads(msg.data.decode())
             if not isinstance(decision_payload, dict):
                 decision_payload = {}
-        except Exception as e:
+        except BaseException as e:
             logger.error(
                 "cio_position_handler.parse_error subject=%s error=%s", subject, e
             )
             decision_payload = {}
 
-        if not self.dispatcher:
-            logger.error(
-                "cio_position_handler.no_dispatcher action=%s strategy_id=%s — "
-                "cannot execute; message dropped",
-                action,
-                strategy_id,
-            )
-            return
+            if not self.dispatcher:
+                logger.error(
+                    "cio_position_handler.no_dispatcher action=%s strategy_id=%s — "
+                    "cannot execute; message dropped",
+                    action,
+                    strategy_id,
+                )
+                return
 
-        try:
             result = await self.dispatcher.handle_cio_position_lifecycle_action(
                 action=action,
                 strategy_id=strategy_id,
@@ -645,14 +610,12 @@ class SignalConsumer:
         except Exception as e:
             logger.error(
                 "cio_position_handler.failed action=%s strategy_id=%s error=%s",
-                action,
-                strategy_id,
+                locals().get("action", "unknown"),
+                locals().get("strategy_id", "unknown"),
                 e,
                 exc_info=True,
             )
             nats_errors.labels(type="position_lifecycle").inc()
-        finally:
-            _observe_nats_message_metrics(subject, size, started)
 
     async def stop_consuming(self) -> None:
         """Stop the consumer"""

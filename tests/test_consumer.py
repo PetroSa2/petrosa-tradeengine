@@ -18,9 +18,8 @@ _RECENT_TS = (datetime.now(UTC) - timedelta(seconds=5)).isoformat()
 from petrosa_contracts import Signal  # noqa: E402
 
 from contracts.order import TradeOrder  # noqa: E402
-from tradeengine.consumer import (  # noqa: E402
-    SignalConsumer,
-    _nats_subject_family,
+from tradeengine.consumer import SignalConsumer  # noqa: E402
+from tradeengine.nats_metrics import (  # noqa: E402
     nats_consumer_latency_seconds,
     nats_message_size_bytes,
 )
@@ -73,12 +72,6 @@ async def test_consumer_initialization(consumer: SignalConsumer) -> None:
     assert hasattr(consumer, "dispatcher")
     assert hasattr(consumer, "initialize")
     assert hasattr(consumer, "start_consuming")
-
-
-def test_nats_subject_family_is_bounded() -> None:
-    assert _nats_subject_family("qa.signals.trading.rsi_reversal") == "qa"
-    assert _nats_subject_family("signals.trading.rsi_reversal") == "production"
-    assert _nats_subject_family("cio.position.exit_now.strategy-a") == "production"
 
 
 def test_nats_histograms_have_fixed_buckets_and_labels() -> None:

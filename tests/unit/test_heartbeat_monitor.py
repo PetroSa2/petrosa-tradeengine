@@ -21,9 +21,10 @@ async def test_heartbeat_monitor_lifecycle():
         await monitor.start()
         assert monitor.is_running is True
         mock_connect.assert_called_once()
-        mock_nc.subscribe.assert_called_once_with(
-            "test.heartbeat", cb=monitor._message_handler
-        )
+        mock_nc.subscribe.assert_called_once()
+        assert mock_nc.subscribe.call_args.args[0] == "test.heartbeat"
+        callback = mock_nc.subscribe.call_args.kwargs["cb"]
+        assert callback is not monitor._message_handler
 
         await monitor.stop()
         assert monitor.is_running is False

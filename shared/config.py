@@ -12,7 +12,10 @@ class Settings(BaseSettings):
     """Application settings with environment variable support"""
 
     # Environment
-    environment: str = "development"
+    deployment_tier: Literal["production", "qa"] = Field(
+        default="qa", validation_alias="DEPLOYMENT_TIER"
+    )
+    environment: str = "qa"
     debug: bool = False
     log_level: str = "INFO"
     te_position_persist_failure_threshold: int = Field(

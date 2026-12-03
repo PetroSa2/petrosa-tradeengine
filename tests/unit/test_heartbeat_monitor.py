@@ -4,6 +4,7 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from prometheus_client import REGISTRY
 
 from shared.constants import UTC
 from tradeengine.services.heartbeat_monitor import HeartbeatMessage, HeartbeatMonitor
@@ -24,7 +25,20 @@ async def test_heartbeat_monitor_lifecycle():
         mock_nc.subscribe.assert_called_once()
         assert mock_nc.subscribe.call_args.args[0] == "test.heartbeat"
         callback = mock_nc.subscribe.call_args.kwargs["cb"]
-        assert callback is not monitor._message_handler
+        before = sum(
+            sample.value
+            for family in REGISTRY.collect()
+            for sample in family.samples
+            if sample.name == "petrosa_nats_message_size_bytes_count"
+        )
+        await callback(MagicMock(subject="cio.heartbeat", data=b'{"service":"cio"}'))
+        after = sum(
+            sample.value
+            for family in REGISTRY.collect()
+            for sample in family.samples
+            if sample.name == "petrosa_nats_message_size_bytes_count"
+        )
+        assert after == before + 1
 
         await monitor.stop()
         assert monitor.is_running is False

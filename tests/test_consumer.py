@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from datetime import datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -20,9 +21,11 @@ from petrosa_contracts import Signal  # noqa: E402
 from contracts.order import TradeOrder  # noqa: E402
 from tradeengine.consumer import SignalConsumer  # noqa: E402
 from tradeengine.nats_metrics import (  # noqa: E402
+    instrument_nats_callback,  # noqa: E402
     nats_consumer_latency_seconds,
     nats_message_size_bytes,
 )
+from tradeengine.services.heartbeat_monitor import HeartbeatMonitor  # noqa: E402
 
 
 @pytest.fixture
@@ -76,11 +79,28 @@ async def test_consumer_initialization(consumer: SignalConsumer) -> None:
 
 @pytest.mark.asyncio
 async def test_all_nats_handlers_record_through_wrapper() -> None:
-    from tradeengine.nats_metrics import instrument_nats_callback
+    consumer = SignalConsumer()
+    consumer.dispatcher = AsyncMock()
+    consumer.dispatcher.handle_cio_position_lifecycle_action = AsyncMock()
+    heartbeat = HeartbeatMonitor("nats://localhost:4222")
+    nc = AsyncMock()
+    nc.subscribe = AsyncMock()
+    consumer.nc = nc
+    consumer.stop_consuming = AsyncMock()
+    with patch("tradeengine.consumer.settings") as settings:
+        settings.nats_enabled = True
+        settings.nats_topic_signals = "signals.trading.*"
+        consumer.running = False
+        task = asyncio.create_task(consumer.start_consuming())
+        await asyncio.sleep(0)
+        consumer.running = False
+        await task
+    consumer_callbacks = [call.kwargs["cb"] for call in nc.subscribe.call_args_list]
 
-    async def handler(msg: MagicMock) -> None:
-        if msg.subject == "qa.fail":
-            raise RuntimeError("expected")
+    heartbeat_nc = AsyncMock()
+    with patch("nats.connect", new=AsyncMock(return_value=heartbeat_nc)):
+        await heartbeat.start()
+    heartbeat_callback = heartbeat_nc.subscribe.call_args.kwargs["cb"]
 
     labels = {
         "environment": "qa",
@@ -96,15 +116,32 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         ),
         0,
     )
-    wrapped = instrument_nats_callback(handler)
-    for subject in (
-        "signals.trading.x",
-        "cio.position.exit_now.strategy",
-        "cio.heartbeat",
-    ):
-        await wrapped(MagicMock(subject=subject, data=b"payload"))
+    await consumer_callbacks[0](MagicMock(subject="signals.trading.x", data=b"payload"))
+    await consumer_callbacks[1](
+        MagicMock(subject="cio.position.exit_now.strategy", data=b"{}")
+    )
+    await heartbeat_callback(
+        MagicMock(subject="cio.heartbeat", data=b'{"service":"cio"}')
+    )
+    await heartbeat.stop()
+    before_qa = next(
+        (
+            s.value
+            for f in REGISTRY.collect()
+            for s in f.samples
+            if s.name == "petrosa_nats_message_size_bytes_count"
+            and s.labels == {**labels, "nats_subject_family": "qa"}
+        ),
+        0,
+    )
     with pytest.raises(RuntimeError):
-        await wrapped(MagicMock(subject="qa.fail", data=b"payload"))
+
+        async def fail(_: Any) -> None:
+            raise RuntimeError("expected")
+
+        await instrument_nats_callback(fail)(
+            MagicMock(subject="qa.fail", data=b"payload")
+        )
     after = next(
         s.value
         for f in REGISTRY.collect()
@@ -112,6 +149,14 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
     )
     assert after == before + 3
+    after_qa = next(
+        s.value
+        for f in REGISTRY.collect()
+        for s in f.samples
+        if s.name == "petrosa_nats_message_size_bytes_count"
+        and s.labels == {**labels, "nats_subject_family": "qa"}
+    )
+    assert after_qa == before_qa + 1
 
 
 def test_nats_histograms_have_fixed_buckets_and_labels() -> None:
@@ -172,17 +217,23 @@ def test_nats_histograms_export_through_prometheus_registry() -> None:
         "nats_subject_family": "qa",
     }
     before_size = next(
-        s.value
-        for s in REGISTRY.collect()
-        for s in s.samples
-        if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
+        (
+            s.value
+            for s in REGISTRY.collect()
+            for s in s.samples
+            if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
+        ),
+        0,
     )
     before_latency = next(
-        s.value
-        for s in REGISTRY.collect()
-        for s in s.samples
-        if s.name == "petrosa_nats_consumer_latency_seconds_count"
-        and s.labels == labels
+        (
+            s.value
+            for s in REGISTRY.collect()
+            for s in s.samples
+            if s.name == "petrosa_nats_consumer_latency_seconds_count"
+            and s.labels == labels
+        ),
+        0,
     )
     nats_message_size_bytes.labels(**labels).observe(1024)
     nats_consumer_latency_seconds.labels(**labels).observe(0.25)

@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     """Application settings with environment variable support"""
 
     # Environment
+    deployment_tier: Literal["production", "qa"] = Field(
+        validation_alias="DEPLOYMENT_TIER"
+    )
     environment: str = "development"
     debug: bool = False
     log_level: str = "INFO"

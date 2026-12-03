@@ -96,6 +96,7 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         consumer.running = False
         await task
     consumer_callbacks = [call.kwargs["cb"] for call in nc.subscribe.call_args_list]
+    assert len(consumer_callbacks) == 2
 
     heartbeat_nc = AsyncMock()
     with patch("nats.connect", new=AsyncMock(return_value=heartbeat_nc)):
@@ -107,6 +108,26 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         "service": "petrosa-tradeengine",
         "nats_subject_family": "production",
     }
+    qa_labels = {**labels, "nats_subject_family": "qa"}
+    before_latency = next(
+        (
+            s.value
+            for f in REGISTRY.collect()
+            for s in f.samples
+            if s.name == "petrosa_nats_consumer_latency_seconds_count"
+            and s.labels == labels
+        ),
+        0,
+    )
+    before_sum = next(
+        (
+            s.value
+            for f in REGISTRY.collect()
+            for s in f.samples
+            if s.name == "petrosa_nats_message_size_bytes_sum" and s.labels == labels
+        ),
+        0,
+    )
     before = next(
         (
             s.value
@@ -134,6 +155,16 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         ),
         0,
     )
+    before_qa_latency = next(
+        (
+            s.value
+            for f in REGISTRY.collect()
+            for s in f.samples
+            if s.name == "petrosa_nats_consumer_latency_seconds_count"
+            and s.labels == qa_labels
+        ),
+        0,
+    )
     with pytest.raises(RuntimeError):
 
         async def fail(_: Any) -> None:
@@ -149,6 +180,23 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         if s.name == "petrosa_nats_message_size_bytes_count" and s.labels == labels
     )
     assert after == before + 3
+    after_latency = next(
+        s.value
+        for f in REGISTRY.collect()
+        for s in f.samples
+        if s.name == "petrosa_nats_consumer_latency_seconds_count"
+        and s.labels == labels
+    )
+    after_sum = next(
+        s.value
+        for f in REGISTRY.collect()
+        for s in f.samples
+        if s.name == "petrosa_nats_message_size_bytes_sum" and s.labels == labels
+    )
+    assert after_latency == before_latency + 3
+    assert after_sum == before_sum + len(b"payload") + len(b"{}") + len(
+        b'{"service":"cio"}'
+    )
     after_qa = next(
         s.value
         for f in REGISTRY.collect()
@@ -157,6 +205,14 @@ async def test_all_nats_handlers_record_through_wrapper() -> None:
         and s.labels == {**labels, "nats_subject_family": "qa"}
     )
     assert after_qa == before_qa + 1
+    after_qa_latency = next(
+        s.value
+        for f in REGISTRY.collect()
+        for s in f.samples
+        if s.name == "petrosa_nats_consumer_latency_seconds_count"
+        and s.labels == qa_labels
+    )
+    assert after_qa_latency == before_qa_latency + 1
 
 
 def test_nats_histograms_have_fixed_buckets_and_labels() -> None:

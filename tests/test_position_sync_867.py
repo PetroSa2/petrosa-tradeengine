@@ -135,3 +135,48 @@ def test_sync_instruments_registered():
     assert isinstance(metrics.otel_position_sync_total, Counter)
     assert isinstance(metrics.otel_position_sync_duration_seconds, Histogram)
     assert isinstance(metrics.otel_position_sync_records, Histogram)
+
+
+@pytest.mark.asyncio
+async def test_failed_persist_counted_as_error_and_logged(caplog):
+    pm = _manager(n=1, budget=1.0)
+
+    async def get_position(position_id):
+        return {"status": "open"}
+
+    update = AsyncMock(
+        return_value=PersistResult(ok=False, error="mongo down", operation="u")
+    )
+    p = _patches(get_position, update)
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.otel_position_sync_total, "add") as total,
+        caplog.at_level("WARNING"),
+    ):
+        await pm._sync_positions_to_store()
+    assert total.call_args.args[1]["outcome"] == "error"
+    assert "p0" in caplog.text
+    assert "mongo down" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_concurrency_bound_is_enforced():
+    pm = _manager(n=6, budget=1.0)
+    pm.settings.te_position_sync_concurrency = 2
+    running = peak = 0
+
+    async def get_position(position_id):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return {"status": "open"}
+
+    p = _patches(get_position, AsyncMock())
+    with p[0], p[1], p[2], p[3]:
+        await pm._sync_positions_to_store()
+    assert peak == 2

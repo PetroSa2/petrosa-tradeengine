@@ -457,7 +457,16 @@ class PositionManager:
             )
             if key in position_data
         }
-        await position_client.update_position(str(position_id), mutable)
+        persist_result = await position_client.update_position(
+            str(position_id), mutable
+        )
+        if not persist_result.ok:
+            logger.warning(
+                "Data Manager sync persist failed for position %s (non-critical): %s",
+                position_id,
+                persist_result.error,
+            )
+            return "error"
         return "success"
 
     def _schedule_store_sync(self) -> None:

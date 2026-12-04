@@ -342,7 +342,7 @@ class DistributedLockManager:
                 "error": str(exc),
                 "current_pod_id": self.pod_id,
             }
-        if not leader:
+        if not leader or leader.get("held") is False:
             return {"status": "no_leader", "current_pod_id": self.pod_id}
         owner = leader.get("owner")
         return {

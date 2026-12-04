@@ -32,3 +32,17 @@ async def test_leader_when_held():
     info = await _info({"held": True, "owner": "pod-a"})
     assert info["status"] == "leader"
     assert info["leader_pod_id"] == "pod-a"
+
+
+@pytest.mark.asyncio
+async def test_leader_when_held_key_missing_legacy_response():
+    info = await _info({"owner": "pod-a", "expires_at": "2026-01-01T00:00:00Z"})
+    assert info == {
+        "leader_pod_id": "pod-a",
+        "status": "leader",
+        "last_heartbeat": None,
+        "is_current_leader": False,
+        "current_pod_id": info["current_pod_id"],
+        "elected_at": None,
+        "expires_at": "2026-01-01T00:00:00Z",
+    }

@@ -1,0 +1,137 @@
+"""#867: per-position budget, non-blocking scheduling and sync metrics."""
+
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from shared.retry import PersistResult
+from tradeengine import position_manager as pm_module
+from tradeengine.position_manager import PositionManager
+
+
+def _manager(n=3, budget=0.05):
+    pm = PositionManager(exchange=MagicMock())
+    pm.settings.te_position_sync_budget_s = budget
+    pm.position_records = {
+        f"p{i}": {"position_id": f"p{i}", "quantity": 1.0} for i in range(n)
+    }
+    return pm
+
+
+def _store(slow_id, updated):
+    async def get_position(position_id):
+        if position_id == slow_id:
+            await asyncio.sleep(1)
+        return {"status": "open"}
+
+    async def update_position(position_id, fields):
+        updated.append(position_id)
+        return PersistResult(ok=True, operation="update_position")
+
+    return get_position, update_position
+
+
+def _patches(get_position, update_position):
+    return (
+        patch.object(pm_module.position_client, "_legacy_override", return_value=None),
+        patch.object(pm_module.position_client, "get_position", get_position),
+        patch.object(pm_module.position_client, "update_position", update_position),
+        patch.object(
+            pm_module.position_client,
+            "update_daily_pnl",
+            AsyncMock(return_value=PersistResult(ok=True, operation="x")),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_slow_position_does_not_starve_others():
+    pm = _manager()
+    updated: list[str] = []
+    p = _patches(*_store("p0", updated))
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.otel_position_sync_total, "add") as total,
+        patch.object(pm_module.otel_position_sync_duration_seconds, "record") as dur,
+        patch.object(pm_module.otel_position_sync_records, "record") as recs,
+    ):
+        await pm._sync_positions_to_store()
+    assert sorted(updated) == ["p1", "p2"]
+    assert total.call_args.args[1]["outcome"] == "timeout"
+    assert dur.call_args.args[0] >= 0.05
+    assert recs.call_args.args[0] == 3
+
+
+@pytest.mark.asyncio
+async def test_success_outcome_counted():
+    pm = _manager(budget=1.0)
+    updated: list[str] = []
+    p = _patches(*_store(None, updated))
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.otel_position_sync_total, "add") as total,
+    ):
+        await pm._sync_positions_to_store()
+    assert sorted(updated) == ["p0", "p1", "p2"]
+    assert total.call_args.args[1]["outcome"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_error_outcome_counted():
+    pm = _manager(n=1, budget=1.0)
+
+    async def boom(position_id):
+        raise RuntimeError("down")
+
+    p = _patches(boom, AsyncMock())
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.otel_position_sync_total, "add") as total,
+    ):
+        await pm._sync_positions_to_store()
+    assert total.call_args.args[1]["outcome"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_schedule_does_not_block_and_coalesces():
+    pm = _manager()
+    gate = asyncio.Event()
+    calls = 0
+
+    async def slow_sync():
+        nonlocal calls
+        calls += 1
+        await gate.wait()
+
+    pm._sync_positions_to_store = slow_sync
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    pm._schedule_store_sync()
+    await asyncio.sleep(0)  # first sync starts and blocks on the gate
+    pm._schedule_store_sync()
+    pm._schedule_store_sync()
+    assert loop.time() - t0 < 0.05  # returns without awaiting the slow sync
+    assert calls == 1
+    gate.set()
+    await pm._store_sync_task
+    assert calls == 2  # one follow-up pass for the coalesced requests
+
+
+def test_sync_instruments_registered():
+    from opentelemetry.metrics import Counter, Histogram
+
+    from tradeengine import metrics
+
+    assert isinstance(metrics.otel_position_sync_total, Counter)
+    assert isinstance(metrics.otel_position_sync_duration_seconds, Histogram)
+    assert isinstance(metrics.otel_position_sync_records, Histogram)

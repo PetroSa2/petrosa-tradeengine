@@ -170,3 +170,17 @@ def test_a_non_usdt_commission_is_split_but_kept_by_asset():
     ]
     closure = attribute_closing_fills(a, trades, [a, b], closing_group=[a, b])
     assert closure["commission_by_asset"] == {"BNB": Decimal("0.0001")}
+
+
+def test_entry_slippage_within_bound_is_booked_and_sums_to_the_exchange():
+    """Live DOTUSDT-like group: entries 26 bps off the exchange average; rows must sum to realizedPnl."""
+    a = _pos("a", side="SHORT", qty="0.03", price="50130")
+    b = _pos("b", side="SHORT", qty="0.01", price="50130", minutes=5)
+    # own gross (50130-49000)*0.04 = 45.20; the exchange realized 40.00 (entry avg 50000)
+    trades = [_fill(1, "BUY", "0.04", "49000", 20, "40")]
+    ca = attribute_closing_fills(a, trades, [a, b], closing_group=[a, b])
+    cb = attribute_closing_fills(b, trades, [a, b], closing_group=[a, b])
+    assert ca["reason"] == "pro_rata_shared"
+    assert ca["realized_pnl"] == Decimal("30.00")
+    assert cb["realized_pnl"] == Decimal("10.00")
+    assert ca["realized_pnl"] + cb["realized_pnl"] == Decimal("40")

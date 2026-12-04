@@ -245,6 +245,11 @@ def attribute_closing_fills(
 # Σ own-entry gross of a shared close may differ from the exchange's realizedPnl by rounding only.
 SHARED_PNL_TOLERANCE_ABS = Decimal("0.0001")
 SHARED_PNL_TOLERANCE_REL = Decimal("0.001")
+# Entry prices are the order's reported fill, which differs from the exchange's own average entry by
+# market-order slippage (20-31 bps measured on 4 live groups, #831). The split may differ from the
+# exchange's realizedPnl by this share of the group's entry notional; the residual is spread by quantity
+# so the booked rows still sum to the exchange. shortcut: fixed bound, replace with the entry fills' own average.
+SHARED_PNL_TOLERANCE_NOTIONAL = Decimal("0.005")
 
 
 def attribute_shared_closing_fills(
@@ -352,8 +357,17 @@ def attribute_shared_closing_fills(
             "candidate_fills": summaries,
         }
     exchange_gross = sum((v for v in exchange_values if v is not None), Decimal("0"))
+    group_notional = sum(
+        (
+            (_dec(m.get("entry_price")) or Decimal("0")) * remaining_quantity(m)
+            for m in group
+        ),
+        Decimal("0"),
+    )
     tolerance = max(
-        SHARED_PNL_TOLERANCE_ABS, abs(exchange_gross) * SHARED_PNL_TOLERANCE_REL
+        SHARED_PNL_TOLERANCE_ABS,
+        abs(exchange_gross) * SHARED_PNL_TOLERANCE_REL,
+        group_notional * SHARED_PNL_TOLERANCE_NOTIONAL,
     )
     if abs(group_gross - exchange_gross) > tolerance:
         logger.warning(
@@ -405,7 +419,10 @@ def attribute_shared_closing_fills(
         "sharing_positions": [m for m in members if m != spid],
         "exit_price": exit_price,
         "exit_quantity": own_remaining,
-        "realized_pnl": (exit_price - own_entry) * own_remaining * direction,
+        # Own-entry gross, less this row's quantity share of the entry-price residual, so the rows sum
+        # to the exchange's realizedPnl.
+        "realized_pnl": (exit_price - own_entry) * own_remaining * direction
+        - (group_gross - exchange_gross) * share,
         "commission_by_asset": commission_by_asset,
         "exit_time": datetime.fromtimestamp(exit_ms / 1000, tz=UTC),
         "exit_order_ids": order_ids,

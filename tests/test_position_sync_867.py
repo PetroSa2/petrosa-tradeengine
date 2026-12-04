@@ -180,3 +180,42 @@ async def test_concurrency_bound_is_enforced():
     with p[0], p[1], p[2], p[3]:
         await pm._sync_positions_to_store()
     assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_update_position_returns_before_slow_sync_finishes():
+    """#867 criterion 2 at the caller: update_position must schedule the sync."""
+    from contracts.order import OrderSide, OrderType, TradeOrder
+
+    pm = _manager()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    finished = []
+
+    async def slow_sync():
+        started.set()
+        await gate.wait()
+        finished.append(True)
+
+    pm._sync_positions_to_store = slow_sync
+    order = TradeOrder(
+        order_id="o1",
+        symbol="BTCUSDT",
+        side=OrderSide.BUY,
+        type=OrderType.MARKET,
+        amount=0.01,
+        target_price=50000.0,
+        position_id="pos1",
+        position_side="LONG",
+        exchange="binance",
+    )
+    result = {"status": "filled", "amount": 0.01, "fill_price": 50000.0}
+    # An inline await would hang on the gate and hit this timeout.
+    await asyncio.wait_for(pm.update_position(order, result), timeout=1.0)
+    assert finished == []  # sync still running in the background
+    assert pm._store_sync_task is not None and not pm._store_sync_task.done()
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    gate.set()
+    await asyncio.wait_for(pm._store_sync_task, timeout=1.0)
+    assert finished == [True]  # sync ran to completion
+    assert pm._store_sync_task.done()

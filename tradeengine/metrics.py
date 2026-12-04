@@ -1109,3 +1109,18 @@ otel_protective_leg_sync_actions = meter.create_counter(
     "tradeengine_protective_leg_sync_actions_total",
     description="Protective-leg lifecycle actions (#651) (OTLP dual-export)",
 )
+
+# #867 - position store sync outcomes, duration and records per sync (OTLP)
+otel_position_sync_total = meter.create_counter(
+    "tradeengine_position_sync_total",
+    description="Position store syncs by outcome: success, timeout or error",
+)
+otel_position_sync_duration_seconds = meter.create_histogram(
+    "tradeengine_position_sync_duration_seconds",
+    description="Duration of one position store sync in seconds",
+    unit="s",
+)
+otel_position_sync_records = meter.create_histogram(
+    "tradeengine_position_sync_records",
+    description="Open position records handled by one position store sync",
+)

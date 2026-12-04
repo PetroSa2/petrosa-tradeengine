@@ -96,6 +96,11 @@ class Settings(BaseSettings):
     prometheus_enabled: bool = True
     health_check_interval: int = 30
     te_entry_persist_timeout_seconds: float = 1.0
+    # Position store sync (#867). Budget per position call pair; the 2.0 s value is a
+    # labelled fallback (the former whole-sync budget) until measured
+    # data-manager latency is available from tradeengine_position_sync_duration_seconds.
+    te_position_sync_budget_s: float = 2.0
+    te_position_sync_concurrency: int = 5
     # Longest an entry fill waits for its position identity before it is handled anyway (#737)
     te_entry_link_wait_seconds: float = 10.0
 

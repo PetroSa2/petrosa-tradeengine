@@ -4,6 +4,7 @@ Position Manager - Tracks positions and enforces risk limits through data-manage
 
 import asyncio
 import logging
+import time
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -42,6 +43,9 @@ from tradeengine.metrics import (
     entry_fill_unknown_fee_total,
     exchange_truth_shadow_delta_total,
     otel_algo_orders_open,
+    otel_position_sync_duration_seconds,
+    otel_position_sync_records,
+    otel_position_sync_total,
     otel_realized_loss_usd,
     otel_risk_at_stop_usd,
     portfolio_exposure_cap_ratio,
@@ -114,6 +118,8 @@ class PositionManager:
         self._daily_loss_base: float | None = None
         self.last_sync_time: datetime | None = None
         self.sync_lock = asyncio.Lock()
+        self._store_sync_task: asyncio.Task[None] | None = None
+        self._store_sync_pending = False
         self.settings = Settings()
         self.exchange = exchange
         self.portfolio_value_last_update: datetime | None = None
@@ -420,6 +426,70 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Failed to load positions from exchange: {e}")
 
+    async def _sync_one_record(self, record: dict[str, Any]) -> str:
+        """Sync one position record to the trading store."""
+        position_id = record.get("position_id")
+        if not position_id:
+            logger.warning("Skipping position sync without position_id")
+            return "success"
+        position_data = dict(record)
+        position_data.setdefault("avg_price", position_data.get("entry_price", 0.0))
+        position_data.setdefault(
+            "last_update", position_data.get("entry_time", datetime.now(UTC))
+        )
+        position_data["updated_at"] = datetime.now(UTC)
+        legacy_upsert = position_client._legacy_override("upsert_position")
+        if legacy_upsert is not None:
+            await legacy_upsert(position_data)
+            return "success"
+        current = await position_client.get_position(str(position_id))
+        if not current or current.get("status") != "open":
+            self.position_records.pop(str(position_id), None)
+            return "success"
+        mutable = {
+            key: position_data[key]
+            for key in (
+                "quantity",
+                "avg_price",
+                "unrealized_pnl",
+                "last_update",
+                "updated_at",
+            )
+            if key in position_data
+        }
+        persist_result = await position_client.update_position(
+            str(position_id), mutable
+        )
+        if not persist_result.ok:
+            logger.warning(
+                "Data Manager sync persist failed for position %s (non-critical): %s",
+                position_id,
+                persist_result.error,
+            )
+            return "error"
+        return "success"
+
+    def _schedule_store_sync(self) -> None:
+        """Run the store sync in the background so it never delays risk orders.
+
+        One sync runs at a time; a request made while one runs triggers a single
+        follow-up pass, so no fill is left unsynced.
+        """
+        if self._store_sync_task is not None and not self._store_sync_task.done():
+            self._store_sync_pending = True
+            return
+        self._store_sync_task = asyncio.create_task(self._run_store_sync())
+
+    async def _run_store_sync(self) -> None:
+        while True:
+            self._store_sync_pending = False
+            try:
+                await self._sync_positions_to_store()
+            except Exception as exc:
+                logger.warning("Data Manager sync failed (non-critical): %s", exc)
+            if not self._store_sync_pending:
+                return
+
     async def _sync_positions_to_store(self) -> None:
         """Sync mutable position fields to the MongoDB-backed trading store."""
         async with self.sync_lock:
@@ -433,40 +503,49 @@ class PositionManager:
                         if position.get("position_id")
                     ]
 
-                for record in records:
-                    position_id = record.get("position_id")
-                    if not position_id:
-                        logger.warning("Skipping position sync without position_id")
-                        continue
-                    position_data = dict(record)
-                    position_data.setdefault(
-                        "avg_price", position_data.get("entry_price", 0.0)
-                    )
-                    position_data.setdefault(
-                        "last_update",
-                        position_data.get("entry_time", datetime.now(UTC)),
-                    )
-                    position_data["updated_at"] = datetime.now(UTC)
-                    legacy_upsert = position_client._legacy_override("upsert_position")
-                    if legacy_upsert is not None:
-                        await legacy_upsert(position_data)
-                        continue
-                    current = await position_client.get_position(str(position_id))
-                    if not current or current.get("status") != "open":
-                        self.position_records.pop(str(position_id), None)
-                        continue
-                    mutable = {
-                        key: position_data[key]
-                        for key in (
-                            "quantity",
-                            "avg_price",
-                            "unrealized_pnl",
-                            "last_update",
-                            "updated_at",
-                        )
-                        if key in position_data
-                    }
-                    await position_client.update_position(str(position_id), mutable)
+                started = time.monotonic()
+                budget = self.settings.te_position_sync_budget_s
+                semaphore = asyncio.Semaphore(
+                    max(1, self.settings.te_position_sync_concurrency)
+                )
+
+                async def _bounded(record: dict[str, Any]) -> str:
+                    async with semaphore:
+                        try:
+                            return await asyncio.wait_for(
+                                self._sync_one_record(record), timeout=budget
+                            )
+                        except TimeoutError:
+                            logger.warning(
+                                "Data Manager sync timed out for position %s "
+                                "(budget %.2fs, non-critical, continuing)",
+                                record.get("position_id"),
+                                budget,
+                            )
+                            return "timeout"
+                        except Exception as exc:
+                            logger.warning(
+                                "Data Manager sync failed for position %s "
+                                "(non-critical): %s",
+                                record.get("position_id"),
+                                exc,
+                            )
+                            return "error"
+
+                results = await asyncio.gather(*(_bounded(r) for r in records))
+                outcome = (
+                    "timeout"
+                    if "timeout" in results
+                    else "error"
+                    if "error" in results
+                    else "success"
+                )
+                labels = {"environment": self.settings.environment}
+                otel_position_sync_total.add(1, {**labels, "outcome": outcome})
+                otel_position_sync_duration_seconds.record(
+                    time.monotonic() - started, labels
+                )
+                otel_position_sync_records.record(len(records), labels)
 
                 # The rollover helper already persisted the new-day zero.
                 if not rolled_over:
@@ -767,18 +846,9 @@ class PositionManager:
                 f"total_value=${total_value:.2f}"
             )
 
-            # CRITICAL FIX: Data Manager sync must NOT block risk management orders
-            # Use short timeout to prevent hanging - position already updated in memory
-            try:
-                await asyncio.wait_for(self._sync_positions_to_store(), timeout=2.0)
-            except TimeoutError:
-                logger.warning(
-                    f"⚠️  Data Manager sync timed out for {symbol} {position_side} (non-critical, continuing)"
-                )
-            except Exception as data_manager_error:
-                logger.warning(
-                    f"⚠️  Data Manager sync failed for {symbol} {position_side} (non-critical): {data_manager_error}"
-                )
+            # Data Manager sync must NOT block risk management orders: run it in
+            # the background; position is already updated in memory.
+            self._schedule_store_sync()
 
         except Exception as e:
             logger.error(f"Error updating position for {symbol} {position_side}: {e}")

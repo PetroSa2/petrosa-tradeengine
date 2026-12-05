@@ -356,3 +356,56 @@ async def test_consumer_logs_success_prefix_on_executed() -> None:
     assert any("✅" in line for line in processed_lines), (
         "Expected ✅ prefix for executed status"
     )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_risk_rejection_not_exchange_failed_841(caplog) -> None:
+    """A pre-execution risk rejection keeps its risk status and reason (#841)."""
+    import tradeengine.consumer as consumer_module
+
+    dispatcher = Dispatcher()
+    signal = _make_signal(decision_id="decision-841")
+    risk_result = {
+        "status": "rejected",
+        "reason": "stop_contract_invalid",
+        "rejection_source": "risk_check",
+    }
+
+    with (
+        patch.object(
+            dispatcher,
+            "process_signal",
+            new_callable=AsyncMock,
+            return_value={
+                "status": "success",
+                "reason": "CIO audit trusted",
+                "order_params": {"quantity": 0.01},
+            },
+        ),
+        patch.object(
+            dispatcher,
+            "_execute_order_with_consensus",
+            new_callable=AsyncMock,
+            return_value=risk_result,
+        ),
+        patch("tradeengine.dispatcher.distributed_lock_manager") as mock_lock,
+        patch.object(dispatcher, "heartbeat_monitor", None),
+        patch.object(dispatcher.settings, "enforce_cio_audit", False),
+    ):
+        mock_lock.execute_with_lock = AsyncMock(return_value=risk_result)
+        result = await dispatcher.dispatch(signal)
+
+    assert result["status"] == "risk_rejected"
+    assert result["reason"] == "stop_contract_invalid"
+
+    consumer = SignalConsumer()
+    consumer.dispatcher = MagicMock()
+    consumer.dispatcher.dispatch = AsyncMock(return_value=result)
+    msg = MagicMock()
+    msg.subject = "signals.trading.test"
+    msg.reply = None
+    msg.data = signal.model_dump_json().encode()
+    with caplog.at_level("WARNING", logger=consumer_module.logger.name):
+        await consumer._message_handler(msg)
+    assert "status=risk_rejected reason=stop_contract_invalid" in caplog.text
+    assert "exchange_failed" not in caplog.text

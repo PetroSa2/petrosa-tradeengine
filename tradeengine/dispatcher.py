@@ -167,6 +167,11 @@ _RISK_OUTCOME_REASONS = frozenset(
 )
 
 
+_RISK_REJECTION_SOURCES = frozenset(
+    {"risk_check", "balance", "whitelist", "leverage_bound"}
+)
+
+
 def _signal_outcome(result: dict[str, Any]) -> str:
     """Return one bounded terminal outcome for a dispatcher result."""
     status = str(result.get("status", "error"))
@@ -177,7 +182,7 @@ def _signal_outcome(result: dict[str, Any]) -> str:
         if execution_status in {"rejected", "cancelled", "failed", "rolled_back"}:
             return "order_rejected"
         return "order_accepted"
-    if status == "exchange_failed":
+    if status in ("exchange_failed", "risk_rejected"):
         execution_status = str(result.get("execution_result", {}).get("status", ""))
         return (
             "order_error"
@@ -3772,7 +3777,19 @@ class Dispatcher:
                         "rolled_back",
                         "rollback_failed",
                     ):
-                        result["status"] = "exchange_failed"
+                        if (
+                            _exec_status == "rejected"
+                            and execution_result.get("rejection_source")
+                            in _RISK_REJECTION_SOURCES
+                        ):
+                            # Pre-execution risk refusal: nothing reached the
+                            # exchange. Keep the risk reason, not the gate note.
+                            result["status"] = "risk_rejected"
+                            result["reason"] = execution_result.get(
+                                "reason", "risk_rejected"
+                            )
+                        else:
+                            result["status"] = "exchange_failed"
                     else:
                         result["status"] = "executed"
 

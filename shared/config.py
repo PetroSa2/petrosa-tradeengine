@@ -101,6 +101,8 @@ class Settings(BaseSettings):
     # data-manager latency is available from tradeengine_position_sync_duration_seconds.
     te_position_sync_budget_s: float = 2.0
     te_position_sync_concurrency: int = 5
+    # An unchanged position is re-sent only after this many seconds (#867).
+    te_position_sync_refresh_s: float = 300.0
     # Longest an entry fill waits for its position identity before it is handled anyway (#737)
     te_entry_link_wait_seconds: float = 10.0
 

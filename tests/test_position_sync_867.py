@@ -219,3 +219,37 @@ async def test_update_position_returns_before_slow_sync_finishes():
     await asyncio.wait_for(pm._store_sync_task, timeout=1.0)
     assert finished == [True]  # sync ran to completion
     assert pm._store_sync_task.done()
+
+
+@pytest.mark.asyncio
+async def test_unchanged_records_are_not_resent_until_refresh_age():
+    pm = _manager(n=3, budget=1.0)
+    pm.settings.te_position_sync_refresh_s = 300.0
+    updated = []
+    get_position, update_position = _store(None, updated)
+    p = _patches(get_position, update_position)
+    with p[0], p[1], p[2], p[3]:
+        await pm._sync_positions_to_store()
+        assert sorted(updated) == ["p0", "p1", "p2"]
+        updated.clear()
+        await pm._sync_positions_to_store()
+        assert updated == []
+        pm.position_records["p1"]["quantity"] = 2.0
+        await pm._sync_positions_to_store()
+        assert updated == ["p1"]
+        updated.clear()
+        pm.settings.te_position_sync_refresh_s = 0.0
+        await pm._sync_positions_to_store()
+        assert sorted(updated) == ["p0", "p1", "p2"]
+
+
+@pytest.mark.asyncio
+async def test_timed_out_record_is_retried_next_pass():
+    pm = _manager(n=2, budget=0.05)
+    updated = []
+    get_position, update_position = _store("p0", updated)
+    p = _patches(get_position, update_position)
+    with p[0], p[1], p[2], p[3]:
+        await pm._sync_positions_to_store()
+        assert updated == ["p1"]
+        assert "p0" not in pm._synced_fingerprints

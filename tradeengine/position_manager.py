@@ -120,6 +120,8 @@ class PositionManager:
         self.sync_lock = asyncio.Lock()
         self._store_sync_task: asyncio.Task[None] | None = None
         self._store_sync_pending = False
+        # position_id -> (fingerprint of synced fields, monotonic time of last sync)
+        self._synced_fingerprints: dict[str, tuple[tuple, float]] = {}
         self.settings = Settings()
         self.exchange = exchange
         self.portfolio_value_last_update: datetime | None = None
@@ -426,12 +428,42 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Failed to load positions from exchange: {e}")
 
+    def _record_unchanged(self, record: dict[str, Any]) -> bool:
+        """True when the record was synced with these values within the refresh age."""
+        synced = self._synced_fingerprints.get(str(record.get("position_id")))
+        if synced is None:
+            return False
+        fingerprint, at = synced
+        age = time.monotonic() - at
+        return (
+            fingerprint == self._record_fingerprint(record)
+            and age < self.settings.te_position_sync_refresh_s
+        )
+
+    @staticmethod
+    def _record_fingerprint(record: dict[str, Any]) -> tuple:
+        return tuple(
+            repr(record.get(key))
+            for key in ("quantity", "avg_price", "unrealized_pnl", "last_update")
+        )
+
     async def _sync_one_record(self, record: dict[str, Any]) -> str:
         """Sync one position record to the trading store."""
         position_id = record.get("position_id")
         if not position_id:
             logger.warning("Skipping position sync without position_id")
             return "success"
+        fingerprint = self._record_fingerprint(record)
+        outcome = await self._sync_one_record_calls(record)
+        if outcome == "success":
+            self._synced_fingerprints[str(position_id)] = (
+                fingerprint,
+                time.monotonic(),
+            )
+        return outcome
+
+    async def _sync_one_record_calls(self, record: dict[str, Any]) -> str:
+        position_id = record.get("position_id")
         position_data = dict(record)
         position_data.setdefault("avg_price", position_data.get("entry_price", 0.0))
         position_data.setdefault(
@@ -503,6 +535,14 @@ class PositionManager:
                         if position.get("position_id")
                     ]
 
+                # Unchanged records need no call (#867): each pass used to issue
+                # two data-manager calls per record, 24 to 72 records, every 30 s.
+                total_records = len(records)
+                live_ids = {str(r.get("position_id")) for r in records}
+                for stale in set(self._synced_fingerprints) - live_ids:
+                    del self._synced_fingerprints[stale]
+                records = [r for r in records if not self._record_unchanged(r)]
+
                 started = time.monotonic()
                 budget = self.settings.te_position_sync_budget_s
                 semaphore = asyncio.Semaphore(
@@ -545,7 +585,7 @@ class PositionManager:
                 otel_position_sync_duration_seconds.record(
                     time.monotonic() - started, labels
                 )
-                otel_position_sync_records.record(len(records), labels)
+                otel_position_sync_records.record(total_records, labels)
 
                 # The rollover helper already persisted the new-day zero.
                 if not rolled_over:

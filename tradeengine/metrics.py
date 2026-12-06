@@ -17,6 +17,7 @@ from collections.abc import Callable
 from functools import partial
 
 from opentelemetry.metrics import NoOpMeter
+from petrosa_otel import get_meter
 from prometheus_client import Counter, Gauge, Histogram
 
 from tradeengine.services.cost_telemetry import (
@@ -1108,17 +1109,21 @@ otel_protective_leg_sync_actions = meter.create_counter(
     description="Protective-leg lifecycle actions (#651) (OTLP dual-export)",
 )
 
-# #867 - position store sync outcomes, duration and records per sync (OTLP)
-otel_position_sync_total = meter.create_counter(
+# #867 - position store sync outcomes, duration and records per sync.
+# OTLP-only: no Prometheus twin exists, so these stay on the real meter (#853).
+# shortcut: a new OTLP-only metric must use otlp_meter and be listed in
+# OTLP_ONLY_INSTRUMENTS in tests/test_otel_metric_instruments.py.
+otlp_meter = get_meter("tradeengine.metrics")
+otel_position_sync_total = otlp_meter.create_counter(
     "tradeengine_position_sync_total",
     description="Position store syncs by outcome: success, timeout or error",
 )
-otel_position_sync_duration_seconds = meter.create_histogram(
+otel_position_sync_duration_seconds = otlp_meter.create_histogram(
     "tradeengine_position_sync_duration_seconds",
     description="Duration of one position store sync in seconds",
     unit="s",
 )
-otel_position_sync_records = meter.create_histogram(
+otel_position_sync_records = otlp_meter.create_histogram(
     "tradeengine_position_sync_records",
     description="Open position records handled by one position store sync",
 )

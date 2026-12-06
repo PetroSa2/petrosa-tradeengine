@@ -3,6 +3,15 @@ name: Deploy
 on:
   push:
     branches: [ 'main' ]
+    # A push that changes only these paths does not start this workflow, so it
+    # builds no image and cannot cancel an in-flight deploy through the
+    # concurrency group below (a started run that skipped its jobs still would).
+    # `**.md` is GitHub's spelling of `**/*.md`. Manual dispatch is not filtered.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'tests/**'
+      - '.github/**'
   workflow_dispatch:
     inputs:
       version_bump:

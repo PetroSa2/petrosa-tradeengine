@@ -12,6 +12,9 @@ class Settings(BaseSettings):
     """Application settings with environment variable support"""
 
     # Environment
+    deployment_tier: Literal["production", "qa"] = Field(
+        validation_alias="DEPLOYMENT_TIER"
+    )
     environment: str = "development"
     debug: bool = False
     log_level: str = "INFO"
@@ -93,6 +96,11 @@ class Settings(BaseSettings):
     prometheus_enabled: bool = True
     health_check_interval: int = 30
     te_entry_persist_timeout_seconds: float = 1.0
+    # Position store sync (#867). Budget per position call pair; the 2.0 s value is a
+    # labelled fallback (the former whole-sync budget) until measured
+    # data-manager latency is available from tradeengine_position_sync_duration_seconds.
+    te_position_sync_budget_s: float = 2.0
+    te_position_sync_concurrency: int = 5
     # Longest an entry fill waits for its position identity before it is handled anyway (#737)
     te_entry_link_wait_seconds: float = 10.0
 
@@ -113,14 +121,12 @@ class Settings(BaseSettings):
     # CIO Enforcement (Ticket #304 / P0 #1)
     enforce_cio_audit: bool = True  # Default to True for maximum safety
 
-    # #599: named, configurable fallback leverage applied per-order when the
-    # inbound Signal carries no `leverage` (legacy/strategy-direct signals,
-    # or a producer that has not adopted the field yet). Every use of this
-    # fallback is logged explicitly so silent-default usage stays visible.
-    # Was previously a magic literal (10) hardcoded in a startup loop that
-    # ran once at boot for every symbol regardless of what any signal
-    # actually decided.
-    te_default_leverage: int = 10
+    # #599/#790: conservative CIO-aligned fallback when a signal has no leverage.
+    # Override explicitly with TE_DEFAULT_LEVERAGE when a deployment requires it.
+    te_default_leverage: int = Field(
+        default=1,
+        validation_alias=AliasChoices("TE_DEFAULT_LEVERAGE", "te_default_leverage"),
+    )
     te_hedge_netting_policy: Literal["allow_both", "net", "block_opposite"] = Field(
         default="allow_both",
         validation_alias=AliasChoices(

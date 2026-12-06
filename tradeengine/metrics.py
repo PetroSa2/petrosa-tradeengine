@@ -5,17 +5,18 @@ Position Tracking Metrics - hedge mode position tracking.
 dispatcher.py, api.py, and consumer.py. DO NOT modify the pattern or it will
 break the observability stack.
 
-Dual-export (per #415): every business metric below is a `prometheus_client`
-instrument exposed via the Prometheus scrape endpoint (pull model). In addition,
-a parallel set of OTel SDK instruments (see the "OTel SDK instruments" section
-at the bottom of this module) is registered against the `MeterProvider` wired by
-`petrosa_otel.setup_telemetry()`, so the same business metrics also flow via the
-OTLP push pipeline to Grafana Alloy. The prometheus_client path is unchanged.
+Single export (#853): every business metric below is a `prometheus_client`
+instrument exposed via the Prometheus scrape endpoint (pull model). The
+`otel_*` instruments at the bottom of this module mirror them but are bound to a
+no-op meter, so nothing is pushed over OTLP and Grafana Cloud holds one series
+per metric. Call sites still call both; the `otel_*` calls do nothing.
 """
 
 import time
 from collections.abc import Callable
+from functools import partial
 
+from opentelemetry.metrics import NoOpMeter
 from petrosa_otel import get_meter
 from prometheus_client import Counter, Gauge, Histogram
 
@@ -67,40 +68,78 @@ trading_idle_seconds_total = Gauge(
 )
 
 
+# A blocking cause not re-confirmed by a tick within this long goes stale and further idle
+# time counts as no_signals (labelled fallback; rejections tick on every refused signal).
+IDLE_CAUSE_STALE_SECONDS = 900.0
+
+
 class TradingIdleTracker:
-    """Track the current idle run and attribute each interval to its last cause."""
+    """Track the current idle run and attribute each interval to its last cause.
+
+    petrosa-tradeengine#860: both idle gauges are computed when Prometheus scrapes them
+    (``set_function``), so the current run is visible without anyone calling ``observe()``,
+    and every cause's series exists from the start, even while nothing reaches the engine
+    (e.g. CIO's drawdown halt, when no request or rejection ever ticks the tracker); that quiet
+    time is attributed to ``no_signals``, as after every submitted order.
+    """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.clock = clock
         self._last_tick = clock()
-        self._cause = "other"
+        # Nothing has been rejected yet: idle time is "no signals" until a blocking cause ticks.
+        self._cause = "no_signals"
+        self._totals = dict.fromkeys(IDLE_CAUSES, 0.0)
+        for cause in IDLE_CAUSES:
+            trading_idle_seconds.labels(cause=cause).set_function(
+                partial(self.current_seconds, cause)
+            )
+            trading_idle_seconds_total.labels(cause=cause).set_function(
+                partial(self.total_seconds, cause)
+            )
 
     @property
     def cause(self) -> str:
         return self._cause
 
+    def _settle(self, now: float) -> None:
+        """Move a stale blocking cause's run into its total and continue as no_signals."""
+        if self._cause == "no_signals":
+            return
+        if now - self._last_tick > IDLE_CAUSE_STALE_SECONDS:
+            self._totals[self._cause] += IDLE_CAUSE_STALE_SECONDS
+            self._last_tick += IDLE_CAUSE_STALE_SECONDS
+            self._cause = "no_signals"
+
+    def current_seconds(self, cause: str) -> float:
+        """Seconds of the current idle run when ``cause`` is the current cause, else 0."""
+        self._settle(self.clock())
+        if cause != self._cause:
+            return 0.0
+        return max(0.0, self.clock() - self._last_tick)
+
+    def total_seconds(self, cause: str) -> float:
+        """Idle seconds attributed to ``cause`` so far, including the current run."""
+        return self._totals.get(cause, 0.0) + self.current_seconds(cause)
+
     def tick(self, cause: str, now: float | None = None) -> None:
         cause = cause if cause in IDLE_CAUSES else "other"
         current = self.clock() if now is None else now
-        elapsed = max(0.0, current - self._last_tick)
-        trading_idle_seconds_total.labels(cause=self._cause).inc(elapsed)
+        self._settle(current)
+        self._totals[self._cause] += max(0.0, current - self._last_tick)
         self._cause = cause
         self._last_tick = current
-        trading_idle_seconds.labels(cause=cause).set(0.0)
-        for other in IDLE_CAUSES:
-            if other != cause:
-                trading_idle_seconds.labels(cause=other).set(0.0)
 
     def observe(self, now: float | None = None) -> None:
-        current = self.clock() if now is None else now
-        trading_idle_seconds.labels(cause=self._cause).set(
-            max(0.0, current - self._last_tick)
-        )
+        """Kept for callers; the gauges are computed at scrape time."""
 
     def order_submitted(self) -> None:
-        self._last_tick = self.clock()
-        for cause in IDLE_CAUSES:
-            trading_idle_seconds.labels(cause=cause).set(0.0)
+        """An order went out: the blocking cause is cleared, so further idle time is "no signals"
+        until a rejection ticks a cause (the readiness alert excludes no_signals)."""
+        current = self.clock()
+        self._settle(current)
+        self._totals[self._cause] += max(0.0, current - self._last_tick)
+        self._cause = "no_signals"
+        self._last_tick = current
 
 
 binance_used_weight_1m = Gauge(
@@ -386,6 +425,27 @@ strategy_position_ghost_gauge = Gauge(
     "Current count of strategy positions with no matching exchange position",
 )
 
+# #837 — persisted open strategy rows a restart did NOT load because the exchange's
+# quantity on their (symbol, side) is already covered by newer rows (or the key is
+# not held). Non-zero means the ledger holds stale open rows: run the one-shot
+# re-base (POST /admin/strategy-positions/rebase).
+strategy_position_persisted_uncovered_gauge = Gauge(
+    "petrosa_tradeengine_strategy_position_persisted_uncovered",
+    "Persisted open strategy rows not loaded at startup (not covered by the exchange)",
+    ["reason"],
+)
+
+# #831 — positions closed outside tradeengine: where their realized P&L came
+# from. ledger: "strategy_positions" (ghost eviction) or "positions" (open-row
+# reconciler). pnl_source: "exchange_fills" (closing fills attributed),
+# "unattributed" (fills not tied to one position, no P&L) or "missing" (trade
+# history not read, no P&L).
+strategy_position_external_close_total = Counter(
+    "petrosa_tradeengine_strategy_position_external_close_total",
+    "Externally closed positions by ledger and realized P&L source",
+    ["ledger", "pnl_source", "reason"],
+)
+
 # #481 AC3 — close-order emission blocked because the exchange has no matching
 # position. The 2026-06-18 testnet thrash loop fired reduceOnly closes against
 # ghost strategy positions with no exchange counterpart. This is the
@@ -430,6 +490,11 @@ close_qty_clamped_total = Counter(
     "Close-order quantity was clamped (or the close skipped) against the "
     "live Binance position to prevent a sign-inversion overshoot (#586)",
     ["symbol", "side", "outcome"],  # outcome: clamped | skipped_flat
+)
+
+residual_positions = Gauge(
+    "petrosa_tradeengine_residual_positions",
+    "Current exchange position legs with no matching strategy position",
 )
 
 # #497 — current OCO orphan count: positions on Binance that lack the full
@@ -505,6 +570,12 @@ risk_rejections_total = Counter(
     ["reason", "symbol", "exchange"],
 )
 
+signal_outcomes_total = Counter(
+    "tradeengine_signal_outcomes_total",
+    "Terminal outcomes for received signals; outcome values are bounded by the dispatcher contract",
+    ["outcome"],
+)
+
 sizing_cap_total = Counter(
     "tradeengine_sizing_cap_total",
     "Orders whose quantity was reduced by a sizing cap",
@@ -514,6 +585,24 @@ sizing_cap_total = Counter(
 risk_at_stop_total = Gauge(
     "tradeengine_risk_at_stop_total",
     "Planned stop risk for open orders and positions",
+)
+
+drawdown_breach_active = Gauge(
+    "tradeengine_drawdown_breach_active",
+    "1 while a strategy drawdown breach is active, otherwise 0",
+    ["strategy_id"],
+)
+
+realized_loss_usd = Gauge(
+    "tradeengine_realized_loss_usd",
+    "Realized P&L in USD for the most recently closed trade",
+    ["strategy_id", "symbol", "exchange"],
+)
+
+risk_at_stop_usd = Gauge(
+    "tradeengine_risk_at_stop_usd",
+    "Planned stop risk in USD for the most recently closed trade",
+    ["strategy_id", "symbol", "exchange"],
 )
 
 margin_shortfall_usd_total = Counter(
@@ -835,16 +924,20 @@ execution_halt_active = Gauge(
     "NOT the same signal as tradeengine_restricted_mode_status — see #569.",
 )
 
+manual_halt_active = Gauge(
+    "petrosa_tradeengine_manual_halt",
+    "1 when the operator-controlled halt rejects new entries, otherwise 0.",
+)
+
 
 # ============================================================
-# OTel SDK instruments (dual-export — OTLP push to Grafana Alloy)
+# OTel instruments (no-op since #853; see below)
 # ============================================================
-# Per #415: registered ALONGSIDE the prometheus_client instruments above (the
-# Prometheus pull path is unchanged). These flow through the MeterProvider wired
-# by petrosa_otel.setup_telemetry(); get_meter() returns a proxy meter before the
-# provider is installed, so module-level creation is safe. Names mirror the
-# prometheus metric names for cross-system correlation in Grafana.
-meter = get_meter("tradeengine.metrics")
+# Originally added by #415 alongside the prometheus_client instruments above.
+# #853: no-op on purpose. The same names are exported by the Prometheus scrape
+# path; pushing them over OTLP too doubled every sum() alert and the series count.
+# shortcut: all-or-nothing, restore get_meter("tradeengine.metrics") to re-enable.
+meter = NoOpMeter("tradeengine.metrics")
 
 # Order execution
 otel_orders_executed_by_type = meter.create_counter(
@@ -892,9 +985,25 @@ otel_risk_rejections = meter.create_counter(
     "tradeengine_risk_rejections_total",
     description="Total orders rejected by risk management (OTLP dual-export)",
 )
+otel_signal_outcomes_total = meter.create_counter(
+    "tradeengine_signal_outcomes_total",
+    description="Terminal outcomes for received signals (OTLP dual-export)",
+)
 otel_risk_checks = meter.create_counter(
     "tradeengine_risk_checks_total",
     description="Total risk checks performed (OTLP dual-export)",
+)
+otel_drawdown_breach_active = meter.create_gauge(
+    "tradeengine_drawdown_breach_active",
+    description="1 while a strategy drawdown breach is active, otherwise 0 (OTLP dual-export)",
+)
+otel_realized_loss_usd = meter.create_gauge(
+    "tradeengine_realized_loss_usd",
+    description="Realized P&L in USD for the most recently closed trade (OTLP dual-export)",
+)
+otel_risk_at_stop_usd = meter.create_gauge(
+    "tradeengine_risk_at_stop_usd",
+    description="Planned stop risk in USD for the most recently closed trade (OTLP dual-export)",
 )
 
 # #448 — position persist failures (OTLP dual-export)
@@ -959,6 +1068,37 @@ otel_execution_halt_active = meter.create_gauge(
     description="1 when HaltSuspectedDetector has an active halt_suspected condition, else 0 (OTLP dual-export)",
 )
 
+otel_manual_halt_active = meter.create_gauge(
+    "petrosa_tradeengine_manual_halt",
+    description="1 when the operator-controlled halt rejects new entries, otherwise 0",
+)
+
+otel_residual_positions = meter.create_gauge(
+    "petrosa_tradeengine_residual_positions",
+    description="Current exchange position legs with no matching strategy position (OTLP dual-export)",
+)
+
+
+def set_drawdown_breach_active(strategy_id: str, active: bool) -> None:
+    """Update both exports for the current per-strategy breach state."""
+    value = 1 if active else 0
+    drawdown_breach_active.labels(strategy_id=strategy_id).set(value)
+    otel_drawdown_breach_active.set(value, {"strategy_id": strategy_id})
+
+
+def set_manual_halt_active(active: bool) -> None:
+    value = 1 if active else 0
+    manual_halt_active.set(value)
+    otel_manual_halt_active.set(value)
+
+
+def set_residual_positions_count(count: int) -> None:
+    """Update the residual-position gauge in both telemetry exporters."""
+    value = max(0, int(count))
+    residual_positions.set(value)
+    otel_residual_positions.set(value)
+
+
 # #651 — protective-leg lifecycle (OTLP dual-export).
 otel_protective_fill_inversion = meter.create_counter(
     "tradeengine_protective_fill_inversion_total",
@@ -967,4 +1107,23 @@ otel_protective_fill_inversion = meter.create_counter(
 otel_protective_leg_sync_actions = meter.create_counter(
     "tradeengine_protective_leg_sync_actions_total",
     description="Protective-leg lifecycle actions (#651) (OTLP dual-export)",
+)
+
+# #867 - position store sync outcomes, duration and records per sync.
+# OTLP-only: no Prometheus twin exists, so these stay on the real meter (#853).
+# shortcut: a new OTLP-only metric must use otlp_meter and be listed in
+# OTLP_ONLY_INSTRUMENTS in tests/test_otel_metric_instruments.py.
+otlp_meter = get_meter("tradeengine.metrics")
+otel_position_sync_total = otlp_meter.create_counter(
+    "tradeengine_position_sync_total",
+    description="Position store syncs by outcome: success, timeout or error",
+)
+otel_position_sync_duration_seconds = otlp_meter.create_histogram(
+    "tradeengine_position_sync_duration_seconds",
+    description="Duration of one position store sync in seconds",
+    unit="s",
+)
+otel_position_sync_records = otlp_meter.create_histogram(
+    "tradeengine_position_sync_records",
+    description="Open position records handled by one position store sync",
 )

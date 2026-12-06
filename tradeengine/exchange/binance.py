@@ -6,6 +6,7 @@ all types of trading orders including market, limit, stop, and take-profit order
 """
 
 import asyncio
+import functools
 import logging
 import math
 import os
@@ -34,6 +35,13 @@ from tradeengine.protective_leg_mode import CLOSE_POSITION, protective_leg_mode
 from tradeengine.services.rate_monitor import RateLimitMonitor
 
 logger = logging.getLogger(__name__)
+
+# #831/#833: Binance USD-M userTrades/allOrders API limits, from the exchange's documentation
+# (not tunables): one query spans at most 7 days and returns at most 1000 rows,
+# and trade history is kept for 6 months.
+_USER_TRADES_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+_USER_TRADES_PAGE_LIMIT = 1000
+_USER_TRADES_RETENTION_MS = 180 * 24 * 60 * 60 * 1000
 
 # #543: Binance rejects closePosition=true conditional (STOP_MARKET /
 # TAKE_PROFIT_MARKET / STOP / TAKE_PROFIT) orders whose TIF resolves to the
@@ -2237,6 +2245,114 @@ class BinanceFuturesExchange:
         if saw_pnl:
             result["pnl"] = realized_pnl
 
+    async def fetch_user_trades_since(
+        self, symbol: str, start_ms: int, end_ms: int | None = None
+    ) -> list[dict[str, Any]]:
+        """#831: the account's futures trades on ``symbol`` from ``start_ms``.
+
+        Read-only (``GET /fapi/v1/userTrades``), walked in the API's 7-day / 1000-row
+        limits and de-duplicated by trade id. Raises when the client is missing or
+        the range starts before the exchange's trade-history retention, so the
+        caller records the gap instead of a partial history.
+        """
+        if self.client is None:
+            raise RuntimeError("Binance client not initialized")
+        now_ms = int(time.time() * 1000)
+        if now_ms - start_ms > _USER_TRADES_RETENTION_MS:
+            raise ValueError(
+                f"userTrades range starts {start_ms}, beyond the exchange's "
+                "trade-history retention"
+            )
+        return await self._walk_time_windows(
+            self.client.futures_account_trades,
+            symbol,
+            start_ms,
+            end_ms,
+            id_key="id",
+            time_key="time",
+            label="userTrades",
+        )
+
+    async def fetch_all_orders_since(
+        self, symbol: str, start_ms: int, end_ms: int | None = None
+    ) -> list[dict[str, Any]]:
+        """#833: the account's futures orders on ``symbol`` created from ``start_ms``.
+
+        Read-only (``GET /fapi/v1/allOrders``), walked like
+        :meth:`fetch_user_trades_since` and de-duplicated by order id. Binance does
+        not return cancelled/expired orders without a fill once they are older than
+        3 days; filled orders, which carry the ``clientOrderId`` of every fill, are
+        returned.
+        """
+        if self.client is None:
+            raise RuntimeError("Binance client not initialized")
+        now_ms = int(time.time() * 1000)
+        if now_ms - start_ms > _USER_TRADES_RETENTION_MS:
+            raise ValueError(
+                f"allOrders range starts {start_ms}, beyond the exchange's "
+                "order-history retention"
+            )
+        return await self._walk_time_windows(
+            self.client.futures_get_all_orders,
+            symbol,
+            start_ms,
+            end_ms,
+            id_key="orderId",
+            time_key="time",
+            label="allOrders",
+        )
+
+    async def _walk_time_windows(
+        self,
+        call: Any,
+        symbol: str,
+        start_ms: int,
+        end_ms: int | None,
+        *,
+        id_key: str,
+        time_key: str,
+        label: str,
+    ) -> list[dict[str, Any]]:
+        """Walk ``[start_ms, end_ms]`` in 7-day windows and full pages; unique rows by ``id_key``."""
+        now_ms = int(time.time() * 1000)
+        end_ms = now_ms if end_ms is None else min(end_ms, now_ms)
+        loop = asyncio.get_event_loop()
+        rows: dict[Any, dict[str, Any]] = {}
+        window_start = start_ms
+        while window_start <= end_ms:
+            window_end = min(window_start + _USER_TRADES_WINDOW_MS - 1, end_ms)
+            page_start = window_start
+            while True:
+                page = await loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        call,
+                        symbol=symbol,
+                        startTime=page_start,
+                        endTime=window_end,
+                        limit=_USER_TRADES_PAGE_LIMIT,
+                    ),
+                )
+                if not isinstance(page, list):
+                    raise RuntimeError(f"unexpected {label} payload for {symbol}")
+                for row in page:
+                    if isinstance(row, dict):
+                        rows[row.get(id_key)] = row
+                if len(page) < _USER_TRADES_PAGE_LIMIT:
+                    break
+                last_ms = max(int(r.get(time_key, page_start)) for r in page)
+                if last_ms <= page_start:
+                    # A full page inside one millisecond: cannot page further.
+                    raise RuntimeError(
+                        f"{label} page for {symbol} cannot advance past {last_ms}"
+                    )
+                page_start = last_ms
+            window_start = window_end + 1
+        return sorted(
+            rows.values(),
+            key=lambda r: (int(r.get(time_key, 0)), r.get(id_key) or 0),
+        )
+
     async def get_account_info(self) -> dict[str, Any]:
         """Get account information"""
         if not self.initialized:
@@ -2257,6 +2373,7 @@ class BinanceFuturesExchange:
                 "can_withdraw": account_info.get("canWithdraw"),
                 "can_deposit": account_info.get("canDeposit"),
                 "total_wallet_balance": account_info.get("totalWalletBalance"),
+                "total_margin_balance": account_info.get("totalMarginBalance"),
                 "available_balance": account_info.get("availableBalance"),
                 "total_unrealized_profit": account_info.get("totalUnrealizedProfit"),
                 "assets": account_info.get("assets", []),

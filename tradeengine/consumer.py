@@ -30,6 +30,7 @@ from prometheus_client import Counter
 from shared.config import settings
 from tradeengine.defaults import DEFAULT_TRADING_PARAMETERS
 from tradeengine.dispatcher import Dispatcher
+from tradeengine.nats_metrics import instrument_nats_callback
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +171,7 @@ class SignalConsumer:
             self.subscription = await self.nc.subscribe(
                 subscribe_subject,
                 queue="tradeengine-workers",
-                cb=self._message_handler,
+                cb=instrument_nats_callback(self._message_handler),
             )
 
             logger.info(
@@ -190,7 +191,7 @@ class SignalConsumer:
             self.position_subscription = await self.nc.subscribe(
                 "cio.position.>",
                 queue="tradeengine-workers",
-                cb=self._position_lifecycle_handler,
+                cb=instrument_nats_callback(self._position_lifecycle_handler),
             )
             logger.info(
                 "✅ NATS SUBSCRIPTION ACTIVE | Subject: cio.position.> | "
@@ -225,8 +226,9 @@ class SignalConsumer:
 
     async def _message_handler(self, msg: Any) -> None:
         """Handle incoming NATS messages with trace context extraction"""
+        subject = msg.subject if msg else ""
         # CRITICAL: Log at the very start to see if handler is called at all
-        logger.debug("HANDLER CALLED | Subject: %s", msg.subject if msg else "None")
+        logger.debug("HANDLER CALLED | Subject: %s", subject or "None")
         try:
             logger.info(
                 "📨 NATS MESSAGE RECEIVED | Subject: %s | Size: %d bytes",
@@ -430,13 +432,29 @@ class SignalConsumer:
                     outcome_status = result.get("status", "unknown")
                     messages_processed.labels(status=outcome_status).inc()
                     log_prefix = "✅" if outcome_status == "executed" else "⚠️"
-                    logger.info(
-                        "%s NATS MESSAGE PROCESSED | Signal: %s | Status: %s | Result: %s",
-                        log_prefix,
-                        signal.strategy_id,
-                        outcome_status,
-                        result,
-                    )
+                    result_reason = result.get("reason")
+                    execution_result = result.get("execution_result") or {}
+                    if outcome_status != "executed":
+                        logger.warning(
+                            "⚠️ EXECUTE DROPPED | NATS MESSAGE PROCESSED | subject=%s strategy=%s symbol=%s "
+                            "decision_id=%s status=%s reason=%s execution_status=%s result=%s",
+                            msg.subject,
+                            signal.strategy_id,
+                            signal.symbol,
+                            signal.decision_id or "unknown",
+                            outcome_status,
+                            result_reason or "unspecified",
+                            execution_result.get("status", "none"),
+                            result,
+                        )
+                    else:
+                        logger.info(
+                            "%s NATS MESSAGE PROCESSED | Signal: %s | Status: %s | Result: %s",
+                            log_prefix,
+                            signal.strategy_id,
+                            outcome_status,
+                            result,
+                        )
                     logger.debug(
                         "Handler completing successfully for: %s", signal.strategy_id
                     )
@@ -495,6 +513,21 @@ class SignalConsumer:
 
         except Exception as e:
             logger.debug("HANDLER EXCEPTION: %s", e)
+            logger.warning(
+                "EXECUTE DROPPED | subject=%s strategy=%s symbol=%s decision_id=%s "
+                "reason=handler_exception error=%s",
+                msg.subject if msg else "unknown",
+                signal_data.get("strategy_id", "unknown")
+                if isinstance(signal_data, dict)
+                else "unknown",
+                signal_data.get("symbol", "unknown")
+                if isinstance(signal_data, dict)
+                else "unknown",
+                signal_data.get("decision_id", "unknown")
+                if isinstance(signal_data, dict)
+                else "unknown",
+                e,
+            )
             logger.error(
                 "❌ NATS MESSAGE PROCESSING FAILED | Subject: %s | Error: %s",
                 msg.subject,
@@ -513,7 +546,7 @@ class SignalConsumer:
                         timeout=0.5,
                     )
                     logger.info("📤 NATS ERROR RESPONSE SENT to %s", msg.reply)
-                except (TimeoutError, Exception):
+                except Exception:
                     pass  # Don't block on error ACK
 
     async def _position_lifecycle_handler(self, msg: Any) -> None:
@@ -530,21 +563,21 @@ class SignalConsumer:
         subject exclusively, never from the payload.
         """
         subject = msg.subject if msg else ""
-        logger.info(
-            "📨 CIO POSITION LIFECYCLE MESSAGE | Subject: %s | Size: %d bytes",
-            subject,
-            len(msg.data) if msg and msg.data else 0,
-        )
-        parts = subject.split(".")
-        if len(parts) < 4 or parts[0] != "cio" or parts[1] != "position":
-            logger.warning(
-                "cio_position_handler.unexpected_subject subject=%s — ignoring", subject
-            )
-            return
-        action = parts[2]
-        strategy_id = ".".join(parts[3:])
-
         try:
+            logger.info(
+                "📨 CIO POSITION LIFECYCLE MESSAGE | Subject: %s | Size: %d bytes",
+                subject,
+                len(msg.data) if msg and msg.data else 0,
+            )
+            parts = subject.split(".")
+            if len(parts) < 4 or parts[0] != "cio" or parts[1] != "position":
+                logger.warning(
+                    "cio_position_handler.unexpected_subject subject=%s — ignoring",
+                    subject,
+                )
+                return
+            action = parts[2]
+            strategy_id = ".".join(parts[3:])
             decision_payload = json.loads(msg.data.decode())
             if not isinstance(decision_payload, dict):
                 decision_payload = {}

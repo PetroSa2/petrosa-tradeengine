@@ -308,8 +308,6 @@ class DistributedLockManager:
                 ).inc()
                 lease_unavailable_total.labels(op="renew").inc()
                 _rate_limited_lease_warning("renew", exc)
-                # Keep leadership during a transient failure; the deadline is
-                # the authoritative validity boundary and the loop retries.
                 if self.lease_valid_until == float("inf"):
                     self.lease_valid_until = time.monotonic()
             else:
@@ -344,7 +342,7 @@ class DistributedLockManager:
                 "error": str(exc),
                 "current_pod_id": self.pod_id,
             }
-        if not leader:
+        if not leader or leader.get("held") is False:
             return {"status": "no_leader", "current_pod_id": self.pod_id}
         owner = leader.get("owner")
         return {

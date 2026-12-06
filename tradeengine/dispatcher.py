@@ -1,5 +1,7 @@
 import asyncio
+import functools
 import logging
+import math
 import os
 import time
 from datetime import UTC, datetime
@@ -39,11 +41,14 @@ from tradeengine.hedge_netting import (
 from tradeengine.leverage_bound_guard import LeverageBoundGuard
 from tradeengine.leverage_manager import LeverageManager
 from tradeengine.maker_entry import MakerEntryExecutor
+from tradeengine.manual_halt import is_manual_halt_active
 from tradeengine.metrics import (
     TradingIdleTracker,
     atomic_rollback_failed_total,
     close_qty_clamped_total,
     dispatcher_thrash_circuit_open_total,
+    leverage_change_failures_total,
+    leverage_mismatch,
     maker_entry_post_only_rejection_total,
     maker_entry_unfilled_total,
     margin_shortfall_usd_total,
@@ -58,9 +63,12 @@ from tradeengine.metrics import (
     orders_total,
     otel_oco_pair_age_seconds,
     otel_orders_total,
+    otel_signal_outcomes_total,
     risk_at_stop_total,
     risk_checks_total,
     risk_rejections_total,
+    set_residual_positions_count,
+    signal_outcomes_total,
     sizing_cap_total,
     strategy_close_blocked_no_exchange_position_total,
 )
@@ -88,7 +96,11 @@ from tradeengine.services.execution_event_publisher import (
 from tradeengine.services.halt_suspected_detector import halt_suspected_detector
 from tradeengine.services.heartbeat_monitor import HeartbeatMonitor
 from tradeengine.signal_aggregator import SignalAggregator
-from tradeengine.stop_floor import stop_floor
+from tradeengine.stop_floor import (
+    order_stop_contract,
+    stop_contract_tolerance,
+    stop_floor,
+)
 from tradeengine.strategy_position_manager import strategy_position_manager
 from tradeengine.strategy_position_reconciler import (
     StrategyPositionReconciler,
@@ -132,6 +144,106 @@ signals_duplicate = Counter(
     "Total duplicate signals detected and rejected",
     ["strategy", "symbol", "action"],
 )
+
+_RISK_OUTCOME_REASONS = frozenset(
+    {
+        "algo_order_limits",
+        "absolute_position_size",
+        "daily_loss_limits_exceeded",
+        "insufficient_margin",
+        "max_position_size_usd",
+        "portfolio_exposure",
+        "position_limits_exceeded",
+        "position_size_pct",
+        "probe_sizing_unavailable",
+        "refresh_failure",
+        "risk_budget_below_minimum",
+        "risk_sizing_unavailable",
+        "stop_contract_invalid",
+        "stop_floor_unplaceable",
+        "stop_risk_budget",
+        "symbol_not_allowed",
+    }
+)
+
+
+_RISK_REJECTION_SOURCES = frozenset(
+    {"risk_check", "balance", "whitelist", "leverage_bound"}
+)
+
+
+def _signal_outcome(result: dict[str, Any]) -> str:
+    """Return one bounded terminal outcome for a dispatcher result."""
+    status = str(result.get("status", "error"))
+    if status in ("executed", "success"):
+        execution_status = str(result.get("execution_result", {}).get("status", ""))
+        if execution_status in {"error", "rollback_failed"}:
+            return "order_error"
+        if execution_status in {"rejected", "cancelled", "failed", "rolled_back"}:
+            return "order_rejected"
+        return "order_accepted"
+    if status in ("exchange_failed", "risk_rejected"):
+        execution_status = str(result.get("execution_result", {}).get("status", ""))
+        return (
+            "order_error"
+            if execution_status in {"error", "rollback_failed"}
+            else "order_rejected"
+        )
+    if status == "rejected":
+        reason = str(result.get("reason", "other"))
+        source = str(result.get("rejection_source", ""))
+        if reason == "symbol_not_allowed":
+            return "skip_symbol_not_allowed"
+        if reason == "manual_halt":
+            return "skip_halted"
+        if source == "stale_signal":
+            return "skip_stale"
+        if source in {"risk_check", "balance", "whitelist"}:
+            return (
+                f"risk_rejected_{reason}"
+                if reason in _RISK_OUTCOME_REASONS
+                else "risk_rejected_other"
+            )
+        skip_reasons = {
+            "accumulation_cooldown",
+            "cio_enforcement_unauthorized_source",
+            "opposite_position_open",
+            "stop_contract_invalid",
+        }
+        return f"skip_{reason}" if reason in skip_reasons else "skip_other"
+    if status in {"duplicate", "skipped_duplicate"}:
+        return "skip_duplicate"
+    if status == "hold":
+        return "skip_hold"
+    if status == "aborted":
+        return "skip_restricted"
+    if status == "lock_unavailable":
+        return "timeout"
+    return "error"
+
+
+def record_signal_outcome(dispatch_method):
+    @functools.wraps(dispatch_method)
+    async def wrapper(self, signal: Signal) -> dict[str, Any]:
+        signals_received.labels(
+            strategy=signal.strategy_id,
+            symbol=signal.symbol,
+            action=signal.action,
+        ).inc()
+        try:
+            result = await dispatch_method(self, signal)
+        except Exception:
+            outcome = "error"
+            signal_outcomes_total.labels(outcome=outcome).inc()
+            otel_signal_outcomes_total.add(1, {"outcome": outcome})
+            raise
+        outcome = _signal_outcome(result)
+        signal_outcomes_total.labels(outcome=outcome).inc()
+        otel_signal_outcomes_total.add(1, {"outcome": outcome})
+        return result
+
+    return wrapper
+
 
 # OpenTelemetry tracer for business context spans
 tracer = trace.get_tracer(__name__)
@@ -193,6 +305,15 @@ def exchange_name_of(value: Any) -> str:
     if isinstance(value, str) and value.strip():
         return value.strip().lower()
     return DEFAULT_EXCHANGE_NAME
+
+
+async def _load_persisted_open_strategy_rows() -> list[dict[str, Any]]:
+    """#837: every persisted open strategy row (data-manager), for the reconciler's startup load."""
+    from shared.mysql_client import position_client as strategy_store
+    from tradeengine.strategy_position_rebase import OPEN_STATUSES
+
+    # data-manager's query takes flat equality filters only (an operator is a 400)
+    return await strategy_store.list_open_strategy_positions(tuple(OPEN_STATUSES))
 
 
 class OCOManager:
@@ -524,6 +645,7 @@ class OCOManager:
         take_profit_price: float,
         strategy_position_id: str | None = None,  # NEW: Link to strategy position
         entry_price: float | None = None,  # NEW: Strategy's entry price for P&L calc
+        stop_contract: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Place an OCO SL/TP pair under the per-side lock (#651).
 
@@ -541,6 +663,7 @@ class OCOManager:
                 take_profit_price=take_profit_price,
                 strategy_position_id=strategy_position_id,
                 entry_price=entry_price,
+                stop_contract=stop_contract,
             )
 
     async def _place_oco_orders_locked(
@@ -553,6 +676,7 @@ class OCOManager:
         take_profit_price: float,
         strategy_position_id: str | None = None,
         entry_price: float | None = None,
+        stop_contract: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Place SL/TP orders that will cancel each other (OCO behavior)
@@ -760,6 +884,7 @@ class OCOManager:
             position_size_pct=None,
             simulate=False,
             updated_at=None,
+            strategy_metadata={"stop_contract": stop_contract} if stop_contract else {},
         )
 
         # Place Take Profit order
@@ -800,6 +925,15 @@ class OCOManager:
             except Exception as exc:
                 sl_result = {"status": "exception", **_exception_context(exc)}
                 raise
+            effective_stop_loss_price = stop_loss_price
+            for price_key in ("triggerPrice", "trigger_price", "fill_price", "price"):
+                candidate_price = sl_result.get(price_key)
+                try:
+                    if candidate_price is not None and float(candidate_price) > 0:
+                        effective_stop_loss_price = float(candidate_price)
+                        break
+                except (TypeError, ValueError):
+                    continue
             sl_order_id = sl_result.get("order_id")
             if not sl_order_id:
                 self.logger.error(
@@ -850,6 +984,8 @@ class OCOManager:
                     "quantity": float(quantity) if quantity is not None else 0.0,
                     "sl_order_id": sl_order_id,
                     "tp_order_id": tp_order_id,
+                    "stop_loss_price": effective_stop_loss_price,
+                    "take_profit_price": take_profit_price,
                     # #650: leg kind from the placement response (algoId vs
                     # orderId) so the surviving-leg cancel uses the matching
                     # endpoint. Protective legs go through POST algoOrder, so a
@@ -913,6 +1049,8 @@ class OCOManager:
                 return {
                     "sl_order_id": sl_order_id,
                     "tp_order_id": tp_order_id,
+                    "stop_loss_price": effective_stop_loss_price,
+                    "take_profit_price": take_profit_price,
                     "status": "success",
                 }
             else:
@@ -2204,6 +2342,29 @@ class OCOManager:
             return str(on_side[0])
         return None
 
+    @classmethod
+    def _oco_exit_ids(
+        cls,
+        filled_order_id: str,
+        owning_oco: dict[str, Any],
+        order_details: dict[str, Any],
+    ) -> tuple[str | None, str | None]:
+        """#838: (exit_order_id, exit_algo_id) for a filled OCO leg.
+
+        A triggered conditional (algo) leg fills as a different, standard order: its exchange fills
+        (``userTrades``) carry that order's ``orderId``, never the ``algoId``. ``exit_order_id`` is the
+        filled order's id from the resolved order details; the ``algoId`` is kept apart in
+        ``exit_algo_id``. When the fill could not be resolved, ``exit_order_id`` is None (unknown), never
+        the algo id, which would not link to any fill. A standard (non-algo) leg's id is its order id.
+        """
+        leg_kind = (
+            "tp" if str(filled_order_id) == str(owning_oco.get("tp_order_id")) else "sl"
+        )
+        if not cls._leg_is_algo(owning_oco, leg_kind):
+            return str(filled_order_id), None
+        resolved = (order_details or {}).get("orderId")
+        return (str(resolved) if resolved else None), str(filled_order_id)
+
     def _fetch_oco_exit_details(
         self, symbol: str, filled_order_id: str, owning_oco: dict[str, Any]
     ) -> dict[str, Any]:
@@ -2383,12 +2544,16 @@ class OCOManager:
                     if strategy_pos:
                         strategy_id = strategy_pos.get("strategy_id", "unknown")
 
+                    exit_order_id, exit_algo_id = self._oco_exit_ids(
+                        filled_order_id, owning_oco, order_details
+                    )
                     closure = await strategy_position_manager.close_strategy_position(
                         strategy_position_id=strategy_position_id,
                         exit_price=exit_price,
                         exit_quantity=filled_quantity,
                         close_reason=close_reason,
-                        exit_order_id=filled_order_id,
+                        exit_order_id=exit_order_id,
+                        exit_algo_id=exit_algo_id,
                         pnl_unknown=pnl_unknown,
                         exit_fee=order_details.get("commission"),
                         trade_id=str(order_details.get("trade_id", "")) or None,
@@ -2411,7 +2576,7 @@ class OCOManager:
                         exit_price=exit_price,
                         filled_quantity=filled_quantity,
                         pnl=pnl,
-                        filled_order_id=filled_order_id,
+                        filled_order_id=exit_order_id or filled_order_id,
                         close_reason=close_reason,
                         fee=order_details.get("commission"),
                         fee_asset=order_details.get("commission_asset"),
@@ -2437,7 +2602,7 @@ class OCOManager:
                             position_id=str(owning_oco["position_id"]),
                             exit_price=exit_price,
                             exit_qty=filled_quantity,
-                            exit_order_id=str(filled_order_id),
+                            exit_order_id=str(exit_order_id or filled_order_id),
                             exit_time=datetime.now(UTC),
                             close_reason=close_reason,
                             commission=float(order_details["commission"])
@@ -2810,6 +2975,10 @@ class Dispatcher:
 
             # #634: reconcile exchange state at boot instead of trusting the
             # pre-#599 10x values left on symbols that have not traded recently.
+            if self.exchange:
+                self.leverage_manager.binance_client = getattr(
+                    self.exchange, "client", None
+                )
             if self.exchange and getattr(self.exchange, "client", None):
                 from shared.constants import SUPPORTED_SYMBOLS
 
@@ -2904,9 +3073,17 @@ class Dispatcher:
                 # the truth store is available.  AC1 runs an immediate pass
                 # inside start() so any positions left over from a previous
                 # boot get reconciled before the dispatcher accepts work.
+                # #831: read the closing fills (userTrades, read-only) so an
+                # externally closed row records the exchange's realized P&L.
                 self.strategy_position_reconciler = StrategyPositionReconciler(
                     strategy_pos_manager=strategy_position_manager,
                     store=self.user_data_consumer.store,
+                    fills_fetcher=getattr(
+                        self.exchange, "fetch_user_trades_since", None
+                    ),
+                    # #837: after a restart, load the persisted open rows that
+                    # cover the exchange's positions (covered rows only).
+                    persisted_loader=_load_persisted_open_strategy_rows,
                 )
                 try:
                     await self.strategy_position_reconciler.start()
@@ -3179,6 +3356,7 @@ class Dispatcher:
 
         self.last_cache_cleanup = current_time
 
+    @record_signal_outcome
     async def dispatch(self, signal: Signal) -> dict[str, Any]:
         """Dispatch a signal for processing with distributed state management"""
         with tracer.start_as_current_span("dispatcher.dispatch") as span:
@@ -3219,6 +3397,13 @@ class Dispatcher:
                             f"⚠️  RESTRICTED_MODE: Allowing CLOSE action for {signal.symbol} despite lost CIO heartbeat"
                         )
                     else:
+                        self.logger.warning(
+                            "EXECUTE DROPPED | strategy=%s symbol=%s decision_id=%s "
+                            "reason=restricted_mode_cio_heartbeat_lost",
+                            signal.strategy_id,
+                            signal.symbol,
+                            signal.decision_id or "unknown",
+                        )
                         self.logger.critical(
                             f"🛑 FAIL-SAFE ABORT: Rejecting {signal.action.upper()} for {signal.symbol} "
                             f"due to RESTRICTED_MODE (CIO heartbeat lost - LLM reasoning unavailable)"
@@ -3246,18 +3431,19 @@ class Dispatcher:
                             "action": signal.action,
                         }
 
-                # Track signal reception in metrics
-                signals_received.labels(
-                    strategy=signal.strategy_id,
-                    symbol=signal.symbol,
-                    action=signal.action,
-                ).inc()
-
                 # CIO AUDIT ENFORCEMENT (Ticket #304 / P0 #1)
                 # If enforce_cio_audit is True, we only accept BUY/SELL signals from 'petrosa-cio'
                 # This ensures every open signal has passed through the LLM reasoning loop.
                 if self.settings.enforce_cio_audit and signal.action in ("buy", "sell"):
                     if signal.source != "petrosa-cio":
+                        self.logger.warning(
+                            "EXECUTE DROPPED | strategy=%s symbol=%s decision_id=%s "
+                            "reason=cio_enforcement_unauthorized_source source=%s",
+                            signal.strategy_id,
+                            signal.symbol,
+                            signal.decision_id or "unknown",
+                            signal.source,
+                        )
                         self.logger.critical(
                             f"🛑 CIO ENFORCEMENT FAILURE: Rejecting {signal.action.upper()} for {signal.symbol} "
                             f"from UNAUTHORIZED source '{signal.source}'. Expected 'petrosa-cio'."
@@ -3359,6 +3545,14 @@ class Dispatcher:
                         hedge_netting.policy == "block_opposite"
                         and hedge_netting.position_side
                     ):
+                        self.logger.warning(
+                            "EXECUTE DROPPED | strategy=%s symbol=%s decision_id=%s "
+                            "reason=opposite_position_open position_side=%s",
+                            signal.strategy_id,
+                            signal.symbol,
+                            signal.decision_id or "unknown",
+                            hedge_netting.position_side,
+                        )
                         await self._emit_execution_event_from_signal(
                             signal,
                             event_type="rejected",
@@ -3387,9 +3581,14 @@ class Dispatcher:
 
                     if elapsed < ACCUMULATION_COOLDOWN_SECONDS:
                         remaining = ACCUMULATION_COOLDOWN_SECONDS - elapsed
-                        self.logger.info(
-                            f"⏱️ ACCUMULATION COOLDOWN: {signal.symbol} {position_side} "
-                            f"- {remaining:.0f}s remaining (existing qty: {existing_quantity})"
+                        self.logger.warning(
+                            "EXECUTE DROPPED | strategy=%s symbol=%s decision_id=%s "
+                            "reason=accumulation_cooldown remaining_sec=%.0f existing_qty=%s",
+                            signal.strategy_id,
+                            signal.symbol,
+                            signal.decision_id or "unknown",
+                            remaining,
+                            existing_quantity,
                         )
                         span.set_attribute("signal.rejected", True)
                         span.set_attribute("rejection.reason", "accumulation_cooldown")
@@ -3457,6 +3656,42 @@ class Dispatcher:
                     await self._refresh_notional_margin(signal.symbol)
                     order = self._signal_to_order(signal, order_params)
 
+                    if (
+                        not order.reduce_only
+                        and stop_floor.exchange is not None
+                        and order.symbol in stop_floor._inputs
+                    ):
+                        try:
+                            stop_contract = await stop_floor.resolve_stop(
+                                order.symbol,
+                                order.position_side or "",
+                                stop_loss=order.stop_loss,
+                                stop_loss_pct=order.stop_loss_pct,
+                                reference_price=order.target_price,
+                                strategy_id=signal.strategy_id,
+                                timeframe=signal.timeframe,
+                            )
+                            order.stop_loss = stop_contract["stop_price"]
+                            order.stop_loss_pct = stop_contract["stop_pct"]
+                            order.strategy_metadata["stop_contract"] = stop_contract
+                        except (ValueError, TypeError) as exc:
+                            self.logger.warning(
+                                "EXECUTE DROPPED | symbol=%s strategy=%s "
+                                "reason=stop_contract_invalid detail=%s",
+                                order.symbol,
+                                signal.strategy_id,
+                                exc,
+                            )
+                            order.mark_rejected(
+                                source="validation",
+                                reason=f"stop_contract_invalid: {exc}",
+                            )
+                            return {
+                                "status": "rejected",
+                                "reason": "stop_contract_invalid",
+                                "rejection_source": "validation",
+                            }
+
                     # Store signal for strategy position creation later
                     self.order_to_signal[order.order_id] = signal
 
@@ -3499,7 +3734,14 @@ class Dispatcher:
                         }
                     except LockUnavailableError as lock_error:
                         self.trading_idle.tick("lease_unavailable")
-                        self.logger.error("🔒 LOCK SERVICE UNAVAILABLE: %s", lock_error)
+                        self.logger.warning(
+                            "EXECUTE DROPPED | reason=lease_unavailable "
+                            "strategy=%s symbol=%s decision_id=%s error=%s",
+                            signal.strategy_id,
+                            signal.symbol,
+                            signal.decision_id or "unknown",
+                            lock_error,
+                        )
                         signals_processed.labels(
                             status="lock_unavailable", action=signal.action
                         ).inc()
@@ -3535,7 +3777,19 @@ class Dispatcher:
                         "rolled_back",
                         "rollback_failed",
                     ):
-                        result["status"] = "exchange_failed"
+                        if (
+                            _exec_status == "rejected"
+                            and execution_result.get("rejection_source")
+                            in _RISK_REJECTION_SOURCES
+                        ):
+                            # Pre-execution risk refusal: nothing reached the
+                            # exchange. Keep the risk reason, not the gate note.
+                            result["status"] = "risk_rejected"
+                            result["reason"] = execution_result.get(
+                                "reason", "risk_rejected"
+                            )
+                        else:
+                            result["status"] = "exchange_failed"
                     else:
                         result["status"] = "executed"
 
@@ -3575,9 +3829,14 @@ class Dispatcher:
                         "no_signals",
                     ):
                         self.trading_idle.tick(reason)
-                    self.logger.info(
-                        f"⛔ SIGNAL REJECTED: {signal.strategy_id} | "
-                        f"Reason: {result.get('reason', 'Unknown')}"
+                    self.logger.warning(
+                        "EXECUTE DROPPED | strategy=%s symbol=%s decision_id=%s "
+                        "reason=%s rejection_source=%s",
+                        signal.strategy_id,
+                        signal.symbol,
+                        signal.decision_id or "unknown",
+                        result.get("reason", "Unknown"),
+                        result.get("rejection_source", "unknown"),
                     )
                     signals_processed.labels(
                         status="rejected", action=signal.action
@@ -3634,22 +3893,36 @@ class Dispatcher:
         binance_client = (
             getattr(self.exchange, "client", None) if self.exchange else None
         )
-        if order.simulate or not binance_client:
+        if order.simulate:
             return True
 
         target_leverage = order.leverage
         if target_leverage is None:
             target_leverage = self.settings.te_default_leverage
-            self.logger.info(
-                f"ℹ️ Signal for {order.symbol} carried no leverage — falling "
-                f"back to configured default TE_DEFAULT_LEVERAGE="
-                f"{target_leverage}x"
+            self.logger.warning(
+                "Signal for %s carried no leverage; using fallback "
+                "target=%sx actual=unknown (TE_DEFAULT_LEVERAGE)",
+                order.symbol,
+                target_leverage,
             )
+
+        if not binance_client:
+            self.logger.warning(
+                "Binance client unavailable for leverage management for %s: "
+                "target=%sx actual=unknown",
+                order.symbol,
+                target_leverage,
+            )
+            leverage_mismatch.labels(symbol=order.symbol).set(1)
+            leverage_change_failures_total.labels(
+                symbol=order.symbol, code="no_client"
+            ).inc()
+            return True
 
         try:
             self.leverage_manager.binance_client = binance_client
             return await self.leverage_manager.ensure_leverage(
-                order.symbol, target_leverage
+                order.symbol, target_leverage, force_refresh=True
             )
         except Exception as lev_exc:
             self.logger.warning(
@@ -4071,6 +4344,40 @@ class Dispatcher:
         """
         if getattr(order, "reduce_only", False) or getattr(order, "simulate", False):
             return None
+        try:
+            contract = order_stop_contract(order)
+            if contract is not None:
+                if order.stop_loss_pct is None or not math.isclose(
+                    order.stop_loss_pct, contract["stop_pct"], abs_tol=1e-12
+                ):
+                    raise ValueError("carried stop fraction differs from contract")
+                refreshed = await stop_floor.resolve_stop(
+                    order.symbol,
+                    contract["side"],
+                    stop_loss=contract["stop_price"],
+                    reference_price=contract["reference_price"],
+                    strategy_id=contract.get("strategy_id"),
+                    timeframe=contract.get("timeframe"),
+                )
+                if not refreshed["placeable"]:
+                    raise ValueError(
+                        f"stop contract not placeable (original={contract['stop_price']} "
+                        f"refreshed={refreshed['stop_price']})"
+                    )
+                tolerance = stop_contract_tolerance(
+                    stop_floor.exchange, order.symbol, contract["stop_price"]
+                )
+                if abs(refreshed["stop_price"] - contract["stop_price"]) > tolerance:
+                    raise ValueError(
+                        f"stop contract moved beyond tolerance (original={contract['stop_price']} "
+                        f"refreshed={refreshed['stop_price']} tolerance={tolerance})"
+                    )
+                order.stop_loss = refreshed["stop_price"]
+                order.stop_loss_pct = refreshed["stop_pct"]
+                order.strategy_metadata["stop_contract"] = refreshed
+                return None
+        except (ValueError, TypeError) as exc:
+            return await self._reject_sizing(order, "stop_contract_invalid", str(exc))
         floor = stop_floor.floor(
             order.symbol, strategy_id=(order.strategy_metadata or {}).get("strategy_id")
         )
@@ -4112,9 +4419,40 @@ class Dispatcher:
             "rejection_source": "risk_check",
         }
 
+    async def _reject_manual_halt(self, order: TradeOrder) -> dict[str, Any]:
+        order.mark_rejected(source="risk_check", reason="manual_halt")
+        risk_rejections_total.labels(
+            reason="manual_halt", symbol=order.symbol, exchange=order.exchange
+        ).inc()
+        risk_checks_total.labels(
+            check_type="manual_halt",
+            result="rejected",
+            exchange=order.exchange,
+        ).inc()
+        self.logger.warning(
+            "EXECUTE DROPPED | symbol=%s side=%s reason=manual_halt",
+            order.symbol,
+            order.side,
+        )
+        await self._emit_execution_event_from_order(
+            order,
+            {"status": "rejected"},
+            event_type="rejected",
+            reason="manual_halt",
+        )
+        _record_orders_total("rejected", order.symbol, order.exchange)
+        return {
+            "status": "rejected",
+            "reason": "manual_halt",
+            "rejection_source": "risk_check",
+        }
+
     async def _execute_order_with_consensus(self, order: TradeOrder) -> dict[str, Any]:
         """Execute order with distributed consensus"""
         try:
+            if is_manual_halt_active() and not order.reduce_only:
+                return await self._reject_manual_halt(order)
+
             # The USD cap runs first so every later check sees the quantity that will be sent.
             # Probe sizing first (smallest valid order), then the optional USD ceiling on the result.
             for sizing in (
@@ -5198,6 +5536,9 @@ class Dispatcher:
 
         start_time = time.time()
 
+        if is_manual_halt_active() and not order.reduce_only:
+            return await self._reject_manual_halt(order)
+
         with tracer.start_as_current_span("dispatcher.execute_order") as span:
             # Add business context attributes to span
             span.set_attribute("order.id", order.order_id or "unknown")
@@ -5724,6 +6065,69 @@ class Dispatcher:
             fee_asset=order_obj.get("N"),
         )
 
+    async def _emit_untracked_protective_fill(self, order_obj: dict[str, Any]) -> None:
+        """Publish a triggered protective fill whose MARKET order is untracked."""
+        from tradeengine.strategy_position_manager import strategy_position_manager
+
+        symbol = str(order_obj.get("s", ""))
+        position_side = position_side_of(order_obj.get("ps"))
+        if strategy_position_manager is None or not symbol or not position_side:
+            return
+
+        positions = [
+            pos
+            for pos in strategy_position_manager.get_all_open_strategy_positions()
+            if pos.get("symbol") == symbol and pos.get("side") == position_side
+        ]
+        if not positions:
+            return
+        position = positions[0]
+
+        def _number(value: Any) -> float | None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        fill_price = _number(order_obj.get("L")) or _number(order_obj.get("ap"))
+        quantity = _number(order_obj.get("l")) or _number(order_obj.get("z"))
+        if fill_price is None or quantity is None:
+            return
+        fee = _number(order_obj.get("n"))
+        timestamp = order_obj.get("T")
+        fill_time = datetime.now(UTC)
+        if isinstance(timestamp, int | float):
+            fill_time = datetime.fromtimestamp(
+                timestamp / 1000 if timestamp > 1e12 else timestamp, tz=UTC
+            )
+
+        await execution_event_publisher.publish(
+            event_type="filled",
+            strategy_id=str(position.get("strategy_id") or "unknown"),
+            order_id=str(order_obj.get("i", "")),
+            reason="protective_leg_triggered_fill",
+            decision_id=position.get("decision_id"),
+            timestamp=fill_time,
+            client_order_id=position.get("client_order_id"),
+            idempotency_key=f"{order_obj.get('i')}:{order_obj.get('t', '')}",
+            extra={
+                "symbol": symbol,
+                "side": order_obj.get("S"),
+                "position_side": position_side,
+                "fill_price": fill_price,
+                "price": fill_price,
+                "fill_quantity": quantity,
+                "fill_qty": quantity,
+                "fee": fee,
+                "fee_asset": order_obj.get("N"),
+                "fee_status": "known" if fee is not None else "unknown",
+                "trade_id": str(order_obj.get("t", "")) or None,
+                "algo_id": order_obj.get("a"),
+                "reduce_only": True,
+                "close_reason": "protective_leg_triggered",
+            },
+        )
+
     async def _on_user_data_fill(
         self, order_obj: dict[str, Any], *, _deferred: bool = False
     ) -> None:
@@ -5754,6 +6158,22 @@ class Dispatcher:
                 "STOP",
                 "TAKE_PROFIT",
             ):
+                if (
+                    is_reduce_only
+                    and order_type == "MARKET"
+                    and not any(
+                        order_id
+                        in {
+                            str(pair.get("sl_order_id", "")),
+                            str(pair.get("tp_order_id", "")),
+                        }
+                        for pairs in getattr(
+                            getattr(self, "oco_manager", None), "active_oco_pairs", {}
+                        ).values()
+                        for pair in (pairs if isinstance(pairs, list) else [pairs])
+                    )
+                ):
+                    await self._emit_untracked_protective_fill(order_obj)
                 await self._record_reduce_only_fill(order_obj)
                 # #651: a closing fill can shrink, flatten or (testnet
                 # residual) invert the side — run the post-fill inversion
@@ -6441,6 +6861,10 @@ class Dispatcher:
                 )
                 entry_price = 0.0
 
+            contracted_stop = order_stop_contract(order)
+            if contracted_stop is not None:
+                entry_price = contracted_stop["reference_price"]
+
             # #501 AC2: re-anchor a STALE reference price to live market.
             # The old code only fell back to live market when entry_price <= 0.
             # A non-zero-but-stale signal price (order.target_price =
@@ -6448,7 +6872,11 @@ class Dispatcher:
             # SL/TP percentages were computed off a suspect anchor. Force the
             # live-market fallback whenever the resolved entry_price deviates
             # beyond the symbol's PERCENT_PRICE band from the current market.
-            if entry_price > 0 and self.exchange is not None:
+            if (
+                entry_price > 0
+                and self.exchange is not None
+                and contracted_stop is None
+            ):
                 entry_price = await self._reanchor_entry_price_if_stale(
                     order.symbol, entry_price
                 )
@@ -6553,13 +6981,17 @@ class Dispatcher:
                 )
 
                 try:
-                    floor_in_force = stop_floor.floor(
-                        order.symbol,
-                        strategy_id=(order.strategy_metadata or {}).get("strategy_id"),
-                    )
-                    sl_safety_floor_pct = floor_in_force.fraction
-                    # Logged on every use, with sigma_1h, H and q (petrosa-tradeengine#742)
-                    self.logger.info(floor_in_force.log_line())
+                    if contracted_stop is not None:
+                        sl_safety_floor_pct = contracted_stop["min_distance_pct"] / 100
+                    else:
+                        floor_in_force = stop_floor.floor(
+                            order.symbol,
+                            strategy_id=(order.strategy_metadata or {}).get(
+                                "strategy_id"
+                            ),
+                        )
+                        sl_safety_floor_pct = floor_in_force.fraction
+                        self.logger.info(floor_in_force.log_line())
                 except Exception:
                     sl_safety_floor_pct = 0.06
 
@@ -6573,6 +7005,10 @@ class Dispatcher:
                         min_distance_pct=sl_safety_floor_pct,
                     )
                     if sl_corr.was_corrected:
+                        if contracted_stop is not None:
+                            raise ValueError(
+                                "stop contract requires direction correction"
+                            )
                         self.logger.warning(
                             f"⚠️ SL DIRECTION FIX ({position_side_for_check}): "
                             f"{sl_corr.reason}"
@@ -6657,6 +7093,10 @@ class Dispatcher:
                             # unplaceable stop.
                             return
                         if mkt_decision.was_reanchored:
+                            if contracted_stop is not None:
+                                raise ValueError(
+                                    "stop contract invalidated by market movement"
+                                )
                             self.logger.warning(
                                 f"⚠️ SL MARKET-SIDE RE-ANCHOR "
                                 f"({position_side_for_check}): {mkt_decision.reason}"
@@ -6745,6 +7185,9 @@ class Dispatcher:
                     f"strategy_position_id={strategy_position_id}, entry_price={entry_price}"
                 )
 
+                contract_kwargs = (
+                    {"stop_contract": contracted_stop} if contracted_stop else {}
+                )
                 oco_result = await self.oco_manager.place_oco_orders(
                     position_id=order.position_id or "",
                     symbol=order.symbol,
@@ -6754,6 +7197,7 @@ class Dispatcher:
                     take_profit_price=order.take_profit or 0.0,
                     strategy_position_id=strategy_position_id,  # NEW
                     entry_price=entry_price,  # NEW
+                    **contract_kwargs,
                 )
 
                 if oco_result["status"] == "success":
@@ -6782,6 +7226,12 @@ class Dispatcher:
                                     strategy_position_id=strategy_position_id,
                                     sl_order_id=oco_result.get("sl_order_id"),
                                     tp_order_id=oco_result.get("tp_order_id"),
+                                    stop_loss_price=oco_result.get(
+                                        "stop_loss_price", order.stop_loss
+                                    ),
+                                    take_profit_price=oco_result.get(
+                                        "take_profit_price", order.take_profit
+                                    ),
                                 )
                             )
                         except Exception as exc:
@@ -6957,8 +7407,26 @@ class Dispatcher:
                         adjusted_price,
                         adjustment_msg,
                     ) = await self.exchange.validate_and_adjust_price_for_percent_filter(
-                        order.symbol, order.stop_loss, "STOP_LOSS"
+                        order.symbol,
+                        order.stop_loss,
+                        "STOP_LOSS",
+                        **(
+                            {
+                                "min_safe_distance_pct": order_stop_contract(order)[
+                                    "min_distance_pct"
+                                ]
+                            }
+                            if order_stop_contract(order)
+                            else {}
+                        ),
                     )
+                    if order_stop_contract(order) and (
+                        adjusted_price is None
+                        or not math.isclose(
+                            adjusted_price, order.stop_loss, abs_tol=1e-10
+                        )
+                    ):
+                        raise ValueError("stop contract cannot be placed unchanged")
                     # AC4 of #424: adjuster returns (False, None, reason) when
                     # the requested SL cannot satisfy both PERCENT_PRICE and
                     # the safety floor (e.g. SL would land within 6% of
@@ -6991,6 +7459,11 @@ class Dispatcher:
                         adjusted_stop_loss = adjusted_price
                 except Exception as validation_error:
                     # Log validation error but continue (fail open)
+                    risk_checks_total.labels(
+                        check_type="sl_price_validation",
+                        result="bypassed",
+                        exchange=order.exchange,
+                    ).inc()
                     self.logger.warning(
                         f"Failed to validate stop loss price for {order.symbol}: {validation_error}. "
                         f"Proceeding with original price."
@@ -7134,6 +7607,11 @@ class Dispatcher:
                         adjusted_take_profit = adjusted_price
                 except Exception as validation_error:
                     # Log validation error but continue (fail open)
+                    risk_checks_total.labels(
+                        check_type="tp_price_validation",
+                        result="bypassed",
+                        exchange=order.exchange,
+                    ).inc()
                     self.logger.warning(
                         f"Failed to validate take profit price for {order.symbol}: {validation_error}. "
                         f"Proceeding with original price."
@@ -7308,6 +7786,115 @@ class Dispatcher:
                 {"symbol": symbol, "side": position_side}, positions
             )
         return None
+
+    async def _reconcile_close_residual(
+        self, symbol: str, position_side: str, reason: str
+    ) -> list[dict[str, Any]]:
+        """Close exchange residuals that have no strategy-side position."""
+        if self.exchange is None or not hasattr(self.exchange, "get_position_info"):
+            return []
+        try:
+            raw_positions = await self.exchange.get_position_info()
+        except Exception:
+            self.logger.warning(
+                "Close residual reconciliation lookup failed for %s",
+                symbol,
+                exc_info=True,
+            )
+            return []
+        if not isinstance(raw_positions, list):
+            return []
+
+        local_positions = getattr(self.position_manager, "positions", {})
+        if not isinstance(local_positions, dict):
+            local_positions = {}
+        residuals: list[dict[str, Any]] = []
+        for raw in raw_positions:
+            if not isinstance(raw, dict):
+                continue
+            if raw.get("symbol") != symbol:
+                continue
+            side = str(raw.get("positionSide", "BOTH")).upper()
+            if side not in ("LONG", "SHORT"):
+                continue
+            try:
+                quantity = abs(float(raw.get("positionAmt", 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            if quantity <= 1e-9:
+                continue
+            local = local_positions.get((symbol, side), {})
+            if not isinstance(local, dict):
+                local = {}
+            try:
+                local_quantity = abs(
+                    float(local.get("quantity", local.get("amount", 0)) or 0)
+                )
+            except (TypeError, ValueError, AttributeError):
+                local_quantity = 0.0
+            if local_quantity > 1e-9:
+                continue
+            residual = {"symbol": symbol, "side": side, "quantity": quantity}
+            residuals.append(residual)
+
+        set_residual_positions_count(len(residuals))
+        for residual in residuals:
+            side = str(residual["side"])
+            quantity = float(residual["quantity"])
+            self.logger.critical(
+                "RESIDUAL_DETECTED symbol=%s side=%s quantity=%s reason=%s",
+                symbol,
+                side,
+                quantity,
+                reason,
+            )
+            residual_order = TradeOrder(
+                symbol=symbol,
+                side="sell" if side == "LONG" else "buy",
+                type=OrderType.MARKET,
+                amount=quantity,
+                target_price=None,
+                stop_loss=None,
+                take_profit=None,
+                conditional_price=None,
+                conditional_direction=None,
+                conditional_timeout=None,
+                iceberg_quantity=None,
+                client_order_id=None,
+                order_id=f"residual_close_{symbol}_{side}_{int(time.time())}",
+                status=OrderStatus.PENDING,
+                filled_amount=0.0,
+                average_price=None,
+                position_id=None,
+                position_side=side,
+                exchange="binance",
+                reduce_only=True,
+                time_in_force=TimeInForce.GTC,
+                position_size_pct=None,
+                simulate=False,
+                updated_at=None,
+            )
+            try:
+                result = await self.exchange.execute(residual_order)
+                await alert_publisher.publish(
+                    alert_name="residual_position_detected",
+                    severity="critical",
+                    payload={
+                        "symbol": symbol,
+                        "side": side,
+                        "quantity": quantity,
+                        "remediation_status": result.get("status", "unknown"),
+                    },
+                )
+            except Exception:
+                self.logger.error(
+                    "Residual close failed for %s %s quantity=%s",
+                    symbol,
+                    side,
+                    quantity,
+                    exc_info=True,
+                )
+        return residuals
 
     async def close_position_with_cleanup(
         self,
@@ -7546,6 +8133,9 @@ class Dispatcher:
             # its explicit-quantity legs (the follow-up passes absorb
             # positionRisk lag after the MARKET fill).
             self._request_leg_sync(symbol, position_side, f"close:{reason}")
+
+            if position_closed:
+                await self._reconcile_close_residual(symbol, position_side, reason)
 
             # Step 3: Persist the actual exchange fill. Do not mark a row
             # closed from the requested quantity or a zero placeholder price.

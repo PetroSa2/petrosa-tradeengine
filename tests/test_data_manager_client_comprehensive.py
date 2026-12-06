@@ -6,8 +6,8 @@ from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from petrosa_contracts import LeverageStatus, TradingConfig, TradingConfigAudit
 
-from contracts.trading_config import LeverageStatus, TradingConfig, TradingConfigAudit
 from shared.constants import UTC
 from tradeengine.services.data_manager_client import DataManagerClient
 
@@ -44,9 +44,8 @@ class TestDataManagerClientBasic:
         with patch.object(data_manager_client, "_client") as mock_client:
             mock_client.query = AsyncMock(side_effect=Exception("Connection error"))
 
-            config = await data_manager_client.get_global_config()
-            # Should return None on error
-            assert config is None
+            with pytest.raises(Exception, match="Connection error"):
+                await data_manager_client.get_global_config()
 
     @pytest.mark.asyncio
     async def test_get_symbol_config(self, data_manager_client):
@@ -64,9 +63,8 @@ class TestDataManagerClientBasic:
         with patch.object(data_manager_client, "_client") as mock_client:
             mock_client.query = AsyncMock(side_effect=Exception("Connection error"))
 
-            config = await data_manager_client.get_symbol_config("BTCUSDT")
-            # Should return None on error
-            assert config is None
+            with pytest.raises(Exception, match="Connection error"):
+                await data_manager_client.get_symbol_config("BTCUSDT")
 
     @pytest.mark.asyncio
     async def test_health_check(self, data_manager_client):
@@ -135,7 +133,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_global_config(self, data_manager_client):
         """Test setting global config"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(parameters={"leverage": 10}, created_by="test_user")
 
@@ -151,7 +149,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_global_config_with_upserted_count(self, data_manager_client):
         """Test setting global config with upserted_count"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(parameters={"leverage": 10}, created_by="test_user")
 
@@ -166,7 +164,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_global_config_failure(self, data_manager_client):
         """Test setting global config with failure"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(parameters={"leverage": 10}, created_by="test_user")
 
@@ -181,7 +179,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_global_config_with_error(self, data_manager_client):
         """Test setting global config with error"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(parameters={"leverage": 10}, created_by="test_user")
 
@@ -226,7 +224,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_symbol_config(self, data_manager_client):
         """Test setting symbol config"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(
             symbol="BTCUSDT", parameters={"leverage": 10}, created_by="test_user"
@@ -243,7 +241,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_symbol_config_no_symbol(self, data_manager_client):
         """Test setting symbol config without symbol"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(parameters={"leverage": 10}, created_by="test_user")
 
@@ -253,7 +251,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_symbol_config_with_error(self, data_manager_client):
         """Test setting symbol config with error"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(
             symbol="BTCUSDT", parameters={"leverage": 10}, created_by="test_user"
@@ -334,13 +332,13 @@ class TestDataManagerClientConfigManagement:
         with patch.object(data_manager_client, "_client") as mock_client:
             mock_client.query = AsyncMock(side_effect=Exception("Connection error"))
 
-            config = await data_manager_client.get_symbol_side_config("BTCUSDT", "LONG")
-            assert config is None
+            with pytest.raises(Exception, match="Connection error"):
+                await data_manager_client.get_symbol_side_config("BTCUSDT", "LONG")
 
     @pytest.mark.asyncio
     async def test_set_symbol_side_config(self, data_manager_client):
         """Test setting symbol-side config"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(
             symbol="BTCUSDT",
@@ -360,7 +358,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_symbol_side_config_no_symbol(self, data_manager_client):
         """Test setting symbol-side config without symbol"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(
             side="LONG", parameters={"leverage": 10}, created_by="test_user"
@@ -372,7 +370,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_symbol_side_config_no_side(self, data_manager_client):
         """Test setting symbol-side config without side"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(
             symbol="BTCUSDT", parameters={"leverage": 10}, created_by="test_user"
@@ -384,7 +382,7 @@ class TestDataManagerClientConfigManagement:
     @pytest.mark.asyncio
     async def test_set_symbol_side_config_with_error(self, data_manager_client):
         """Test setting symbol-side config with error"""
-        from contracts.trading_config import TradingConfig
+        from petrosa_contracts import TradingConfig
 
         config = TradingConfig(
             symbol="BTCUSDT",
@@ -567,8 +565,16 @@ class TestDataManagerClientAuditTrail:
         with patch.object(data_manager_client, "_client") as mock_client:
             mock_client.query = AsyncMock(side_effect=Exception("Connection error"))
 
-            trail = await data_manager_client.get_audit_trail()
-            assert trail == []
+            with pytest.raises(Exception, match="Connection error"):
+                await data_manager_client.get_audit_trail()
+
+    @pytest.mark.asyncio
+    async def test_get_audit_trail_with_invalid_model(self, data_manager_client):
+        with patch.object(data_manager_client, "_client") as mock_client:
+            mock_client.query = AsyncMock(return_value={"data": [{"_id": "invalid"}]})
+
+            with pytest.raises(Exception):
+                await data_manager_client.get_audit_trail()
 
 
 class TestDataManagerClientLeverageStatus:
@@ -613,8 +619,8 @@ class TestDataManagerClientLeverageStatus:
         with patch.object(data_manager_client, "_client") as mock_client:
             mock_client.query = AsyncMock(side_effect=Exception("Connection error"))
 
-            status = await data_manager_client.get_leverage_status("BTCUSDT")
-            assert status is None
+            with pytest.raises(Exception, match="Connection error"):
+                await data_manager_client.get_leverage_status("BTCUSDT")
 
     @pytest.mark.asyncio
     async def test_set_leverage_status(self, data_manager_client):
@@ -721,5 +727,15 @@ class TestDataManagerClientLeverageStatus:
         with patch.object(data_manager_client, "_client") as mock_client:
             mock_client.query = AsyncMock(side_effect=Exception("Connection error"))
 
-            status_list = await data_manager_client.get_all_leverage_status()
-            assert status_list == []
+            with pytest.raises(Exception, match="Connection error"):
+                await data_manager_client.get_all_leverage_status()
+
+    @pytest.mark.asyncio
+    async def test_get_all_leverage_status_with_invalid_model(
+        self, data_manager_client
+    ):
+        with patch.object(data_manager_client, "_client") as mock_client:
+            mock_client.query = AsyncMock(return_value={"data": [{"_id": "invalid"}]})
+
+            with pytest.raises(Exception):
+                await data_manager_client.get_all_leverage_status()

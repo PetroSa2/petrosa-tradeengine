@@ -22,6 +22,7 @@ from prometheus_client import Counter
 
 from shared.config import settings
 from shared.constants import UTC
+from tradeengine.json_safe import json_safe
 
 logger = logging.getLogger(__name__)
 tracer = trace.get_tracer(__name__)
@@ -34,6 +35,7 @@ EventType = Literal[
     "partial_fill",
     "position_force_closed_no_stops",
     "position_closed",
+    "unattributed_exchange_close",
 ]
 _VALID_EVENT_TYPES: set[str] = {
     "placed",
@@ -42,6 +44,7 @@ _VALID_EVENT_TYPES: set[str] = {
     "partial_fill",
     "position_force_closed_no_stops",
     "position_closed",
+    "unattributed_exchange_close",
 }
 
 
@@ -148,10 +151,13 @@ class ExecutionEventPublisher:
             # Skip keys that would clobber required fields.
             for k, v in extra.items():
                 if k not in payload and (
-                    v is not None or event_type == "position_closed"
+                    v is not None
+                    or event_type in {"position_closed", "unattributed_exchange_close"}
                 ):
                     payload[k] = v
-        return payload
+        # Every field is made JSON-safe here, for every event type: a datetime or Decimal in ``extra``
+        # (position_closed carried ``exit_time``) used to fail the whole publish (petrosa-tradeengine#780).
+        return json_safe(payload, utc=True)
 
     async def publish(
         self,

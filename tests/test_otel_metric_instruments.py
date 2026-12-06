@@ -3,7 +3,7 @@ the existing prometheus_client instruments in tradeengine/metrics.py (dual-expor
 Per #497: verify OCO orphan metrics are also dual-exported (OTel + prometheus_client).
 """
 
-from opentelemetry.metrics import Counter, Histogram, UpDownCounter
+from opentelemetry.metrics import Counter, Histogram, NoOpMeter, UpDownCounter
 from prometheus_client import (
     Counter as PromCounter,
     Gauge as PromGauge,
@@ -12,6 +12,12 @@ from prometheus_client import (
 
 from tradeengine import metrics
 
+# OTLP-only series (no prometheus_client twin): must stay on the real meter.
+OTLP_ONLY_INSTRUMENTS = [
+    "otel_position_sync_total",
+    "otel_position_sync_duration_seconds",
+    "otel_position_sync_records",
+]
 OTEL_COUNTERS = [
     "otel_orders_executed_by_type",
     "otel_order_failures",
@@ -83,3 +89,31 @@ class TestOCOOrphanDualExport:
     def test_prometheus_oco_orphan_count_exists(self):
         """prometheus_client oco_orphan_count Gauge must now exist (AC2 of #497)."""
         assert isinstance(metrics.oco_orphan_count, PromGauge)
+
+
+class TestSingleExport853:
+    """#853: business metrics are exported once (Prometheus), never pushed over OTLP."""
+
+    def test_meter_is_noop(self):
+        assert isinstance(metrics.meter, NoOpMeter)
+
+    def test_every_prometheus_backed_instrument_is_noop(self):
+        names = [
+            n
+            for n in dir(metrics)
+            if n.startswith("otel_") and n not in OTLP_ONLY_INSTRUMENTS
+        ]
+        assert names
+        for n in names:
+            assert type(getattr(metrics, n)).__name__.startswith("NoOp"), n
+
+    def test_otlp_only_instruments_not_noop(self):
+        """position_sync_* has no scrape twin; a NoOp meter would silence it."""
+        for n in OTLP_ONLY_INSTRUMENTS:
+            assert not type(getattr(metrics, n)).__name__.startswith("NoOp"), n
+        assert not isinstance(metrics.otlp_meter, NoOpMeter)
+
+    def test_noop_calls_do_not_raise(self):
+        metrics.otel_oco_orphan_count.add(1, {"symbol": "X"})
+        metrics.otel_oco_pair_age_seconds.set(3, {"symbol": "X"})
+        assert metrics.otel_positions_opened.add(1) is None

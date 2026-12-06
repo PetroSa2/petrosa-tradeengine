@@ -19,6 +19,7 @@ from tradeengine.metrics import (
     restricted_mode_persist_failures_total,
     restricted_mode_status,
 )
+from tradeengine.nats_metrics import instrument_nats_callback
 from tradeengine.services.data_manager_client import DataManagerClient
 
 logger = logging.getLogger(__name__)
@@ -117,7 +118,9 @@ class HeartbeatMonitor:
                 allow_reconnect=True,
                 name="tradeengine-heartbeat-monitor",
             )
-            await self.nats_client.subscribe(self.subject, cb=self._message_handler)
+            await self.nats_client.subscribe(
+                self.subject, cb=instrument_nats_callback(self._message_handler)
+            )
 
             # AC: Set initial heartbeat time to start time to detect initial timeout
             self.last_heartbeat_time = time.time()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,6 +17,8 @@ from tradeengine.stop_floor import (
     max_placeable_fraction,
     noise_floor,
     noise_multiplier,
+    order_stop_contract,
+    stop_contract_tolerance,
     stop_floor,
     technical_floor,
 )
@@ -65,6 +68,13 @@ def test_max_placeable_fraction_keeps_the_adjusters_margin():
     assert max_placeable_fraction(1.05, 0.95) == pytest.approx(
         min(1.05 * 0.99 - 1, 1 - 0.95 * 1.01)
     )
+
+
+def test_stop_contract_tolerance_uses_tick_or_precision_fallback():
+    exchange = _exchange(tick="0.1")
+    assert stop_contract_tolerance(exchange, BTC, 50_000.0) == pytest.approx(0.1)
+    exchange.symbol_info = {}
+    assert stop_contract_tolerance(exchange, BTC, 50_000.0) == pytest.approx(0.0005)
 
 
 # --- the provider --------------------------------------------------------------------------------
@@ -197,6 +207,121 @@ async def test_data_manager_failure_falls_back():
 
 
 @pytest.mark.asyncio
+async def test_missing_risk_report_recovers_sigma_from_hourly_candles():
+    client = MagicMock()
+    now = datetime.now(UTC)
+    candles = [
+        {
+            "timestamp": (now - timedelta(hours=168 - index)).isoformat(),
+            "close": str(50_000.0 + index * 10),
+        }
+        for index in range(169)
+    ]
+    client.request = AsyncMock(side_effect=[{"symbols": {}}, {"data": candles}])
+    provider = StopFloorProvider()
+    provider.configure(client, _exchange(), [BTC])
+
+    await provider.refresh()
+
+    result = provider.floor(BTC)
+    assert result.source == "derived"
+    assert result.sigma_1h is not None
+    assert result.n_returns >= 168
+    candle_call = client.request.await_args_list[1]
+    assert candle_call.args[:2] == ("GET", "/data/candles/historic")
+    assert candle_call.kwargs["params"] == {
+        "pair": BTC,
+        "period": "1h",
+        "start": candle_call.kwargs["params"]["start"],
+        "end": candle_call.kwargs["params"]["end"],
+        "limit": 1000,
+        "offset": 0,
+        "sort_order": "desc",
+    }
+    start = datetime.fromisoformat(candle_call.kwargs["params"]["start"])
+    end = datetime.fromisoformat(candle_call.kwargs["params"]["end"])
+    assert end - start == timedelta(days=60)
+
+
+@pytest.mark.asyncio
+async def test_stale_risk_report_recovers_sigma_from_hourly_candles():
+    client = MagicMock()
+    now = datetime.now(UTC)
+    candles = [
+        {
+            "timestamp": (now - timedelta(hours=168 - index)).isoformat(),
+            "close": str(50_000.0 + index * 10),
+        }
+        for index in range(169)
+    ]
+    stale = _risk_inputs(extra={"as_of": (now - timedelta(hours=2)).isoformat()})
+    client.request = AsyncMock(side_effect=[stale, {"data": candles}])
+    provider = StopFloorProvider()
+    provider.configure(client, _exchange(), [BTC])
+
+    await provider.refresh()
+
+    result = provider.floor(BTC)
+    assert result.source == "derived"
+    assert result.reason is None
+    assert result.sigma_1h is not None
+    assert client.request.await_args_list[1].args[:2] == (
+        "GET",
+        "/data/candles/historic",
+    )
+
+
+@pytest.mark.asyncio
+async def test_invalid_risk_report_timestamp_triggers_bounded_recovery():
+    client = MagicMock()
+    now = datetime.now(UTC)
+    candles = [
+        {
+            "timestamp": (now - timedelta(hours=168 - index)).isoformat(),
+            "close": str(50_000.0 + index * 10),
+        }
+        for index in range(169)
+    ]
+    invalid = _risk_inputs(extra={"as_of": "not-a-timestamp"})
+    client.request = AsyncMock(side_effect=[invalid, {"data": candles}])
+    provider = StopFloorProvider()
+    provider.configure(client, _exchange(), [BTC])
+
+    await provider.refresh()
+
+    result = provider.floor(BTC)
+    assert result.source == "derived"
+    assert result.sigma_1h is not None
+    assert len(client.request.await_args_list) == 2
+    recovery_call = client.request.await_args_list[1]
+    assert recovery_call.args[:2] == ("GET", "/data/candles/historic")
+    assert recovery_call.kwargs["params"]["limit"] == 1000
+    assert recovery_call.kwargs["params"]["offset"] == 0
+
+
+@pytest.mark.asyncio
+async def test_sparse_hourly_candles_keep_the_labelled_fallback():
+    client = MagicMock()
+    now = datetime.now(UTC)
+    candles = [
+        {
+            "timestamp": (now - timedelta(hours=4 - index)).isoformat(),
+            "close": "50000",
+        }
+        for index in range(5)
+    ]
+    client.request = AsyncMock(side_effect=[{"symbols": {}}, {"data": candles}])
+    provider = StopFloorProvider()
+    provider.configure(client, _exchange(), [BTC])
+
+    await provider.refresh()
+
+    result = provider.floor(BTC)
+    assert result.source == "fallback"
+    assert result.reason == "sigma_1h_insufficient"
+
+
+@pytest.mark.asyncio
 async def test_missing_exchange_filters_fall_back():
     exchange = _exchange()
     exchange._get_current_price = AsyncMock(side_effect=RuntimeError("no price"))
@@ -220,6 +345,43 @@ async def test_an_explicit_env_floor_pins_the_value(monkeypatch):
     result = provider.floor(BTC)
     assert result.source == "env"
     assert result.placeable is True
+
+
+@pytest.mark.asyncio
+async def test_stop_contract_prefers_signal_level_and_is_self_consistent():
+    provider = await _provider()
+    contract = await provider.resolve_stop(
+        BTC,
+        "LONG",
+        stop_loss_pct=0.03,
+        reference_price=50_000.0,
+        strategy_id="s1",
+        timeframe="5m",
+    )
+
+    assert contract["source"] == "signal"
+    assert contract["stop_pct"] == pytest.approx(0.03, abs=1e-5)
+    assert contract["stop_price"] == pytest.approx(48_500.0, abs=0.1)
+    assert contract["placeable"] is True
+
+    order = SimpleNamespace(
+        symbol=BTC,
+        position_side="LONG",
+        stop_loss=contract["stop_price"],
+        strategy_metadata={"stop_contract": contract},
+    )
+    assert order_stop_contract(order) == contract
+
+
+@pytest.mark.asyncio
+async def test_stop_contract_requires_exchange_inputs():
+    client = MagicMock()
+    client.request = AsyncMock(return_value={"symbols": {}})
+    provider = StopFloorProvider()
+    provider.configure(client, None, [BTC])
+
+    with pytest.raises(ValueError, match="exchange inputs unavailable"):
+        await provider.resolve_stop(BTC, "LONG", reference_price=50_000.0)
 
 
 # --- unplaceable floor: skip the order -----------------------------------------------------------
@@ -377,3 +539,21 @@ def test_the_module_level_provider_is_the_one_the_dispatcher_uses():
 
     assert dispatcher_module.stop_floor is stop_floor
     assert math.isfinite(noise_multiplier(0.1))
+
+
+@pytest.mark.asyncio
+async def test_long_stop_above_the_reference_raises_stop_not_protective():
+    """te#829: the case /state turned into a 500 (mean_reversion_scalper LONG, 2026-11-05)."""
+    from tradeengine.stop_floor import StopNotProtectiveError
+
+    provider = await _provider()
+    with pytest.raises(StopNotProtectiveError) as raised:
+        await provider.resolve_stop(
+            BTC, "LONG", stop_loss=50_100.0, reference_price=50_000.0
+        )
+    assert isinstance(
+        raised.value, ValueError
+    )  # existing ValueError handlers still apply
+    assert raised.value.side == "LONG"
+    assert raised.value.stop_loss == 50_100.0
+    assert raised.value.reference_price == 50_000.0

@@ -14,6 +14,7 @@ os.environ["OTEL_PYTHON_LOGGING_AUTO_INSTRUMENTATION_ENABLED"] = "false"
 os.environ.update(
     {
         "ENVIRONMENT": "test",
+        "DEPLOYMENT_TIER": "qa",
         "LOG_LEVEL": "DEBUG",
         "NATS_URL": "nats://localhost:4222",
         "BINANCE_API_KEY": "test_api_key",

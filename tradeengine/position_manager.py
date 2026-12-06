@@ -4,6 +4,7 @@ Position Manager - Tracks positions and enforces risk limits through data-manage
 
 import asyncio
 import logging
+import time
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -42,6 +43,11 @@ from tradeengine.metrics import (
     entry_fill_unknown_fee_total,
     exchange_truth_shadow_delta_total,
     otel_algo_orders_open,
+    otel_position_sync_duration_seconds,
+    otel_position_sync_records,
+    otel_position_sync_total,
+    otel_realized_loss_usd,
+    otel_risk_at_stop_usd,
     portfolio_exposure_cap_ratio,
     portfolio_exposure_ratio,
     position_close_persist_failures_total,
@@ -56,6 +62,8 @@ from tradeengine.metrics import (
     positions_losing_total,
     positions_opened_total,
     positions_winning_total,
+    realized_loss_usd,
+    risk_at_stop_usd,
     total_daily_pnl_usd,
     total_position_value_usd,
     total_realized_pnl_usd,
@@ -73,6 +81,19 @@ def _decimal(value: Any, default: str = "0") -> Decimal:
         return Decimal(str(value if value is not None else default))
     except (InvalidOperation, ValueError):
         return Decimal(default)
+
+
+def _exchange_position_value(snapshot: Any) -> float:
+    quantity = abs(float(snapshot.quantity))
+    if not quantity:
+        return 0.0
+    mark_price = float(snapshot.mark_price or 0.0)
+    if mark_price <= 0 and snapshot.entry_price:
+        direction = 1.0 if snapshot.side == "LONG" else -1.0
+        mark_price = float(snapshot.entry_price) + (
+            float(snapshot.unrealized_pnl or 0.0) / quantity * direction
+        )
+    return quantity * (mark_price or float(snapshot.entry_price))
 
 
 class PositionManager:
@@ -97,6 +118,8 @@ class PositionManager:
         self._daily_loss_base: float | None = None
         self.last_sync_time: datetime | None = None
         self.sync_lock = asyncio.Lock()
+        self._store_sync_task: asyncio.Task[None] | None = None
+        self._store_sync_pending = False
         self.settings = Settings()
         self.exchange = exchange
         self.portfolio_value_last_update: datetime | None = None
@@ -403,6 +426,70 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Failed to load positions from exchange: {e}")
 
+    async def _sync_one_record(self, record: dict[str, Any]) -> str:
+        """Sync one position record to the trading store."""
+        position_id = record.get("position_id")
+        if not position_id:
+            logger.warning("Skipping position sync without position_id")
+            return "success"
+        position_data = dict(record)
+        position_data.setdefault("avg_price", position_data.get("entry_price", 0.0))
+        position_data.setdefault(
+            "last_update", position_data.get("entry_time", datetime.now(UTC))
+        )
+        position_data["updated_at"] = datetime.now(UTC)
+        legacy_upsert = position_client._legacy_override("upsert_position")
+        if legacy_upsert is not None:
+            await legacy_upsert(position_data)
+            return "success"
+        current = await position_client.get_position(str(position_id))
+        if not current or current.get("status") != "open":
+            self.position_records.pop(str(position_id), None)
+            return "success"
+        mutable = {
+            key: position_data[key]
+            for key in (
+                "quantity",
+                "avg_price",
+                "unrealized_pnl",
+                "last_update",
+                "updated_at",
+            )
+            if key in position_data
+        }
+        persist_result = await position_client.update_position(
+            str(position_id), mutable
+        )
+        if not persist_result.ok:
+            logger.warning(
+                "Data Manager sync persist failed for position %s (non-critical): %s",
+                position_id,
+                persist_result.error,
+            )
+            return "error"
+        return "success"
+
+    def _schedule_store_sync(self) -> None:
+        """Run the store sync in the background so it never delays risk orders.
+
+        One sync runs at a time; a request made while one runs triggers a single
+        follow-up pass, so no fill is left unsynced.
+        """
+        if self._store_sync_task is not None and not self._store_sync_task.done():
+            self._store_sync_pending = True
+            return
+        self._store_sync_task = asyncio.create_task(self._run_store_sync())
+
+    async def _run_store_sync(self) -> None:
+        while True:
+            self._store_sync_pending = False
+            try:
+                await self._sync_positions_to_store()
+            except Exception as exc:
+                logger.warning("Data Manager sync failed (non-critical): %s", exc)
+            if not self._store_sync_pending:
+                return
+
     async def _sync_positions_to_store(self) -> None:
         """Sync mutable position fields to the MongoDB-backed trading store."""
         async with self.sync_lock:
@@ -416,40 +503,49 @@ class PositionManager:
                         if position.get("position_id")
                     ]
 
-                for record in records:
-                    position_id = record.get("position_id")
-                    if not position_id:
-                        logger.warning("Skipping position sync without position_id")
-                        continue
-                    position_data = dict(record)
-                    position_data.setdefault(
-                        "avg_price", position_data.get("entry_price", 0.0)
-                    )
-                    position_data.setdefault(
-                        "last_update",
-                        position_data.get("entry_time", datetime.now(UTC)),
-                    )
-                    position_data["updated_at"] = datetime.now(UTC)
-                    legacy_upsert = position_client._legacy_override("upsert_position")
-                    if legacy_upsert is not None:
-                        await legacy_upsert(position_data)
-                        continue
-                    current = await position_client.get_position(str(position_id))
-                    if not current or current.get("status") != "open":
-                        self.position_records.pop(str(position_id), None)
-                        continue
-                    mutable = {
-                        key: position_data[key]
-                        for key in (
-                            "quantity",
-                            "avg_price",
-                            "unrealized_pnl",
-                            "last_update",
-                            "updated_at",
-                        )
-                        if key in position_data
-                    }
-                    await position_client.update_position(str(position_id), mutable)
+                started = time.monotonic()
+                budget = self.settings.te_position_sync_budget_s
+                semaphore = asyncio.Semaphore(
+                    max(1, self.settings.te_position_sync_concurrency)
+                )
+
+                async def _bounded(record: dict[str, Any]) -> str:
+                    async with semaphore:
+                        try:
+                            return await asyncio.wait_for(
+                                self._sync_one_record(record), timeout=budget
+                            )
+                        except TimeoutError:
+                            logger.warning(
+                                "Data Manager sync timed out for position %s "
+                                "(budget %.2fs, non-critical, continuing)",
+                                record.get("position_id"),
+                                budget,
+                            )
+                            return "timeout"
+                        except Exception as exc:
+                            logger.warning(
+                                "Data Manager sync failed for position %s "
+                                "(non-critical): %s",
+                                record.get("position_id"),
+                                exc,
+                            )
+                            return "error"
+
+                results = await asyncio.gather(*(_bounded(r) for r in records))
+                outcome = (
+                    "timeout"
+                    if "timeout" in results
+                    else "error"
+                    if "error" in results
+                    else "success"
+                )
+                labels = {"environment": self.settings.environment}
+                otel_position_sync_total.add(1, {**labels, "outcome": outcome})
+                otel_position_sync_duration_seconds.record(
+                    time.monotonic() - started, labels
+                )
+                otel_position_sync_records.record(len(records), labels)
 
                 # The rollover helper already persisted the new-day zero.
                 if not rolled_over:
@@ -484,6 +580,7 @@ class PositionManager:
             return False
 
         snapshots = store.get_positions()
+        journal = self.positions
         self.positions = {
             key: {
                 "symbol": snapshot.symbol,
@@ -493,8 +590,10 @@ class PositionManager:
                 "unrealized_pnl": snapshot.unrealized_pnl,
                 "realized_pnl": 0.0,
                 "total_cost": 0.0,
-                "total_value": snapshot.quantity * snapshot.entry_price,
-                "entry_time": snapshot.updated_at,
+                "total_value": _exchange_position_value(snapshot),
+                "entry_time": journal.get(key, {}).get(
+                    "entry_time", snapshot.updated_at
+                ),
                 "last_update": snapshot.updated_at,
                 "status": "open",
             }
@@ -747,18 +846,9 @@ class PositionManager:
                 f"total_value=${total_value:.2f}"
             )
 
-            # CRITICAL FIX: Data Manager sync must NOT block risk management orders
-            # Use short timeout to prevent hanging - position already updated in memory
-            try:
-                await asyncio.wait_for(self._sync_positions_to_store(), timeout=2.0)
-            except TimeoutError:
-                logger.warning(
-                    f"⚠️  Data Manager sync timed out for {symbol} {position_side} (non-critical, continuing)"
-                )
-            except Exception as data_manager_error:
-                logger.warning(
-                    f"⚠️  Data Manager sync failed for {symbol} {position_side} (non-critical): {data_manager_error}"
-                )
+            # Data Manager sync must NOT block risk management orders: run it in
+            # the background; position is already updated in memory.
+            self._schedule_store_sync()
 
         except Exception as e:
             logger.error(f"Error updating position for {symbol} {position_side}: {e}")
@@ -1163,6 +1253,7 @@ class PositionManager:
         trade_id: str | None = None,
         fee_asset: str | None = None,
         closed_by_strategy_id: str | None = None,
+        close_actor: str | None = None,
     ) -> dict[str, Any] | None:
         """Record a full or partial exchange fill against a position row.
 
@@ -1271,6 +1362,8 @@ class PositionManager:
                 - float(cumulative_commission),
                 "duration_seconds": duration_seconds,
                 "close_reason": close_reason,
+                "close_actor": close_actor
+                or self._close_actor_for_reason(close_reason),
                 "final_commission": cumulative_commission,
                 "pnl_unknown": pnl_unknown,
                 "fee_status": "known" if fee_known else "unknown",
@@ -1350,6 +1443,7 @@ class PositionManager:
                     "exit_price": update_data["exit_price"],
                     "exit_time": effective_exit_time,
                     "reason": close_reason,
+                    "actor": update_data["close_actor"],
                     "exit_order_id": exit_order_id,
                     "pnl_basis": "unknown" if pnl_unknown else "fifo_attributed",
                     "pnl": update_data["pnl"],
@@ -1360,6 +1454,50 @@ class PositionManager:
         except Exception as e:
             logger.error("Error recording position close %s: %s", position_id, e)
             return None
+
+    @staticmethod
+    def _close_actor_for_reason(close_reason: str) -> str:
+        if close_reason in {"stop_loss", "take_profit"}:
+            return "protective_leg"
+        if close_reason == "reconciled_to_exchange":
+            return "reconciler"
+        if close_reason in {"naked_position_grace_expired", "malformed_position"}:
+            return "remediator"
+        if close_reason == "manual":
+            return "manual"
+        if close_reason in {"exposure_cap", "cio_scale_out"}:
+            return "exposure_cap"
+        return "tradeengine"
+
+    async def publish_unattributed_exchange_close(
+        self,
+        *,
+        position_id: str,
+        symbol: str,
+        side: str,
+        quantity: float,
+        exit_price: float | None,
+        exit_order_id: str,
+        exit_time: datetime,
+    ) -> None:
+        await execution_event_publisher.publish(
+            event_type="unattributed_exchange_close",
+            strategy_id="unknown",
+            order_id=exit_order_id,
+            reason="unattributed_exchange_close",
+            timestamp=exit_time,
+            client_order_id=position_id,
+            idempotency_key=f"unattributed_exchange_close:{exit_order_id}:{position_id}",
+            extra={
+                "position_id": position_id,
+                "symbol": symbol,
+                "position_side": side,
+                "closed_quantity": quantity,
+                "exit_price": exit_price,
+                "exit_time": exit_time,
+                "actor": "unknown",
+            },
+        )
 
     def _queue_close_retry(
         self,
@@ -1444,6 +1582,29 @@ class PositionManager:
             entry_commission = position_data.get("commission_total") or 0.0
             final_commission = position_data.get("final_commission") or 0.0
             total_commission = entry_commission + final_commission
+
+            if position_data.get("status") == "closed" and pnl_after_fees is not None:
+                labels = {
+                    "strategy_id": strategy_id,
+                    "symbol": symbol,
+                    "exchange": exchange,
+                }
+                entry_price_decimal = _decimal(position_data.get("entry_price"))
+                stop_price = position_data.get("stop_loss_price")
+                quantity = _decimal(
+                    position_data.get(
+                        "entry_quantity", position_data.get("quantity", 0.0)
+                    )
+                )
+                stop_risk = (
+                    abs(entry_price_decimal - _decimal(stop_price)) * quantity
+                    if stop_price is not None
+                    else Decimal("0")
+                )
+                realized_loss_usd.labels(**labels).set(float(pnl_after_fees))
+                risk_at_stop_usd.labels(**labels).set(float(stop_risk))
+                otel_realized_loss_usd.set(float(pnl_after_fees), labels)
+                otel_risk_at_stop_usd.set(float(stop_risk), labels)
 
             # Increment position closed counter
             positions_closed_total.labels(
@@ -2167,8 +2328,10 @@ class PositionManager:
                     # The cost basis of the open quantity: the exchange's entry price is its average, so a
                     # position of 0.673 ETH at 2710.40 costs 1824, not just the last fill (#737).
                     "total_cost": v.quantity * v.entry_price,
-                    "total_value": v.quantity * v.entry_price,
-                    "entry_time": v.updated_at,
+                    "total_value": _exchange_position_value(v),
+                    "entry_time": self.positions.get(k, {}).get(
+                        "entry_time", v.updated_at
+                    ),
                     "last_update": v.updated_at,
                     "status": "open",
                     "source": "exchange",
@@ -2223,6 +2386,15 @@ class PositionManager:
                     )
 
         return self.positions.copy()
+
+    def get_positions_source(self) -> str:
+        """Return the source represented by the current position accessor."""
+        return (
+            "exchange"
+            if TE_EXCHANGE_TRUTH_STORE_ENABLED == "on"
+            and self.exchange_truth_store is not None
+            else "local"
+        )
 
     def get_position(
         self, symbol: str, position_side: str | None = None
@@ -2530,9 +2702,11 @@ class PositionManager:
         )
         failures = getattr(self, "_entry_persist_failures_consecutive", 0)
         degraded = failures >= threshold
+        positions = self.get_positions()
         return {
             "status": "degraded" if degraded else "healthy",
-            "positions_count": len(self.positions),
+            "positions_count": len(positions),
+            "positions_source": self.get_positions_source(),
             "last_sync": (
                 self.last_sync_time.isoformat() if self.last_sync_time else None
             ),

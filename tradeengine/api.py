@@ -4,7 +4,7 @@ import os
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import nats.errors
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
@@ -48,6 +48,10 @@ from tradeengine.api_config_routes import (
     router as config_router,
     set_config_manager,
 )
+from tradeengine.api_exchange_history_routes import (
+    router as exchange_history_router,
+    set_exchange as set_history_exchange,
+)
 from tradeengine.api_filter_routes import (
     router as filter_router,
     set_config_manager as set_filter_config_manager,
@@ -59,12 +63,13 @@ from tradeengine.dispatcher import Dispatcher
 from tradeengine.equity_peak import equity_peak_tracker
 from tradeengine.exchange.binance import BinanceFuturesExchange
 from tradeengine.exchange.simulator import SimulatorExchange
+from tradeengine.manual_halt import manual_halt_state
 from tradeengine.position_health_guard import (
     PositionStopsHealthResponse,
     check_position_stops,
 )
 from tradeengine.services.execution_event_publisher import execution_event_publisher
-from tradeengine.stop_floor import stop_floor
+from tradeengine.stop_floor import StopNotProtectiveError, stop_floor
 from tradeengine.strategy_position_manager import (
     strategy_position_manager as _strategy_position_manager,
 )
@@ -377,6 +382,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         _te_settings.te_open_row_reconcile_max_excess_quantity
                     ),
                     max_excess_ratio=_te_settings.te_open_row_reconcile_max_excess_ratio,
+                    # #831: closing fills (userTrades, read-only) for the closes it books.
+                    fills_fetcher=binance_exchange.fetch_user_trades_since,
                 ),
             )
             await _reconciler.start()
@@ -661,13 +668,33 @@ app.include_router(config_router)
 # Include filter API routes
 app.include_router(filter_router)
 
+# #833: read-only account fills/orders for data-manager's ground truth
+app.include_router(exchange_history_router)
+
 # Initialize components
 settings = Settings()
 binance_exchange = BinanceFuturesExchange()
+set_history_exchange(binance_exchange)
 simulator_exchange = SimulatorExchange()
 dispatcher = Dispatcher(exchange=binance_exchange)
 
 logger = logging.getLogger(__name__)
+
+
+def _get_positions_source() -> str:
+    """Return the source represented by the dispatcher position accessor."""
+    source_getter = getattr(dispatcher.position_manager, "get_positions_source", None)
+    if callable(source_getter):
+        source = source_getter()
+        if isinstance(source, str):
+            return source
+    return (
+        "exchange"
+        if TE_EXCHANGE_TRUTH_STORE_ENABLED == "on"
+        and getattr(dispatcher.position_manager, "exchange_truth_store", None)
+        is not None
+        else "local"
+    )
 
 
 class HealthResponse(BaseModel):
@@ -686,6 +713,7 @@ class AccountResponse(BaseModel):
     balances: dict[str, Any]
     total_balance_usdt: float
     positions: dict[str, Any]
+    positions_source: str
     pnl: dict[str, Any]
     risk_metrics: dict[str, Any]
 
@@ -740,6 +768,7 @@ async def health_check() -> HealthResponse:
             "binance_exchange": await binance_exchange.health_check(),
             "simulator_exchange": await simulator_exchange.health_check(),
             "audit_logger": audit_logger.health(),
+            "manual_halt": manual_halt_state(),
         }
 
         # Determine overall status
@@ -1129,7 +1158,16 @@ async def get_account_info() -> AccountResponse:
             "simulator": {},
             "combined": {},
         }
+        authoritative_positions = dispatcher.position_manager.get_positions()
         combined_positions: dict[str, Any] = {}
+        for key, position in authoritative_positions.items():
+            symbol = position.get("symbol") or (
+                key[0] if isinstance(key, tuple) else str(key)
+            )
+            side = position.get("position_side") or (
+                key[1] if isinstance(key, tuple) and len(key) > 1 else "BOTH"
+            )
+            combined_positions[f"{symbol}:{side}"] = position
         combined_pnl: dict[str, Any] = {}
 
         def safe_float(val: Any, default: float = 0.0) -> float:
@@ -1179,7 +1217,6 @@ async def get_account_info() -> AccountResponse:
                         combined_balances["binance"][asset_name] = balance
                         combined_balances["combined"][asset_name] = balance.copy()
 
-            combined_positions.update(binance_account.get("positions", {}))
             combined_pnl.update(binance_account.get("pnl", {}))
 
         # Merge simulator data
@@ -1215,7 +1252,6 @@ async def get_account_info() -> AccountResponse:
                     else:
                         combined_balances["combined"][asset_name] = balance.copy()
 
-            combined_positions.update(simulator_account.get("positions", {}))
             combined_pnl.update(simulator_account.get("pnl", {}))
 
         # Calculate total USDT balance based on futures margin
@@ -1275,6 +1311,7 @@ async def get_account_info() -> AccountResponse:
             balances=combined_balances,
             total_balance_usdt=total_balance_usdt,
             positions=combined_positions,
+            positions_source=_get_positions_source(),
             pnl=combined_pnl,
             risk_metrics=risk_metrics,
         )
@@ -1534,6 +1571,12 @@ async def get_active_signals(
 async def get_state(
     symbol: str = Query(..., description="Target symbol for state context"),
     side: str | None = Query(None, description="Position side (LONG, SHORT)"),
+    stop_contract_version: int | None = Query(None, ge=1, le=1),
+    stop_loss: float | None = Query(None, gt=0, allow_inf_nan=False),
+    stop_loss_pct: float | None = Query(None, gt=0, lt=1, allow_inf_nan=False),
+    reference_price: float | None = Query(None, gt=0, allow_inf_nan=False),
+    timeframe: str | None = Query(None, max_length=16),
+    strategy_id: str | None = Query(None, max_length=128),
 ) -> dict[str, Any]:
     """
     Returns real-time portfolio, risk, and environment stats for the CIO.
@@ -1546,6 +1589,16 @@ async def get_state(
     """
     try:
         state = dispatcher.get_cio_state(symbol)
+        if stop_contract_version == 1:
+            state["risk_limits"]["stop_contract"] = await stop_floor.resolve_stop(
+                symbol,
+                side or "",
+                stop_loss=stop_loss,
+                stop_loss_pct=stop_loss_pct,
+                reference_price=reference_price,
+                timeframe=timeframe,
+                strategy_id=strategy_id,
+            )
         state["drawdown"] = equity_peak_tracker.state()
         await commission_rates.ensure(symbol)
         state["commission"] = commission_rates.get(symbol)
@@ -1556,6 +1609,24 @@ async def get_state(
         if cap["max_position_size_usd"] is not None:
             state["risk_limits"]["max_position_size_usd"] = cap["max_position_size_usd"]
         return state
+    except StopNotProtectiveError as e:
+        # The signal's stop is invalid input, not an engine failure: 422 lets the CIO reject the
+        # signal instead of fail-safe blocking it as PORTFOLIO_CONTEXT_UNAVAILABLE (te#829).
+        logger.warning(
+            f"State request rejected for {symbol}: stop_not_protective side={e.side} "
+            f"stop_loss={e.stop_loss} reference_price={e.reference_price} "
+            f"strategy_id={strategy_id}"
+        )
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "stop_not_protective",
+                "message": str(e),
+                "side": e.side,
+                "stop_loss": e.stop_loss,
+                "reference_price": e.reference_price,
+            },
+        ) from e
     except Exception as e:
         logger.error(f"Error getting state for {symbol}: {e}")
         raise HTTPException(
@@ -1569,8 +1640,8 @@ async def get_positions(
         None, description="Filter by trading symbol (e.g., BTCUSDT)"
     ),
     side: str | None = Query(None, description="Filter by position side (LONG, SHORT)"),
-    status: str | None = Query(
-        None, description="Filter by position status (open, closed)"
+    status: Literal["open", "closed", "all"] | None = Query(
+        None, description="Filter by position status (open, closed, all)"
     ),
     min_size: float | None = Query(None, description="Minimum position size filter"),
     max_size: float | None = Query(None, description="Maximum position size filter"),
@@ -1617,7 +1688,7 @@ async def get_positions(
                 p for p in filtered_positions if p.get("side") == side
             ]
 
-        if status:
+        if status and status != "all":
             filtered_positions = [
                 p for p in filtered_positions if p.get("status") == status
             ]
@@ -1660,10 +1731,8 @@ async def get_positions(
         return {
             "status": "success",
             "data": paginated_positions,
-            # AC3 (#459 — 446-C): "source" field indicates the authoritative data source
-            "source": "exchange"
-            if TE_EXCHANGE_TRUTH_STORE_ENABLED == "on"
-            else "local",
+            # AC3 (#459 — 446-C): "source" reflects the accessor's authority.
+            "source": _get_positions_source(),
             "pagination": {
                 "total": total_count,
                 "limit": limit,
@@ -1756,6 +1825,108 @@ async def force_reconcile_positions() -> dict[str, Any]:
         "divergences": divergences,
         "timestamp": datetime.now(UTC).isoformat(),
     }
+
+
+@app.post("/admin/strategy-positions/rebase")
+async def rebase_strategy_positions(
+    dry_run: bool = Query(True, description="Plan only (default); false applies"),
+    max_closures: int = Query(2000, ge=0, le=10000),
+    run_id: str | None = Query(None, description="Defaults to a timestamped id"),
+) -> dict[str, Any]:
+    """#837: one-shot, ledger-only re-base of persisted open strategy rows onto the exchange's positions.
+
+    Dry run by default. Applying writes only strategy-row updates through data-manager, each audited in
+    ``strategy_metadata.reconcile_rebase`` (undo with ``/admin/strategy-positions/rebase/rollback``). No order
+    is placed, cancelled or amended.
+    """
+    from decimal import Decimal
+
+    from shared.mysql_client import position_client as strategy_store
+    from tradeengine.strategy_position_rebase import OPEN_STATUSES, run_rebase
+
+    store = getattr(_strategy_position_manager, "exchange_truth_store", None)
+    if store is None or not getattr(store, "is_ready", False):
+        raise HTTPException(status_code=503, detail="exchange truth store not ready")
+    exchange_quantities = {
+        key: Decimal(str(abs(snap.quantity)))
+        for key, snap in store.get_positions().items()
+        if snap.quantity
+    }
+    rows = await strategy_store.list_open_strategy_positions(tuple(OPEN_STATUSES))
+
+    async def update_row(strategy_position_id: str, update: dict[str, Any]) -> bool:
+        result = await strategy_store.update_strategy_position(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
+    return await run_rebase(
+        rows=rows,
+        exchange_quantities=exchange_quantities,
+        update_row=update_row,
+        manager=_strategy_position_manager,
+        fills_fetcher=binance_exchange.fetch_user_trades_since,
+        run_id=run_id or f"rebase-{datetime.now(UTC):%Y%m%dT%H%M%SZ}",
+        dry_run=dry_run,
+        max_closures=max_closures,
+    )
+
+
+@app.post("/admin/strategy-positions/rebase/repair-pnl")
+async def repair_strategy_positions_rebase_pnl(
+    run_id: str = Query(..., min_length=1),
+    dry_run: bool = Query(True, description="Plan only (default); false writes"),
+) -> dict[str, Any]:
+    """#837 follow-up: write the realized P&L that a re-base run's attributed closures left null.
+
+    Re-reads the closing fills (read-only userTrades) of each row the run closed as ``exchange_fills`` with a
+    null P&L, and writes exit price, quantity, P&L and fees through data-manager, audited in
+    ``reconcile_rebase.pnl_repair``. Ledger only: no order is placed, cancelled or amended.
+    """
+    from shared.mysql_client import position_client as strategy_store
+    from tradeengine.strategy_position_rebase import run_pnl_repair
+
+    rows = await strategy_store.list_strategy_positions(
+        {"strategy_metadata.reconcile_rebase.run_id": run_id}
+    )
+
+    async def update_row(strategy_position_id: str, update: dict[str, Any]) -> bool:
+        result = await strategy_store.update_strategy_position(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
+    return await run_pnl_repair(
+        rows=rows,
+        update_row=update_row,
+        fills_fetcher=binance_exchange.fetch_user_trades_since,
+        run_id=run_id,
+        dry_run=dry_run,
+    )
+
+
+@app.post("/admin/strategy-positions/rebase/rollback")
+async def rollback_strategy_positions_rebase(
+    run_id: str = Query(..., min_length=1),
+    dry_run: bool = Query(True, description="Count only (default); false restores"),
+) -> dict[str, Any]:
+    """#837: restore every row a re-base run closed, from the rows' own audit records."""
+    from shared.mysql_client import position_client as strategy_store
+    from tradeengine.strategy_position_rebase import run_rollback
+
+    rows = await strategy_store.list_strategy_positions(
+        {"strategy_metadata.reconcile_rebase.run_id": run_id}
+    )
+
+    async def update_row(strategy_position_id: str, update: dict[str, Any]) -> bool:
+        result = await strategy_store.update_strategy_position(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
+    return await run_rollback(
+        rows=rows, update_row=update_row, run_id=run_id, dry_run=dry_run
+    )
 
 
 @app.get("/orders")

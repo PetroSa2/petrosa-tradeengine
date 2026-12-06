@@ -32,10 +32,16 @@ from shared.constants import TE_EXCHANGE_TRUTH_STORE_ENABLED, UTC
 from shared.mysql_client import position_client
 from shared.retry import PersistResult
 from tradeengine.exchange_truth_store import ExchangeTruthStore
+from tradeengine.external_close_fills import (
+    PNL_SOURCE_EXCHANGE_FILLS,
+    PNL_SOURCE_MISSING,
+    net_realized_pnl,
+)
 from tradeengine.metrics import (
     otel_position_persist_failed,
     position_persist_failed_total,
     strategy_attribution_persist_failures_total,
+    strategy_position_external_close_total,
 )
 from tradeengine.services.alert_publisher import alert_publisher
 from tradeengine.services.execution_event_publisher import execution_event_publisher
@@ -362,6 +368,8 @@ class StrategyPositionManager:
         strategy_position_id: str,
         sl_order_id: str | None = None,
         tp_order_id: str | None = None,
+        stop_loss_price: float | None = None,
+        take_profit_price: float | None = None,
     ) -> None:
         # AC3 of #424 (2026-05-30 OCO incident): the previous code stored
         # price strings here as placeholders, which made the stops-health
@@ -387,6 +395,29 @@ class StrategyPositionManager:
                 record["sl_order_id"] = validated.sl_order_id
             if validated.tp_order_id is not None:
                 record["tp_order_id"] = validated.tp_order_id
+            if stop_loss_price is not None:
+                record["stop_loss_price"] = float(stop_loss_price)
+            if take_profit_price is not None:
+                record["take_profit_price"] = float(take_profit_price)
+
+            updates = {
+                key: record[key]
+                for key in (
+                    "sl_order_id",
+                    "tp_order_id",
+                    "stop_loss_price",
+                    "take_profit_price",
+                )
+                if key in record
+            }
+            result = await self._persist_call(
+                "update_strategy_position",
+                "update_position",
+                strategy_position_id,
+                updates,
+            )
+            if not result.ok:
+                _on_persist_failure(result, {**record, **updates})
 
     async def close_strategy_position(
         self,
@@ -399,6 +430,7 @@ class StrategyPositionManager:
         exit_fee: Any = None,
         trade_id: str | None = None,
         exit_time: datetime | None = None,
+        exit_algo_id: str | None = None,
     ) -> dict[str, Any]:
         """Close a strategy position when TP/SL triggers
 
@@ -407,7 +439,9 @@ class StrategyPositionManager:
             exit_price: Exit price
             exit_quantity: Exit quantity (None = close full position)
             close_reason: Reason for closure (take_profit, stop_loss, manual)
-            exit_order_id: Order ID that triggered the close
+            exit_order_id: The ``orderId`` of the order that filled (the one its exchange fills carry)
+            exit_algo_id: #838: the conditional (algo) order's ``algoId`` when the close was a triggered
+                TP/SL leg; kept apart from ``exit_order_id`` so fills link by the real order id
 
         Returns:
             Closure details with PnL
@@ -487,6 +521,8 @@ class StrategyPositionManager:
             )
             position["exit_time"] = exit_time or datetime.now(UTC)
             position["exit_order_id"] = exit_order_id
+            if exit_algo_id is not None:
+                position["exit_algo_id"] = exit_algo_id
             position["trade_id"] = trade_id
             position["close_reason"] = close_reason
             position["gross_realized_pnl"] = gross_pnl
@@ -575,6 +611,20 @@ class StrategyPositionManager:
                     "exit_price": exit_price,
                     "exit_time": position["exit_time"],
                     "reason": close_reason,
+                    "actor": (
+                        "protective_leg"
+                        if close_reason in {"stop_loss", "take_profit"}
+                        else "manual"
+                        if close_reason == "manual"
+                        else "exposure_cap"
+                        if close_reason in {"exposure_cap", "cio_scale_out"}
+                        else "remediator"
+                        if close_reason
+                        in {"naked_position_grace_expired", "malformed_position"}
+                        else "reconciler"
+                        if close_reason == "reconciled_to_exchange"
+                        else "tradeengine"
+                    ),
                     "exit_order_id": exit_order_id,
                     "pnl_basis": "unknown" if pnl_unknown else "fifo_attributed",
                     "pnl": net_pnl,
@@ -1027,7 +1077,10 @@ class StrategyPositionManager:
         ]
 
     async def evict_ghost_position(
-        self, strategy_position_id: str, reason: str = "no_exchange_position"
+        self,
+        strategy_position_id: str,
+        reason: str = "no_exchange_position",
+        closure: dict[str, Any] | None = None,
     ) -> bool:
         """Evict a strategy position that has no matching exchange position (#480).
 
@@ -1037,6 +1090,16 @@ class StrategyPositionManager:
         is removed and Data Manager is updated with ``status="closed_externally"``
         so the audit journal still shows what happened.
 
+        #831: ``closure`` comes from
+        :func:`tradeengine.external_close_fills.attribute_closing_fills`. With
+        ``pnl_source == "exchange_fills"`` the row records the closing fills'
+        exit price, gross realized P&L (sum of Binance ``realizedPnl``),
+        commission, and ``realized_pnl`` net of fees (gross minus exit
+        commission minus the entry fee's share), the meaning other closes use. Otherwise (``unattributed``/``missing``, or no closure at
+        all) no P&L is invented; the source and reason are kept in
+        ``strategy_metadata["external_close"]`` and counted on
+        ``strategy_position_external_close_total``.
+
         Returns True if the position was found and evicted, False otherwise.
         Never raises — eviction errors are logged but must not break the
         reconcile loop.
@@ -1045,9 +1108,13 @@ class StrategyPositionManager:
         if position is None:
             return False
 
+        if closure is None:
+            closure = {"pnl_source": PNL_SOURCE_MISSING, "reason": "not_fetched"}
+
         position["status"] = "closed_externally"
         position["exit_time"] = datetime.now(UTC)
         position["close_reason"] = reason
+        self._apply_external_closure(position, closure)
 
         try:
             await self._update_strategy_position_closure(strategy_position_id, position)
@@ -1059,14 +1126,100 @@ class StrategyPositionManager:
             )
 
         self.strategy_positions.pop(strategy_position_id, None)
+        pnl_source = str(closure.get("pnl_source", PNL_SOURCE_MISSING))
+        strategy_position_external_close_total.labels(
+            ledger="strategy_positions",
+            pnl_source=pnl_source,
+            reason=str(closure.get("reason") or "-"),
+        ).inc()
         logger.info(
-            "Evicted ghost strategy position %s (%s %s) — reason=%s",
+            "Evicted ghost strategy position %s (%s %s) — reason=%s "
+            "pnl_source=%s realized_pnl=%s",
             strategy_position_id,
             position.get("symbol"),
             position.get("side"),
             reason,
+            pnl_source,
+            position.get("realized_pnl")
+            if pnl_source == PNL_SOURCE_EXCHANGE_FILLS
+            else "-",
         )
         return True
+
+    @staticmethod
+    def _apply_external_closure(
+        position: dict[str, Any], closure: dict[str, Any]
+    ) -> None:
+        """Write an external-close record onto the position row (#831)."""
+        pnl_source = closure.get("pnl_source", PNL_SOURCE_MISSING)
+        record: dict[str, Any] = {"pnl_source": pnl_source}
+        for key in (
+            "reason",
+            "sharing_positions",
+            "remaining_quantity",
+            "closing_quantity",
+            "candidate_fills",
+        ):
+            if key in closure:
+                record[key] = closure[key]
+
+        if pnl_source == PNL_SOURCE_EXCHANGE_FILLS:
+            exit_price = _decimal(closure["exit_price"])
+            exit_quantity = _decimal(closure["exit_quantity"])
+            gross = _money(closure["realized_pnl"])
+            commission_by_asset = {
+                asset: str(_money(amount))
+                for asset, amount in closure.get("commission_by_asset", {}).items()
+            }
+            order_ids = [
+                str(order_id) for order_id in closure.get("exit_order_ids", [])
+            ]
+            entry_price = _decimal(position.get("entry_price"))
+            entry_quantity = _decimal(position.get("entry_quantity"))
+            entry_fee_share = (
+                _money(position.get("entry_fee")) * exit_quantity / entry_quantity
+                if entry_quantity
+                else Decimal("0")
+            )
+            net = net_realized_pnl(closure, entry_fee_share)
+
+            position["exit_price"] = float(exit_price)
+            position["exit_quantity"] = float(
+                _decimal(position.get("exit_quantity", 0)) + exit_quantity
+            )
+            position["exit_time"] = closure.get("exit_time") or position["exit_time"]
+            position["exit_order_id"] = order_ids[-1] if order_ids else None
+            position["gross_realized_pnl"] = gross
+            position["realized_pnl"] = None if net is None else _money(net)
+            position["realized_pnl_pct"] = (
+                _money(net / (entry_price * exit_quantity) * 100)
+                if net is not None and entry_price and exit_quantity
+                else None
+            )
+            if set(commission_by_asset) <= {"USDT"}:
+                exit_commission = _money(commission_by_asset.get("USDT", 0))
+                position["commission_total"] = (
+                    _money(position.get("entry_fee")) + exit_commission
+                )
+            if net is None:
+                record["net_unavailable"] = "commission_not_usdt"
+            record.update(
+                {
+                    "pnl_basis": "exchange_realized_pnl_net_of_fees",
+                    "exit_commission_by_asset": commission_by_asset,
+                    "exit_order_ids": order_ids,
+                    "fills": closure.get("fills", []),
+                }
+            )
+        else:
+            # No invented number: the row stays without exit price or P&L.
+            position["realized_pnl"] = None
+            position["gross_realized_pnl"] = None
+            position["realized_pnl_pct"] = None
+
+        metadata = dict(position.get("strategy_metadata") or {})
+        metadata["external_close"] = record
+        position["strategy_metadata"] = metadata
 
     def get_strategy_position(self, strategy_position_id: str) -> dict[str, Any] | None:
         """Get strategy position by ID"""

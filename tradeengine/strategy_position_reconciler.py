@@ -17,6 +17,12 @@ On each pass:
    call ``StrategyPositionManager.evict_ghost_position`` and increment
    ``strategy_position_ghost_evicted_total``.
 
+#831: before evicting, the reconciler reads the symbol's trade history
+(``GET /fapi/v1/userTrades`` through the injected ``fills_fetcher``) and hands
+the closing fills to :func:`attribute_closing_fills`, so the closed row carries
+the exchange's realized P&L, or says why it can't (``unattributed`` /
+``missing``).
+
 Read-only with respect to Binance — the reconciler never places or cancels
 orders.  Its only side effect is removing already-orphaned strategy rows
 from the in-memory tracker and journaling the eviction to Data Manager.
@@ -37,16 +43,24 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from shared.constants import UTC
+from tradeengine.external_close_fills import (
+    FillsFetcher,
+    fetch_closure,
+    position_open_ms,
+)
 from tradeengine.metrics import (
     strategy_position_ghost_evicted_total,
     strategy_position_ghost_gauge,
+    strategy_position_persisted_uncovered_gauge,
     strategy_position_reconcile_runs_total,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from tradeengine.exchange_truth_store import ExchangeTruthStore, PositionSnapshot
     from tradeengine.strategy_position_manager import StrategyPositionManager
 
@@ -124,9 +138,15 @@ class StrategyPositionReconciler:
         store: ExchangeTruthStore,
         interval_seconds: int = _DEFAULT_INTERVAL_SECONDS,
         min_age_seconds: int = _DEFAULT_MIN_AGE_SECONDS,
+        fills_fetcher: FillsFetcher | None = None,
+        persisted_loader: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
     ) -> None:
         self._manager = strategy_pos_manager
         self._store = store
+        self._fills_fetcher = fills_fetcher
+        # #837: reads the persisted open rows once, on the first pass with a ready store.
+        self._persisted_loader = persisted_loader
+        self._hydrated = persisted_loader is None
         self._interval = max(1, int(interval_seconds))
         self._min_age = max(0, int(min_age_seconds))
         self._task: asyncio.Task | None = None  # type: ignore[type-arg]
@@ -183,6 +203,58 @@ class StrategyPositionReconciler:
             except Exception:
                 logger.exception("StrategyPositionReconciler loop pass failed")
 
+    async def _hydrate_persisted_rows(self) -> None:
+        """#837: load the persisted open rows a restart left out of memory, covered rows only.
+
+        Only rows that cover the exchange's quantity on their (symbol, side), newest first (the
+        re-base plan), are loaded, so the normal close paths and this reconciler see them. The rest
+        are counted on ``strategy_position_persisted_uncovered`` and logged, never loaded (they
+        would absorb today's exit fills) and never closed here: the audited one-shot re-base does
+        that. A failed read is retried on the next pass.
+        """
+        from decimal import Decimal
+
+        from tradeengine.strategy_position_rebase import plan_rebase
+
+        assert self._persisted_loader is not None
+        try:
+            rows = await self._persisted_loader()
+        except Exception as exc:
+            logger.warning(
+                "StrategyPositionReconciler: persisted rows not readable: %s", exc
+            )
+            return
+        exchange_quantities = {
+            key: Decimal(str(abs(snap.quantity)))
+            for key, snap in self._store.get_positions().items()
+            if snap.quantity
+        }
+        plans = plan_rebase(
+            rows, exchange_quantities, datetime.now(UTC), grace_seconds=self._min_age
+        )
+        loaded = 0
+        uncovered: dict[str, int] = {}
+        for plan in plans:
+            for entry in plan.keep:
+                spid = str(entry["row"]["strategy_position_id"])
+                if spid not in self._manager.strategy_positions:
+                    self._manager.strategy_positions[spid] = dict(entry["row"])
+                    loaded += 1
+            if plan.close:
+                reason = str(plan.reason)
+                uncovered[reason] = uncovered.get(reason, 0) + len(plan.close)
+        for reason in ("no_exchange_position", "exceeds_exchange_quantity"):
+            strategy_position_persisted_uncovered_gauge.labels(reason=reason).set(
+                uncovered.get(reason, 0)
+            )
+        self._hydrated = True
+        logger.warning(
+            "StrategyPositionReconciler: persisted open rows read=%d loaded=%d uncovered=%s",
+            len(rows),
+            loaded,
+            uncovered,
+        )
+
     async def reconcile_once(self) -> dict[str, int]:
         """Run one reconciliation pass.
 
@@ -196,6 +268,9 @@ class StrategyPositionReconciler:
                 ).inc()
                 return {"open": 0, "ghosts": 0, "evicted": 0, "skipped_young": 0}
 
+            if not self._hydrated:
+                await self._hydrate_persisted_rows()
+
             open_positions = self._manager.get_all_open_strategy_positions()
             exchange_positions = self._store.get_positions()
             now = datetime.now(UTC)
@@ -203,6 +278,7 @@ class StrategyPositionReconciler:
             ghosts = 0
             evicted = 0
             skipped_young = 0
+            evictable: list[dict[str, Any]] = []
 
             for pos in open_positions:
                 if _has_matching_exchange_position(pos, exchange_positions):
@@ -212,12 +288,30 @@ class StrategyPositionReconciler:
                 if age < self._min_age:
                     skipped_young += 1
                     continue
-                spid = pos.get("strategy_position_id")
-                if not spid:
+                if not pos.get("strategy_position_id"):
                     continue
+                evictable.append(pos)
+
+            # Oldest first: the first read per symbol starts early enough to
+            # cover every later ghost on it (fetch_closure's per-pass cache).
+            evictable.sort(key=lambda p: position_open_ms(p) or 0)
+            trades_cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
+
+            for pos in evictable:
+                spid = str(pos["strategy_position_id"])
+                closure = await fetch_closure(
+                    self._fills_fetcher,
+                    pos,
+                    open_positions,
+                    trades_cache,
+                    # #831: positions sharing a symbol and side that all close in this
+                    # pass split the fills pro rata; a sibling still open keeps it refused.
+                    closing_group=evictable,
+                )
                 ok = await self._manager.evict_ghost_position(
                     strategy_position_id=spid,
                     reason="no_exchange_position",
+                    closure=closure,
                 )
                 if ok:
                     strategy_position_ghost_evicted_total.labels(

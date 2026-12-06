@@ -8,9 +8,10 @@ from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from petrosa_contracts import Signal  # noqa: E402
 
-from contracts.signal import Signal  # noqa: E402
 from shared.constants import UTC  # noqa: E402
+from shared.distributed_lock import LockUnavailableError  # noqa: E402
 from tradeengine.consumer import SignalConsumer  # noqa: E402
 from tradeengine.dispatcher import Dispatcher  # noqa: E402
 
@@ -45,6 +46,36 @@ def _make_signal(**overrides) -> Signal:
 # ---------------------------------------------------------------------------
 # Dispatcher: status derivation from execution_result
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_dispatch_logs_lease_drop_at_warning(caplog) -> None:
+    """A lost leader lease remains fail-closed and is explicit at WARNING."""
+    dispatcher = Dispatcher()
+    signal = _make_signal(decision_id="decision-807")
+
+    with (
+        patch.object(
+            dispatcher,
+            "process_signal",
+            new_callable=AsyncMock,
+            return_value={"status": "success", "order_params": {"quantity": 0.01}},
+        ),
+        patch("tradeengine.dispatcher.distributed_lock_manager") as mock_lock,
+        patch.object(dispatcher, "heartbeat_monitor", None),
+        patch.object(dispatcher.settings, "enforce_cio_audit", False),
+        caplog.at_level("WARNING", logger="tradeengine.dispatcher"),
+    ):
+        mock_lock.execute_with_lock = AsyncMock(
+            side_effect=LockUnavailableError("Lease unavailable within timeout")
+        )
+
+        result = await dispatcher.dispatch(signal)
+
+    assert result["status"] == "lock_unavailable"
+    assert "EXECUTE DROPPED" in caplog.text
+    assert "reason=lease_unavailable" in caplog.text
+    assert "decision-807" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -325,3 +356,149 @@ async def test_consumer_logs_success_prefix_on_executed() -> None:
     assert any("✅" in line for line in processed_lines), (
         "Expected ✅ prefix for executed status"
     )
+
+
+@pytest.mark.asyncio
+async def test_dispatch_risk_rejection_not_exchange_failed_841(caplog) -> None:
+    """A pre-execution risk rejection keeps its risk status and reason (#841)."""
+    import tradeengine.consumer as consumer_module
+
+    dispatcher = Dispatcher()
+    signal = _make_signal(decision_id="decision-841")
+    risk_result = {
+        "status": "rejected",
+        "reason": "stop_contract_invalid",
+        "rejection_source": "risk_check",
+    }
+
+    with (
+        patch.object(
+            dispatcher,
+            "process_signal",
+            new_callable=AsyncMock,
+            return_value={
+                "status": "success",
+                "reason": "CIO audit trusted",
+                "order_params": {"quantity": 0.01},
+            },
+        ),
+        patch.object(
+            dispatcher,
+            "_execute_order_with_consensus",
+            new_callable=AsyncMock,
+            return_value=risk_result,
+        ),
+        patch("tradeengine.dispatcher.distributed_lock_manager") as mock_lock,
+        patch.object(dispatcher, "heartbeat_monitor", None),
+        patch.object(dispatcher.settings, "enforce_cio_audit", False),
+    ):
+        mock_lock.execute_with_lock = AsyncMock(return_value=risk_result)
+        result = await dispatcher.dispatch(signal)
+
+    assert result["status"] == "risk_rejected"
+    assert result["reason"] == "stop_contract_invalid"
+
+    consumer = SignalConsumer()
+    consumer.dispatcher = MagicMock()
+    consumer.dispatcher.dispatch = AsyncMock(return_value=result)
+    msg = MagicMock()
+    msg.subject = "signals.trading.test"
+    msg.reply = None
+    msg.data = signal.model_dump_json().encode()
+    with caplog.at_level("WARNING", logger=consumer_module.logger.name):
+        await consumer._message_handler(msg)
+    assert "status=risk_rejected reason=stop_contract_invalid" in caplog.text
+    assert "exchange_failed" not in caplog.text
+
+
+async def _dispatch_with_execution_result(execution_result: dict) -> dict:
+    dispatcher = Dispatcher()
+    with (
+        patch.object(
+            dispatcher,
+            "process_signal",
+            new_callable=AsyncMock,
+            return_value={
+                "status": "success",
+                "reason": "CIO audit trusted",
+                "order_params": {"quantity": 0.01},
+            },
+        ),
+        patch.object(
+            dispatcher,
+            "_execute_order_with_consensus",
+            new_callable=AsyncMock,
+            return_value=execution_result,
+        ),
+        patch("tradeengine.dispatcher.distributed_lock_manager") as mock_lock,
+        patch.object(dispatcher, "heartbeat_monitor", None),
+        patch.object(dispatcher.settings, "enforce_cio_audit", False),
+    ):
+        mock_lock.execute_with_lock = AsyncMock(return_value=execution_result)
+        return await dispatcher.dispatch(_make_signal(decision_id="decision-841"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source", ["risk_check", "balance", "whitelist", "leverage_bound"]
+)
+async def test_every_risk_source_gives_risk_rejected_841(source: str) -> None:
+    result = await _dispatch_with_execution_result(
+        {"status": "rejected", "reason": f"why_{source}", "rejection_source": source}
+    )
+    assert result["status"] == "risk_rejected"
+    assert result["reason"] == f"why_{source}"
+
+
+@pytest.mark.asyncio
+async def test_exchange_source_drop_stays_exchange_failed_841() -> None:
+    result = await _dispatch_with_execution_result(
+        {"status": "rejected", "reason": "-2019", "rejection_source": "exchange"}
+    )
+    assert result["status"] == "exchange_failed"
+    assert result["reason"] != "-2019"
+
+
+@pytest.mark.asyncio
+async def test_risk_source_with_non_rejected_status_stays_exchange_failed_841() -> None:
+    result = await _dispatch_with_execution_result(
+        {"status": "error", "reason": "boom", "rejection_source": "risk_check"}
+    )
+    assert result["status"] == "exchange_failed"
+
+
+@pytest.mark.asyncio
+async def test_risk_rejected_without_reason_uses_default_841() -> None:
+    result = await _dispatch_with_execution_result(
+        {"status": "rejected", "rejection_source": "risk_check"}
+    )
+    assert result["status"] == "risk_rejected"
+    assert result["reason"] == "risk_rejected"
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (
+            {"status": "risk_rejected", "execution_result": {"status": "rejected"}},
+            "order_rejected",
+        ),
+        ({"status": "risk_rejected"}, "order_rejected"),
+        (
+            {"status": "risk_rejected", "execution_result": {"status": "error"}},
+            "order_error",
+        ),
+        (
+            {"status": "exchange_failed", "execution_result": {"status": "rejected"}},
+            "order_rejected",
+        ),
+        (
+            {"status": "exchange_failed", "execution_result": {"status": "error"}},
+            "order_error",
+        ),
+    ],
+)
+def test_signal_outcome_risk_rejected_841(result: dict, expected: str) -> None:
+    from tradeengine.dispatcher import _signal_outcome
+
+    assert _signal_outcome(result) == expected

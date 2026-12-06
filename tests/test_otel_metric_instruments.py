@@ -83,3 +83,23 @@ class TestOCOOrphanDualExport:
     def test_prometheus_oco_orphan_count_exists(self):
         """prometheus_client oco_orphan_count Gauge must now exist (AC2 of #497)."""
         assert isinstance(metrics.oco_orphan_count, PromGauge)
+
+
+class TestSingleExport853:
+    """#853: business metrics are exported once (Prometheus), never pushed over OTLP."""
+
+    def test_meter_is_noop(self):
+        from opentelemetry.metrics import NoOpMeter
+
+        assert isinstance(metrics.meter, NoOpMeter)
+
+    def test_every_otel_instrument_is_noop(self):
+        names = [n for n in dir(metrics) if n.startswith("otel_")]
+        assert names
+        for n in names:
+            assert type(getattr(metrics, n)).__name__.startswith("NoOp"), n
+
+    def test_noop_calls_do_not_raise(self):
+        metrics.otel_oco_orphan_count.add(1, {"symbol": "X"})
+        metrics.otel_oco_pair_age_seconds.set(3, {"symbol": "X"})
+        assert metrics.otel_positions_opened.add(1) is None

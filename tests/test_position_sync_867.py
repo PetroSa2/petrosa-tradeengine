@@ -247,9 +247,61 @@ async def test_unchanged_records_are_not_resent_until_refresh_age():
 async def test_timed_out_record_is_retried_next_pass():
     pm = _manager(n=2, budget=0.05)
     updated = []
+    attempts = []
     get_position, update_position = _store("p0", updated)
-    p = _patches(get_position, update_position)
+
+    second_pass = False
+
+    async def counting_get(position_id):
+        attempts.append(position_id)
+        if position_id == "p0" and second_pass:
+            return {"status": "open"}
+        return await get_position(position_id)
+
+    p = _patches(counting_get, update_position)
     with p[0], p[1], p[2], p[3]:
         await pm._sync_positions_to_store()
         assert updated == ["p1"]
         assert "p0" not in pm._synced_fingerprints
+        attempts.clear()
+        second_pass = True
+        await pm._sync_positions_to_store()
+        assert attempts == ["p0"]
+        assert updated == ["p1", "p0"]
+        attempts.clear()
+        await pm._sync_positions_to_store()
+        assert attempts == []
+
+
+@pytest.mark.asyncio
+async def test_entry_price_only_change_is_resent():
+    pm = PositionManager(exchange=MagicMock())
+    pm.position_records = {
+        "p0": {"position_id": "p0", "quantity": 1.0, "entry_price": 10.0}
+    }
+    updated = []
+    get_position, update_position = _store(None, updated)
+    p = _patches(get_position, update_position)
+    with p[0], p[1], p[2], p[3]:
+        await pm._sync_positions_to_store()
+        pm.position_records["p0"]["entry_price"] = 11.0
+        await pm._sync_positions_to_store()
+    assert updated == ["p0", "p0"]
+
+
+@pytest.mark.asyncio
+async def test_close_clears_synced_fingerprints():
+    pm = _manager(n=2, budget=1.0)
+    updated = []
+    get_position, update_position = _store(None, updated)
+    p = _patches(get_position, update_position)
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.position_client, "disconnect", AsyncMock()),
+    ):
+        await pm.close()
+    assert pm._synced_fingerprints == {}
+    assert sorted(updated) == ["p0", "p1"]

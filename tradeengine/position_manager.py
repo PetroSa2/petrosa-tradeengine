@@ -256,6 +256,7 @@ class PositionManager:
         """Close position manager and sync final state"""
         try:
             await self._sync_positions_to_store()
+            self._synced_fingerprints.clear()
             if self._store_health_task:
                 self._store_health_task.cancel()
                 try:
@@ -442,9 +443,17 @@ class PositionManager:
 
     @staticmethod
     def _record_fingerprint(record: dict[str, Any]) -> tuple:
+        # Same fallbacks as the persisted values in _sync_one_record_calls.
+        avg_price = record.get("avg_price", record.get("entry_price", 0.0))
+        last_update = record.get("last_update", record.get("entry_time"))
         return tuple(
-            repr(record.get(key))
-            for key in ("quantity", "avg_price", "unrealized_pnl", "last_update")
+            repr(value)
+            for value in (
+                record.get("quantity"),
+                avg_price,
+                record.get("unrealized_pnl"),
+                last_update,
+            )
         )
 
     async def _sync_one_record(self, record: dict[str, Any]) -> str:

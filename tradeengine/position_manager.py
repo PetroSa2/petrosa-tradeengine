@@ -42,6 +42,7 @@ from tradeengine.metrics import (
     entry_fill_persist_failed_total,
     entry_fill_unknown_fee_total,
     exchange_truth_shadow_delta_total,
+    exposure_cap_check_errors_total,
     otel_algo_orders_open,
     otel_position_sync_duration_seconds,
     otel_position_sync_records,
@@ -2533,7 +2534,9 @@ class PositionManager:
         """Volatility-derived net and per-symbol caps and the stop-risk budget (petrosa-tradeengine#731).
 
         In ``report`` mode (the default) a breach is logged and the order goes on; in ``enforce`` mode it is
-        rejected. Never raises: a failure here must not stop an order the old gate would let through.
+        rejected. If the check itself raises, ``enforce`` fails closed (reason ``exposure_cap_error``);
+        ``report`` lets the order through. Only exposure-increasing orders reach this check, so a
+        broken check cannot trap an open position. Always counted and logged once. Never raises.
         """
         self._cap_rejection = None
         mode = caps_mode()
@@ -2569,8 +2572,17 @@ class PositionManager:
                 inputs=risk_inputs_cache.current(),
             )
         except Exception:
+            exposure_cap_check_errors_total.labels(
+                reason="exposure_cap_error", mode=mode
+            ).inc()
+            if mode == "enforce":
+                logger.exception(
+                    "Exposure caps check failed; the order is blocked (enforce mode)"
+                )
+                self._cap_rejection = "exposure_cap_error"
+                return False
             logger.exception(
-                "Exposure caps check failed; the order is not blocked by it"
+                "Exposure caps check failed; the order is not blocked (%s mode)", mode
             )
             return True
         for breach in breaches:

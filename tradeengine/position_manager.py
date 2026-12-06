@@ -30,8 +30,11 @@ from tradeengine.exposure_caps import (
     caps_mode,
     check_projection,
     leg_stop_risk,
+    net_cap,
+    risk_budget,
     risk_inputs_cache,
     snapshot as caps_snapshot,
+    stress_quantile,
 )
 from tradeengine.json_safe import json_safe
 from tradeengine.metrics import (
@@ -44,6 +47,9 @@ from tradeengine.metrics import (
     entry_fill_unknown_fee_total,
     exchange_truth_shadow_delta_total,
     exposure_cap_check_errors_total,
+    net_exposure_cap_ratio,
+    net_exposure_ratio,
+    net_exposure_verify_total,
     otel_algo_orders_open,
     otel_position_sync_duration_seconds,
     otel_position_sync_records,
@@ -85,6 +91,29 @@ def _decimal(value: Any, default: str = "0") -> Decimal:
         return Decimal(default)
 
 
+NET_CAP_VERIFY_SECONDS = 60.0
+NET_CAP_VERIFY_TIMEOUT_SECONDS = 3.0
+
+
+def _notional_from_exchange(raw: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Per symbol gross and signed net notional (USD) from Binance position-risk rows."""
+    out: dict[str, dict[str, float]] = {}
+    for row in raw:
+        quantity = float(row.get("positionAmt") or 0.0)
+        if abs(quantity) < 1e-9:
+            continue
+        side = str(row.get("positionSide", "BOTH")).upper()
+        short = side == "SHORT" or (side == "BOTH" and quantity < 0)
+        notional = abs(quantity) * float(row.get("markPrice") or 0.0)
+        entry = out.setdefault(
+            str(row["symbol"]), {"gross": 0.0, "net": 0.0, "long": 0.0, "short": 0.0}
+        )
+        entry["short" if short else "long"] += notional
+        entry["net"] += -notional if short else notional
+        entry["gross"] += notional
+    return out
+
+
 def _exchange_position_value(snapshot: Any) -> float:
     quantity = abs(float(snapshot.quantity))
     if not quantity:
@@ -105,6 +134,8 @@ class ConfigUnavailable(Exception):
 class PositionManager:
     """Manages trading positions and risk limits with distributed state management
     using the data-manager API backed by MongoDB."""
+
+    _net_cap_verified_at: float = float("-inf")
 
     def __init__(self, exchange: Any = None) -> None:
         self.positions: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2008,8 +2039,12 @@ class PositionManager:
         if exposure_gate_applies and not self._check_exposure_caps(
             order, order_notional, equity
         ):
-            self.rejection_reason = self._cap_rejection or "exposure_cap"
-            return False
+            if not (
+                self._cap_rejection == "net_exposure_cap"
+                and await self._verify_net_cap_breach(order, order_notional, equity)
+            ):
+                self.rejection_reason = self._cap_rejection or "exposure_cap"
+                return False
 
         if (
             exposure_gate_applies
@@ -2631,8 +2666,49 @@ class PositionManager:
             )
         return total
 
-    def _check_exposure_caps(
+    async def _verify_net_cap_breach(
         self, order: TradeOrder, order_notional: float, equity: float
+    ) -> bool:
+        """True when a ``net_exposure_cap`` breach does not hold against fresh inputs (petrosa-tradeengine#883).
+
+        The cap reads cached exchange positions and cached risk inputs; once either is wrong every increasing
+        order is rejected and nothing refreshes them. Before rejecting, fetch the exchange positions and the risk
+        inputs once and recheck. At most one fetch per ``NET_CAP_VERIFY_SECONDS``: inside the window the last
+        verdict stands, so a real breach adds no call per order. A failed or slow fetch keeps the rejection.
+        """
+        now = time.monotonic()
+        if now - self._net_cap_verified_at < NET_CAP_VERIFY_SECONDS:
+            net_exposure_verify_total.labels(outcome="skipped").inc()
+            return False
+        self._net_cap_verified_at = now
+        try:
+            raw, _ = await asyncio.wait_for(
+                asyncio.gather(
+                    self.exchange.get_position_info(), risk_inputs_cache.refresh()
+                ),
+                timeout=NET_CAP_VERIFY_TIMEOUT_SECONDS,
+            )
+            by_symbol = _notional_from_exchange(raw)
+        except Exception:
+            logger.exception("Net exposure cap verification failed; rejecting")
+            net_exposure_verify_total.labels(outcome="failed").inc()
+            return False
+        if self._check_exposure_caps(order, order_notional, equity, by_symbol):
+            net_exposure_verify_total.labels(outcome="cleared").inc()
+            logger.warning(
+                "EXPOSURE_CAP net_exposure_cap cleared on fresh exchange positions and risk inputs: %s",
+                order.symbol,
+            )
+            return True
+        net_exposure_verify_total.labels(outcome="confirmed").inc()
+        return False
+
+    def _check_exposure_caps(
+        self,
+        order: TradeOrder,
+        order_notional: float,
+        equity: float,
+        by_symbol: dict[str, dict[str, float]] | None = None,
     ) -> bool:
         """Volatility-derived net and per-symbol caps and the stop-risk budget (petrosa-tradeengine#731).
 
@@ -2646,9 +2722,16 @@ class PositionManager:
         if mode == "off":
             return True
         try:
-            by_symbol = self.get_notional_by_symbol()
+            if by_symbol is None:
+                by_symbol = self.get_notional_by_symbol()
             net = {s: v["net"] for s, v in by_symbol.items()}
             gross = {s: v["gross"] for s, v in by_symbol.items()}
+            if equity > 0:
+                cap = net_cap(
+                    net, risk_inputs_cache.current(), risk_budget(), stress_quantile()
+                )
+                net_exposure_ratio.set(abs(sum(net.values())) / equity)
+                net_exposure_cap_ratio.labels(source=cap.source).set(cap.ratio)
             side = (
                 order.position_side or ("LONG" if order.side == "buy" else "SHORT")
             ).upper()

@@ -166,6 +166,23 @@ exposure_cap_check_errors_total = Counter(
     ["reason", "mode"],
 )
 
+net_exposure_ratio = Gauge(
+    "tradeengine_net_exposure_ratio",
+    "Absolute net notional of the open positions as a fraction of equity, at the last exposure-cap check",
+)
+
+net_exposure_cap_ratio = Gauge(
+    "tradeengine_net_exposure_cap_ratio",
+    "The net exposure cap as a fraction of equity, at the last exposure-cap check",
+    ["source"],
+)
+
+net_exposure_verify_total = Counter(
+    "tradeengine_net_exposure_verify_total",
+    "Net exposure cap breaches rechecked against fresh exchange positions and risk inputs, by outcome",
+    ["outcome"],
+)
+
 restricted_mode_persist_failures_total = Counter(
     "tradeengine_restricted_mode_persist_failures_total",
     "Restricted-mode state persistence failures",

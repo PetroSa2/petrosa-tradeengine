@@ -232,6 +232,31 @@ async def test_a_row_without_a_mark_price_is_rejected(monkeypatch, bad):
     assert _verified("failed") == before + 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"markPrice": "nan"},
+        {"markPrice": "inf"},
+        {"markPrice": "0", "notional": "nan"},
+        {"markPrice": "0", "notional": "-inf"},
+        {"markPrice": "0", "notional": "0", "entryPrice": "nan"},
+        {"markPrice": "0", "notional": "0", "entryPrice": "inf"},
+        {"positionAmt": "nan"},
+        {"positionAmt": "inf"},
+        # a non-finite mark next to a tiny notional would otherwise clear the breach
+        {"markPrice": "nan", "notional": "1"},
+        # finite inputs whose product overflows to inf
+        {"positionAmt": "1e300", "markPrice": "1e300"},
+    ],
+)
+async def test_a_non_finite_exchange_value_is_rejected(monkeypatch, bad):
+    pm, order = _limits(monkeypatch, raw=[{**BTC_ROW, **bad}])
+    before = _verified("failed")
+    assert await pm.check_position_limits(order) is False
+    assert _verified("failed") == before + 1
+
+
 def test_a_row_without_a_mark_price_uses_notional_then_entry_price():
     base = {"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "0.01"}
     by_notional = module._notional_from_exchange([{**base, "notional": "800"}])

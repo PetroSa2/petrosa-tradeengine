@@ -4,6 +4,7 @@ Position Manager - Tracks positions and enforces risk limits through data-manage
 
 import asyncio
 import logging
+import math
 import time
 import zlib
 from datetime import date, datetime
@@ -95,24 +96,33 @@ NET_CAP_VERIFY_SECONDS = 60.0
 NET_CAP_VERIFY_TIMEOUT_SECONDS = 3.0
 
 
+def _finite(value: Any) -> float:
+    """``value`` as a float (missing or empty is 0); raise on nan or inf."""
+    number = float(value or 0.0)
+    if not math.isfinite(number):
+        raise ValueError(f"non-finite exchange value: {value!r}")
+    return number
+
+
 def _notional_from_exchange(raw: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
     """Per symbol gross and signed net notional (USD) from Binance position-risk rows."""
     out: dict[str, dict[str, float]] = {}
     for row in raw:
-        quantity = float(row.get("positionAmt") or 0.0)
+        quantity = _finite(row.get("positionAmt"))
         if abs(quantity) < 1e-9:
             continue
         side = str(row.get("positionSide", "BOTH")).upper()
         short = side == "SHORT" or (side == "BOTH" and quantity < 0)
         # No usable mark price: fall back to the exchange notional, then the entry price. A position with
         # none of them cannot be measured, so raise and let the caller reject (fail closed).
-        mark = float(row.get("markPrice") or 0.0)
+        # A nan or inf in any of them raises too: nan passes every comparison and never exceeds a cap.
+        mark = _finite(row.get("markPrice"))
         notional = (
-            abs(quantity) * mark if mark > 0 else abs(float(row.get("notional") or 0.0))
+            abs(quantity) * mark if mark > 0 else abs(_finite(row.get("notional")))
         )
         if notional <= 0:
-            notional = abs(quantity) * float(row.get("entryPrice") or 0.0)
-        if notional <= 0:
+            notional = abs(quantity) * _finite(row.get("entryPrice"))
+        if not math.isfinite(notional) or notional <= 0:
             raise ValueError(
                 f"no mark, notional or entry price for {row.get('symbol')}"
             )

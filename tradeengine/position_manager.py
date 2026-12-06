@@ -5,6 +5,7 @@ Position Manager - Tracks positions and enforces risk limits through data-manage
 import asyncio
 import logging
 import time
+import zlib
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -120,6 +121,8 @@ class PositionManager:
         self.sync_lock = asyncio.Lock()
         self._store_sync_task: asyncio.Task[None] | None = None
         self._store_sync_pending = False
+        # position_id -> (fingerprint of synced fields, monotonic time of last sync)
+        self._synced_fingerprints: dict[str, tuple[tuple, float]] = {}
         self.settings = Settings()
         self.exchange = exchange
         self.portfolio_value_last_update: datetime | None = None
@@ -254,6 +257,7 @@ class PositionManager:
         """Close position manager and sync final state"""
         try:
             await self._sync_positions_to_store()
+            self._synced_fingerprints.clear()
             if self._store_health_task:
                 self._store_health_task.cancel()
                 try:
@@ -426,12 +430,70 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Failed to load positions from exchange: {e}")
 
+    def _now(self) -> float:
+        return time.monotonic()
+
+    def _refresh_due_at(self, position_id: str) -> float:
+        """Next refresh time: a per-id offset in [0.5, 1.0] x refresh age.
+
+        The offset is stable per id, so records synced in the same pass (for
+        example after a restart) do not all come due in the same pass.
+        """
+        frac = (zlib.crc32(position_id.encode()) % 1000) / 1000
+        return self._now() + self.settings.te_position_sync_refresh_s * (
+            0.5 + 0.5 * frac
+        )
+
+    def _select_records_to_sync(
+        self, records: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """New or changed records always; due refreshes oldest-first, capped."""
+        now = self._now()
+        selected: list[dict[str, Any]] = []
+        due: list[tuple[float, dict[str, Any]]] = []
+        for record in records:
+            cached = self._synced_fingerprints.get(str(record.get("position_id")))
+            if cached is None or cached[0] != self._record_fingerprint(record):
+                selected.append(record)
+            elif now >= cached[1]:
+                due.append((cached[1], record))
+        due.sort(key=lambda item: item[0])
+        cap = max(1, self.settings.te_position_sync_refresh_max_per_pass)
+        selected.extend(record for _, record in due[:cap])
+        return selected
+
+    @staticmethod
+    def _record_fingerprint(record: dict[str, Any]) -> tuple:
+        # Same fallbacks as the persisted values in _sync_one_record_calls.
+        avg_price = record.get("avg_price", record.get("entry_price", 0.0))
+        last_update = record.get("last_update", record.get("entry_time"))
+        return tuple(
+            repr(value)
+            for value in (
+                record.get("quantity"),
+                avg_price,
+                record.get("unrealized_pnl"),
+                last_update,
+            )
+        )
+
     async def _sync_one_record(self, record: dict[str, Any]) -> str:
         """Sync one position record to the trading store."""
         position_id = record.get("position_id")
         if not position_id:
             logger.warning("Skipping position sync without position_id")
             return "success"
+        fingerprint = self._record_fingerprint(record)
+        outcome = await self._sync_one_record_calls(record)
+        if outcome == "success":
+            self._synced_fingerprints[str(position_id)] = (
+                fingerprint,
+                self._refresh_due_at(str(position_id)),
+            )
+        return outcome
+
+    async def _sync_one_record_calls(self, record: dict[str, Any]) -> str:
+        position_id = record.get("position_id")
         position_data = dict(record)
         position_data.setdefault("avg_price", position_data.get("entry_price", 0.0))
         position_data.setdefault(
@@ -503,6 +565,14 @@ class PositionManager:
                         if position.get("position_id")
                     ]
 
+                # Unchanged records need no call (#867): each pass used to issue
+                # two data-manager calls per record, 24 to 72 records, every 30 s.
+                total_records = len(records)
+                live_ids = {str(r.get("position_id")) for r in records}
+                for stale in set(self._synced_fingerprints) - live_ids:
+                    del self._synced_fingerprints[stale]
+                records = self._select_records_to_sync(records)
+
                 started = time.monotonic()
                 budget = self.settings.te_position_sync_budget_s
                 semaphore = asyncio.Semaphore(
@@ -545,7 +615,7 @@ class PositionManager:
                 otel_position_sync_duration_seconds.record(
                     time.monotonic() - started, labels
                 )
-                otel_position_sync_records.record(len(records), labels)
+                otel_position_sync_records.record(total_records, labels)
 
                 # The rollover helper already persisted the new-day zero.
                 if not rolled_over:

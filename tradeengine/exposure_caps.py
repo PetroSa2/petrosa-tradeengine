@@ -208,6 +208,8 @@ def check_projection(
     inputs: RiskInputs | None,
 ) -> list[CapBreach]:
     """The caps an order that adds ``signed_notional`` (USD, signed by its position side) would breach."""
+    # Unreachable from the order gate: check_position_limits rejects an increasing order with
+    # insufficient_margin when equity <= 0 before it calls the caps (petrosa-tradeengine#852).
     if equity <= 0:
         return []
     budget, q = risk_budget(), stress_quantile()

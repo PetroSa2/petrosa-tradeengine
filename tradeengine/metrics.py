@@ -160,6 +160,12 @@ leverage_change_failures_total = Counter(
     ["symbol", "code"],
 )
 
+exposure_cap_check_errors_total = Counter(
+    "tradeengine_exposure_cap_check_errors_total",
+    "Exposure-cap checks that raised, by reason and caps mode",
+    ["reason", "mode"],
+)
+
 restricted_mode_persist_failures_total = Counter(
     "tradeengine_restricted_mode_persist_failures_total",
     "Restricted-mode state persistence failures",

@@ -43,6 +43,7 @@ from tradeengine.metrics import (
     entry_fill_persist_failed_total,
     entry_fill_unknown_fee_total,
     exchange_truth_shadow_delta_total,
+    exposure_cap_check_errors_total,
     otel_algo_orders_open,
     otel_position_sync_duration_seconds,
     otel_position_sync_records,
@@ -95,6 +96,10 @@ def _exchange_position_value(snapshot: Any) -> float:
             float(snapshot.unrealized_pnl or 0.0) / quantity * direction
         )
     return quantity * (mark_price or float(snapshot.entry_price))
+
+
+class ConfigUnavailable(Exception):
+    """A risk-limit config read failed while the exposure caps are enforced (petrosa-tradeengine#852)."""
 
 
 class PositionManager:
@@ -1757,6 +1762,18 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Error exporting position closed metrics: {e}")
 
+    @staticmethod
+    def _config_error_fails_closed(reason: str) -> None:
+        """In enforce mode a config read error must not fall back to a permissive default (petrosa-tradeengine#852).
+
+        Counts it and raises ``ConfigUnavailable``; ``check_position_limits`` rejects an exposure-increasing
+        order and lets a reducing one through on the default. report and off modes keep the default.
+        """
+        mode = caps_mode()
+        if mode == "enforce":
+            exposure_cap_check_errors_total.labels(reason=reason, mode=mode).inc()
+            raise ConfigUnavailable(reason)
+
     async def _get_allowed_symbols(self) -> list[str]:
         """Return allowed_symbols from live config, falling back to DEFAULT_TRADING_PARAMETERS.
 
@@ -1773,6 +1790,7 @@ class PositionManager:
                     return value
         except Exception as e:
             logger.warning("Failed to get allowed_symbols from config: %s", e)
+            self._config_error_fails_closed("allowed_symbols_error")
 
         from tradeengine.defaults import DEFAULT_TRADING_PARAMETERS
 
@@ -1798,6 +1816,7 @@ class PositionManager:
 
         except Exception as e:
             logger.warning(f"Failed to get config limit for {symbol}: {e}")
+            self._config_error_fails_closed("position_size_limit_error")
 
         # Fall back to environment variable default
         from shared.constants import MAX_POSITION_SIZE
@@ -1841,7 +1860,14 @@ class PositionManager:
 
         # P6.3: Symbol whitelist check — runs before any expensive portfolio refresh.
         # Empty / unset list means all symbols are allowed (safe default).
-        allowed_symbols = await self._get_allowed_symbols()
+        try:
+            allowed_symbols = await self._get_allowed_symbols()
+        except ConfigUnavailable as err:
+            if self._order_increases_exposure(order):
+                self.rejection_reason = str(err)
+                logger.error("⛔ RISK REJECTION: %s for %s", err, order.symbol)
+                return False
+            allowed_symbols = []  # a reducing order must never be trapped
         if allowed_symbols and order.symbol not in allowed_symbols:
             self.rejection_reason = "symbol_not_allowed"
             logger.warning(
@@ -1901,7 +1927,15 @@ class PositionManager:
             new_quantity = current_quantity + order.amount
 
             # Get limit from config (symbol-specific or global)
-            max_position_size = await self.get_position_size_limit(order.symbol)
+            try:
+                max_position_size = await self.get_position_size_limit(order.symbol)
+            except ConfigUnavailable as err:
+                if self._order_increases_exposure(order):
+                    self.rejection_reason = str(err)
+                    logger.error("⛔ RISK REJECTION: %s for %s", err, order.symbol)
+                    return False
+                # a reducing order must never be trapped by an unreadable limit
+                max_position_size = float("inf")
 
             if new_quantity > max_position_size:
                 logger.warning(
@@ -2603,7 +2637,9 @@ class PositionManager:
         """Volatility-derived net and per-symbol caps and the stop-risk budget (petrosa-tradeengine#731).
 
         In ``report`` mode (the default) a breach is logged and the order goes on; in ``enforce`` mode it is
-        rejected. Never raises: a failure here must not stop an order the old gate would let through.
+        rejected. If the check itself raises, ``enforce`` fails closed (reason ``exposure_cap_error``);
+        ``report`` lets the order through. Only exposure-increasing orders reach this check, so a
+        broken check cannot trap an open position. Always counted and logged once. Never raises.
         """
         self._cap_rejection = None
         mode = caps_mode()
@@ -2639,8 +2675,17 @@ class PositionManager:
                 inputs=risk_inputs_cache.current(),
             )
         except Exception:
+            exposure_cap_check_errors_total.labels(
+                reason="exposure_cap_error", mode=mode
+            ).inc()
+            if mode == "enforce":
+                logger.exception(
+                    "Exposure caps check failed; the order is blocked (enforce mode)"
+                )
+                self._cap_rejection = "exposure_cap_error"
+                return False
             logger.exception(
-                "Exposure caps check failed; the order is not blocked by it"
+                "Exposure caps check failed; the order is not blocked (%s mode)", mode
             )
             return True
         for breach in breaches:

@@ -19,6 +19,14 @@ def _manager(n=3, budget=0.05):
     return pm
 
 
+class _Clock:
+    """Deterministic clock for the refresh schedule."""
+
+    def __init__(self, pm):
+        self.t = 1000.0
+        pm._now = lambda: self.t
+
+
 def _store(slow_id, updated):
     async def get_position(position_id):
         if position_id == slow_id:
@@ -225,6 +233,7 @@ async def test_update_position_returns_before_slow_sync_finishes():
 async def test_unchanged_records_are_not_resent_until_refresh_age():
     pm = _manager(n=3, budget=1.0)
     pm.settings.te_position_sync_refresh_s = 300.0
+    clock = _Clock(pm)
     updated = []
     get_position, update_position = _store(None, updated)
     p = _patches(get_position, update_position)
@@ -238,7 +247,7 @@ async def test_unchanged_records_are_not_resent_until_refresh_age():
         await pm._sync_positions_to_store()
         assert updated == ["p1"]
         updated.clear()
-        pm.settings.te_position_sync_refresh_s = 0.0
+        clock.t += 301.0
         await pm._sync_positions_to_store()
         assert sorted(updated) == ["p0", "p1", "p2"]
 
@@ -305,3 +314,132 @@ async def test_close_clears_synced_fingerprints():
         await pm.close()
     assert pm._synced_fingerprints == {}
     assert sorted(updated) == ["p0", "p1"]
+
+
+def _plain_manager(n):
+    pm = PositionManager(exchange=MagicMock())
+    pm.settings.te_position_sync_budget_s = 1.0
+    pm.position_records = {
+        f"p{i}": {"position_id": f"p{i}", "quantity": 1.0, "entry_price": 1.0}
+        for i in range(n)
+    }
+    return pm
+
+
+async def _run_pass(pm, updated, get_position=None, update_position=None):
+    default_get, default_update = _store(None, updated)
+    p = _patches(get_position or default_get, update_position or default_update)
+    before = len(updated)
+    with p[0], p[1], p[2], p[3]:
+        await pm._sync_positions_to_store()
+    return updated[before:]
+
+
+@pytest.mark.asyncio
+async def test_refresh_is_spread_not_a_herd():
+    pm = _plain_manager(48)
+    clock = _Clock(pm)
+    updated = []
+    assert len(await _run_pass(pm, updated)) == 48
+    clock.t += 301.0
+    per_pass = []
+    for _ in range(10):
+        per_pass.append(len(await _run_pass(pm, updated)))
+        clock.t += 1.0
+    cap = pm.settings.te_position_sync_refresh_max_per_pass
+    assert max(per_pass) <= cap
+    assert sum(per_pass) == 48
+    assert per_pass[0] > 0
+
+
+@pytest.mark.asyncio
+async def test_refresh_offsets_differ_per_record():
+    pm = _plain_manager(48)
+    clock = _Clock(pm)
+    await _run_pass(pm, [])
+    due = {v[1] for v in pm._synced_fingerprints.values()}
+    refresh = pm.settings.te_position_sync_refresh_s
+    assert len(due) > 20
+    assert all(clock.t + 0.5 * refresh <= d <= clock.t + refresh for d in due)
+
+
+@pytest.mark.asyncio
+async def test_changed_unrealized_pnl_is_resent():
+    pm = _plain_manager(1)
+    updated = []
+    await _run_pass(pm, updated)
+    pm.position_records["p0"]["unrealized_pnl"] = 5.0
+    assert await _run_pass(pm, updated) == ["p0"]
+
+
+@pytest.mark.asyncio
+async def test_changed_last_update_and_entry_time_fallback_are_resent():
+    pm = _plain_manager(1)
+    updated = []
+    pm.position_records["p0"]["entry_time"] = "t1"
+    await _run_pass(pm, updated)
+    pm.position_records["p0"]["entry_time"] = "t2"
+    assert await _run_pass(pm, updated) == ["p0"]
+    pm.position_records["p0"]["last_update"] = "u1"
+    assert await _run_pass(pm, updated) == ["p0"]
+    pm.position_records["p0"]["last_update"] = "u2"
+    assert await _run_pass(pm, updated) == ["p0"]
+    assert await _run_pass(pm, updated) == []
+
+
+@pytest.mark.asyncio
+async def test_failed_patch_is_not_cached_and_is_retried():
+    pm = _plain_manager(1)
+    attempts = []
+    ok = False
+
+    async def update_position(position_id, fields):
+        attempts.append(position_id)
+        return PersistResult(ok=ok, operation="update_position", error="boom")
+
+    get_position, _ = _store(None, [])
+    await _run_pass(pm, [], get_position, update_position)
+    assert attempts == ["p0"]
+    assert pm._synced_fingerprints == {}
+    ok = True
+    await _run_pass(pm, [], get_position, update_position)
+    assert attempts == ["p0", "p0"]
+    await _run_pass(pm, [], get_position, update_position)
+    assert attempts == ["p0", "p0"]
+
+
+@pytest.mark.asyncio
+async def test_record_changed_during_call_is_resent_next_pass():
+    pm = _plain_manager(1)
+    updated = []
+
+    async def get_position(position_id):
+        pm.position_records["p0"]["quantity"] = 9.0
+        return {"status": "open"}
+
+    _, update_position = _store(None, updated)
+    await _run_pass(pm, updated, get_position, update_position)
+    assert updated == ["p0"]
+    assert await _run_pass(pm, updated) == ["p0"]
+    assert await _run_pass(pm, updated) == []
+
+
+@pytest.mark.asyncio
+async def test_closed_ids_are_pruned_from_cache():
+    pm = _plain_manager(3)
+    updated = []
+    await _run_pass(pm, updated)
+    assert set(pm._synced_fingerprints) == {"p0", "p1", "p2"}
+    del pm.position_records["p1"]
+    await _run_pass(pm, updated)
+    assert set(pm._synced_fingerprints) == {"p0", "p2"}
+
+
+@pytest.mark.asyncio
+async def test_records_metric_reports_all_open_records():
+    pm = _plain_manager(4)
+    updated = []
+    await _run_pass(pm, updated)
+    with patch.object(pm_module.otel_position_sync_records, "record") as recs:
+        assert await _run_pass(pm, updated) == []
+    assert recs.call_args.args[0] == 4

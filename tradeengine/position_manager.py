@@ -5,6 +5,7 @@ Position Manager - Tracks positions and enforces risk limits through data-manage
 import asyncio
 import logging
 import time
+import zlib
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -429,17 +430,37 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Failed to load positions from exchange: {e}")
 
-    def _record_unchanged(self, record: dict[str, Any]) -> bool:
-        """True when the record was synced with these values within the refresh age."""
-        synced = self._synced_fingerprints.get(str(record.get("position_id")))
-        if synced is None:
-            return False
-        fingerprint, at = synced
-        age = time.monotonic() - at
-        return (
-            fingerprint == self._record_fingerprint(record)
-            and age < self.settings.te_position_sync_refresh_s
+    def _now(self) -> float:
+        return time.monotonic()
+
+    def _refresh_due_at(self, position_id: str) -> float:
+        """Next refresh time: a per-id offset in [0.5, 1.0] x refresh age.
+
+        The offset is stable per id, so records synced in the same pass (for
+        example after a restart) do not all come due in the same pass.
+        """
+        frac = (zlib.crc32(position_id.encode()) % 1000) / 1000
+        return self._now() + self.settings.te_position_sync_refresh_s * (
+            0.5 + 0.5 * frac
         )
+
+    def _select_records_to_sync(
+        self, records: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """New or changed records always; due refreshes oldest-first, capped."""
+        now = self._now()
+        selected: list[dict[str, Any]] = []
+        due: list[tuple[float, dict[str, Any]]] = []
+        for record in records:
+            cached = self._synced_fingerprints.get(str(record.get("position_id")))
+            if cached is None or cached[0] != self._record_fingerprint(record):
+                selected.append(record)
+            elif now >= cached[1]:
+                due.append((cached[1], record))
+        due.sort(key=lambda item: item[0])
+        cap = max(1, self.settings.te_position_sync_refresh_max_per_pass)
+        selected.extend(record for _, record in due[:cap])
+        return selected
 
     @staticmethod
     def _record_fingerprint(record: dict[str, Any]) -> tuple:
@@ -467,7 +488,7 @@ class PositionManager:
         if outcome == "success":
             self._synced_fingerprints[str(position_id)] = (
                 fingerprint,
-                time.monotonic(),
+                self._refresh_due_at(str(position_id)),
             )
         return outcome
 
@@ -550,7 +571,7 @@ class PositionManager:
                 live_ids = {str(r.get("position_id")) for r in records}
                 for stale in set(self._synced_fingerprints) - live_ids:
                     del self._synced_fingerprints[stale]
-                records = [r for r in records if not self._record_unchanged(r)]
+                records = self._select_records_to_sync(records)
 
                 started = time.monotonic()
                 budget = self.settings.te_position_sync_budget_s

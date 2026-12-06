@@ -102,7 +102,10 @@ class Settings(BaseSettings):
     te_position_sync_budget_s: float = 2.0
     te_position_sync_concurrency: int = 5
     # An unchanged position is re-sent only after this many seconds (#867).
+    # Each record refreshes at 0.5 to 1.0 x this age; at most this many due
+    # unchanged records are re-sent per pass, so a restart cannot cause a herd.
     te_position_sync_refresh_s: float = 300.0
+    te_position_sync_refresh_max_per_pass: int = 10
     # Longest an entry fill waits for its position identity before it is handled anyway (#737)
     te_entry_link_wait_seconds: float = 10.0
 

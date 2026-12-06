@@ -104,7 +104,18 @@ def _notional_from_exchange(raw: list[dict[str, Any]]) -> dict[str, dict[str, fl
             continue
         side = str(row.get("positionSide", "BOTH")).upper()
         short = side == "SHORT" or (side == "BOTH" and quantity < 0)
-        notional = abs(quantity) * float(row.get("markPrice") or 0.0)
+        # No usable mark price: fall back to the exchange notional, then the entry price. A position with
+        # none of them cannot be measured, so raise and let the caller reject (fail closed).
+        mark = float(row.get("markPrice") or 0.0)
+        notional = (
+            abs(quantity) * mark if mark > 0 else abs(float(row.get("notional") or 0.0))
+        )
+        if notional <= 0:
+            notional = abs(quantity) * float(row.get("entryPrice") or 0.0)
+        if notional <= 0:
+            raise ValueError(
+                f"no mark, notional or entry price for {row.get('symbol')}"
+            )
         entry = out.setdefault(
             str(row["symbol"]), {"gross": 0.0, "net": 0.0, "long": 0.0, "short": 0.0}
         )
@@ -2673,8 +2684,9 @@ class PositionManager:
 
         The cap reads cached exchange positions and cached risk inputs; once either is wrong every increasing
         order is rejected and nothing refreshes them. Before rejecting, fetch the exchange positions and the risk
-        inputs once and recheck. At most one fetch per ``NET_CAP_VERIFY_SECONDS``: inside the window the last
-        verdict stands, so a real breach adds no call per order. A failed or slow fetch keeps the rejection.
+        inputs once and recheck. At most one fetch per ``NET_CAP_VERIFY_SECONDS``: inside the window
+        an order that breaches is rejected without a fetch, even right after a recheck cleared one, so a breach
+        adds no call per order. A failed or slow fetch keeps the rejection.
         """
         now = time.monotonic()
         if now - self._net_cap_verified_at < NET_CAP_VERIFY_SECONDS:

@@ -481,3 +481,110 @@ async def test_a_broken_check_still_lets_a_reducing_order_through(monkeypatch):
     before = _errors("enforce")
     assert await pm.check_position_limits(order) is True
     assert _errors("enforce") == before  # the broken check was never reached
+
+
+# --- config read errors fail closed in enforce mode (petrosa-tradeengine#852) ---------------------
+
+
+def _limits_manager(monkeypatch, mode, increasing, has_position=False):
+    from unittest.mock import AsyncMock
+
+    from tradeengine import (
+        api_filter_routes,
+        position_manager as module,
+    )
+
+    pm = _gate(monkeypatch, mode)
+    monkeypatch.setattr(module, "RISK_MANAGEMENT_ENABLED", True)
+    monkeypatch.setattr(module, "TE_EXCHANGE_TRUTH_STORE_ENABLED", "off")
+    monkeypatch.setattr(
+        api_filter_routes,
+        "get_config_manager",
+        MagicMock(side_effect=RuntimeError("config down")),
+    )
+    pm._refresh_portfolio_value = AsyncMock(return_value=True)
+    pm._refresh_positions_from_data_manager = AsyncMock(return_value=True)
+    pm.check_algo_order_limits = AsyncMock(return_value=True)
+    pm._calculate_portfolio_exposure = MagicMock(return_value=0.0)
+    pm._portfolio_exposure_refresh_failed = False
+    pm.total_portfolio_value = 1000.0
+    pm.max_position_size_pct = 1.0
+    pm.exchange_truth_store = None
+    pm.positions = {("BCHUSDT", "LONG"): {"quantity": 1.0}} if has_position else {}
+    pm._order_increases_exposure = lambda o: increasing
+    order = _order(amount=0.001)
+    order.reduce_only = not increasing
+    order.position_size_pct = None
+    return pm, order
+
+
+def _count(reason):
+    from tradeengine.metrics import exposure_cap_check_errors_total
+
+    return exposure_cap_check_errors_total.labels(
+        reason=reason, mode="enforce"
+    )._value.get()
+
+
+@pytest.mark.asyncio
+async def test_enforce_blocks_an_increasing_order_when_allowed_symbols_cannot_be_read(
+    monkeypatch,
+):
+    pm, order = _limits_manager(monkeypatch, "enforce", increasing=True)
+    before = _count("allowed_symbols_error")
+    assert await pm.check_position_limits(order) is False
+    assert pm.rejection_reason == "allowed_symbols_error"
+    assert _count("allowed_symbols_error") == before + 1
+
+
+@pytest.mark.asyncio
+async def test_enforce_lets_a_reducing_order_through_when_allowed_symbols_cannot_be_read(
+    monkeypatch,
+):
+    pm, order = _limits_manager(monkeypatch, "enforce", increasing=False)
+    assert await pm.check_position_limits(order) is True
+
+
+@pytest.mark.asyncio
+async def test_enforce_blocks_an_increasing_order_when_the_size_limit_cannot_be_read(
+    monkeypatch,
+):
+    pm, order = _limits_manager(
+        monkeypatch, "enforce", increasing=True, has_position=True
+    )
+    pm._get_allowed_symbols = _async_value([])
+    before = _count("position_size_limit_error")
+    assert await pm.check_position_limits(order) is False
+    assert pm.rejection_reason == "position_size_limit_error"
+    assert _count("position_size_limit_error") == before + 1
+
+
+@pytest.mark.asyncio
+async def test_enforce_lets_a_reducing_order_through_when_the_size_limit_cannot_be_read(
+    monkeypatch,
+):
+    pm, order = _limits_manager(
+        monkeypatch, "enforce", increasing=False, has_position=True
+    )
+    pm._get_allowed_symbols = _async_value([])
+    assert await pm.check_position_limits(order) is True
+
+
+@pytest.mark.asyncio
+async def test_report_mode_keeps_the_defaults_when_config_cannot_be_read(monkeypatch):
+    pm, order = _limits_manager(
+        monkeypatch, "report", increasing=True, has_position=True
+    )
+    pm._order_notional = lambda o: 1.0
+    before = (_count("allowed_symbols_error"), _count("position_size_limit_error"))
+    assert await pm.check_position_limits(order) is True
+    assert (
+        _count("allowed_symbols_error"),
+        _count("position_size_limit_error"),
+    ) == before
+
+
+def _async_value(value):
+    from unittest.mock import AsyncMock
+
+    return AsyncMock(return_value=value)

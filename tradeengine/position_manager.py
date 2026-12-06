@@ -97,6 +97,10 @@ def _exchange_position_value(snapshot: Any) -> float:
     return quantity * (mark_price or float(snapshot.entry_price))
 
 
+class ConfigUnavailable(Exception):
+    """A risk-limit config read failed while the exposure caps are enforced (petrosa-tradeengine#852)."""
+
+
 class PositionManager:
     """Manages trading positions and risk limits with distributed state management
     using the data-manager API backed by MongoDB."""
@@ -1688,6 +1692,18 @@ class PositionManager:
         except Exception as e:
             logger.error(f"Error exporting position closed metrics: {e}")
 
+    @staticmethod
+    def _config_error_fails_closed(reason: str) -> None:
+        """In enforce mode a config read error must not fall back to a permissive default (petrosa-tradeengine#852).
+
+        Counts it and raises ``ConfigUnavailable``; ``check_position_limits`` rejects an exposure-increasing
+        order and lets a reducing one through on the default. report and off modes keep the default.
+        """
+        mode = caps_mode()
+        if mode == "enforce":
+            exposure_cap_check_errors_total.labels(reason=reason, mode=mode).inc()
+            raise ConfigUnavailable(reason)
+
     async def _get_allowed_symbols(self) -> list[str]:
         """Return allowed_symbols from live config, falling back to DEFAULT_TRADING_PARAMETERS.
 
@@ -1704,6 +1720,7 @@ class PositionManager:
                     return value
         except Exception as e:
             logger.warning("Failed to get allowed_symbols from config: %s", e)
+            self._config_error_fails_closed("allowed_symbols_error")
 
         from tradeengine.defaults import DEFAULT_TRADING_PARAMETERS
 
@@ -1729,6 +1746,7 @@ class PositionManager:
 
         except Exception as e:
             logger.warning(f"Failed to get config limit for {symbol}: {e}")
+            self._config_error_fails_closed("position_size_limit_error")
 
         # Fall back to environment variable default
         from shared.constants import MAX_POSITION_SIZE
@@ -1772,7 +1790,14 @@ class PositionManager:
 
         # P6.3: Symbol whitelist check — runs before any expensive portfolio refresh.
         # Empty / unset list means all symbols are allowed (safe default).
-        allowed_symbols = await self._get_allowed_symbols()
+        try:
+            allowed_symbols = await self._get_allowed_symbols()
+        except ConfigUnavailable as err:
+            if self._order_increases_exposure(order):
+                self.rejection_reason = str(err)
+                logger.error("⛔ RISK REJECTION: %s for %s", err, order.symbol)
+                return False
+            allowed_symbols = []  # a reducing order must never be trapped
         if allowed_symbols and order.symbol not in allowed_symbols:
             self.rejection_reason = "symbol_not_allowed"
             logger.warning(
@@ -1832,7 +1857,15 @@ class PositionManager:
             new_quantity = current_quantity + order.amount
 
             # Get limit from config (symbol-specific or global)
-            max_position_size = await self.get_position_size_limit(order.symbol)
+            try:
+                max_position_size = await self.get_position_size_limit(order.symbol)
+            except ConfigUnavailable as err:
+                if self._order_increases_exposure(order):
+                    self.rejection_reason = str(err)
+                    logger.error("⛔ RISK REJECTION: %s for %s", err, order.symbol)
+                    return False
+                # a reducing order must never be trapped by an unreadable limit
+                max_position_size = float("inf")
 
             if new_quantity > max_position_size:
                 logger.warning(

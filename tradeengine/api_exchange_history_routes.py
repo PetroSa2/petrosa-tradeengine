@@ -12,11 +12,11 @@ never an empty 200: bad input, a too-wide range or one beyond the exchange's ret
 is 422, an exchange failure 502.
 
 Only data-manager may call them. It presents ``X-Petrosa-Service: data-manager`` and
-the bearer token of the tradeengine<->data-manager service identity (secret
-``petrosa-data-manager-service-identities``: tradeengine mounts it as
-``DM_SERVICE_TOKEN``, data-manager holds it as the ``tradeengine`` entry of
-``DM_SERVICE_TOKENS``), so no other pod holds it. Missing or wrong token: 401; a valid
-token under another identity: 403; no token configured here: 503 (fails closed).
+a bearer token. The dedicated token is ``DM_EXCHANGE_HISTORY_TOKEN``. During the
+rollout the pair token ``DM_SERVICE_TOKEN`` (tradeengine<->data-manager service
+identity) is also accepted; setting ``DM_EXCHANGE_HISTORY_ACCEPT_PAIR_TOKEN=false``
+drops it. Missing or wrong token: 401; a valid token under another identity: 403; no
+accepted token configured here: 503 (fails closed).
 
 Each call covers at most one exchange query span (7 days) and returns at most
 ``limit`` rows, paged by id (``after_id`` / ``next_after_id``). A rate guard keeps
@@ -97,13 +97,21 @@ ORDER_FIELDS = (
 
 async def require_data_manager(request: Request) -> str:
     """Authenticate the caller as data-manager; fail closed."""
-    expected = os.environ.get("DM_SERVICE_TOKEN", "")
+    expected = [os.environ.get("DM_EXCHANGE_HISTORY_TOKEN", "")]
+    if (
+        os.environ.get("DM_EXCHANGE_HISTORY_ACCEPT_PAIR_TOKEN", "true").lower()
+        != "false"
+    ):
+        expected.append(os.environ.get("DM_SERVICE_TOKEN", ""))
+    expected = [t for t in expected if t]
     if not expected:
         raise HTTPException(
             status_code=503, detail={"error": "service_auth_unconfigured"}
         )
     presented = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-    if not presented or not hmac.compare_digest(expected, presented):
+    # no short-circuit: every accepted token is compared
+    matches = [hmac.compare_digest(t, presented) for t in expected]
+    if not presented or not any(matches):
         raise HTTPException(
             status_code=401,
             detail={"error": "valid service authentication required"},

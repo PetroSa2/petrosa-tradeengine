@@ -5,18 +5,18 @@ Position Tracking Metrics - hedge mode position tracking.
 dispatcher.py, api.py, and consumer.py. DO NOT modify the pattern or it will
 break the observability stack.
 
-Dual-export (per #415): every business metric below is a `prometheus_client`
-instrument exposed via the Prometheus scrape endpoint (pull model). In addition,
-a parallel set of OTel SDK instruments (see the "OTel SDK instruments" section
-at the bottom of this module) is registered against the `MeterProvider` wired by
-`petrosa_otel.setup_telemetry()`, so the same business metrics also flow via the
-OTLP push pipeline to Grafana Alloy. The prometheus_client path is unchanged.
+Single export (#853): every business metric below is a `prometheus_client`
+instrument exposed via the Prometheus scrape endpoint (pull model). The
+`otel_*` instruments at the bottom of this module mirror them but are bound to a
+no-op meter, so nothing is pushed over OTLP and Grafana Cloud holds one series
+per metric. Call sites still call both; the `otel_*` calls do nothing.
 """
 
 import time
 from collections.abc import Callable
 from functools import partial
 
+from opentelemetry.metrics import NoOpMeter
 from petrosa_otel import get_meter
 from prometheus_client import Counter, Gauge, Histogram
 
@@ -931,14 +931,13 @@ manual_halt_active = Gauge(
 
 
 # ============================================================
-# OTel SDK instruments (dual-export — OTLP push to Grafana Alloy)
+# OTel instruments (no-op since #853; see below)
 # ============================================================
-# Per #415: registered ALONGSIDE the prometheus_client instruments above (the
-# Prometheus pull path is unchanged). These flow through the MeterProvider wired
-# by petrosa_otel.setup_telemetry(); get_meter() returns a proxy meter before the
-# provider is installed, so module-level creation is safe. Names mirror the
-# prometheus metric names for cross-system correlation in Grafana.
-meter = get_meter("tradeengine.metrics")
+# Originally added by #415 alongside the prometheus_client instruments above.
+# #853: no-op on purpose. The same names are exported by the Prometheus scrape
+# path; pushing them over OTLP too doubled every sum() alert and the series count.
+# shortcut: all-or-nothing, restore get_meter("tradeengine.metrics") to re-enable.
+meter = NoOpMeter("tradeengine.metrics")
 
 # Order execution
 otel_orders_executed_by_type = meter.create_counter(
@@ -1110,17 +1109,21 @@ otel_protective_leg_sync_actions = meter.create_counter(
     description="Protective-leg lifecycle actions (#651) (OTLP dual-export)",
 )
 
-# #867 - position store sync outcomes, duration and records per sync (OTLP)
-otel_position_sync_total = meter.create_counter(
+# #867 - position store sync outcomes, duration and records per sync.
+# OTLP-only: no Prometheus twin exists, so these stay on the real meter (#853).
+# shortcut: a new OTLP-only metric must use otlp_meter and be listed in
+# OTLP_ONLY_INSTRUMENTS in tests/test_otel_metric_instruments.py.
+otlp_meter = get_meter("tradeengine.metrics")
+otel_position_sync_total = otlp_meter.create_counter(
     "tradeengine_position_sync_total",
     description="Position store syncs by outcome: success, timeout or error",
 )
-otel_position_sync_duration_seconds = meter.create_histogram(
+otel_position_sync_duration_seconds = otlp_meter.create_histogram(
     "tradeengine_position_sync_duration_seconds",
     description="Duration of one position store sync in seconds",
     unit="s",
 )
-otel_position_sync_records = meter.create_histogram(
+otel_position_sync_records = otlp_meter.create_histogram(
     "tradeengine_position_sync_records",
     description="Open position records handled by one position store sync",
 )

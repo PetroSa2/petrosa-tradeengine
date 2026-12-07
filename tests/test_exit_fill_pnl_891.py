@@ -73,6 +73,8 @@ async def test_protective_fill_publishes_pnl_from_rp(dispatcher):
     pub = await _publish_exit(dispatcher, _market_exit())
     kw = pub.publish.await_args.kwargs
     assert kw["extra"]["pnl"] == -3.2
+    assert kw["extra"]["trade_id"] == "5678"
+    assert kw["extra"]["trade_ids"] == ["5678"]
     assert isinstance(kw["extra"]["pnl"], float)
 
 
@@ -150,7 +152,7 @@ async def test_unresolved_oco_exit_uses_the_stream_rp(
     sl_id, tp_id = _row_and_fill_leg(client)
     assert await oco.reconcile_from_exchange() == 1
     clean_strategy_positions["spid-dot"] = _strategy_row(tp_id, sl_id)
-    oco.note_exit_rp("99", "-7.5", f"{SYMBOL}_LONG")  # stream: actual order id
+    oco.note_exit_rp("99", "-7.5", f"{SYMBOL}_LONG", 4242)  # stream: actual order id
     close_mock = AsyncMock(return_value={"decision_id": "d1", "side": "LONG"})
     with (
         patch.object(strategy_position_manager, "close_strategy_position", close_mock),
@@ -161,6 +163,8 @@ async def test_unresolved_oco_exit_uses_the_stream_rp(
         await oco._monitor_iteration()
     extra = pub.publish.await_args.kwargs["extra"]
     assert extra["pnl"] == -7.5
+    assert extra["trade_id"] == "4242"
+    assert extra["trade_ids"] == ["4242"]
     # same key as the protective event of stream order 99, so one exit publishes once
     assert pub.publish.await_args.kwargs["idempotency_key"] == "exit_fill:99"
     assert close_mock.await_args.kwargs["pnl_unknown"] is True
@@ -189,4 +193,4 @@ def test_stale_side_rp_is_not_used():
     m.note_exit_rp("1", "5", "X_LONG")
     with patch("tradeengine.dispatcher.time.monotonic", return_value=1e9):
         assert m.exit_rp("2", side_key="X_LONG") is None
-    assert m.exit_rp("1") == (5.0, "1")
+    assert m.exit_rp("1") == (5.0, "1", None)

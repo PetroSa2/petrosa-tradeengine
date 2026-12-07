@@ -2403,40 +2403,87 @@ class OCOManager:
         side_key: str | None = None,
         trade_id: Any = None,
     ) -> None:
-        """Remember the exchange realized profit (``rp``) of an exit order (#891).
+        """Add one trade's exchange realized profit (``rp``) to its exit order (#891, #893).
 
-        Also keyed by exchange side ("SYMBOL_LONG"): an algo leg is polled under its algo id, while the
-        stream reports the actual order id, which a failed fetch cannot map back.
+        An exit can fill in several trades: ``rp`` and ``t`` of one update belong to one trade, so the
+        order keeps the sum of its trades and every trade id, each counted once.
+        Also indexed by exchange side ("SYMBOL_LONG") for the fallback in ``exit_rp``.
         shortcut: in-memory, 512 orders, lost on restart (the OCO event then keeps a null pnl).
         """
         try:
             value = float(rp)
         except (TypeError, ValueError):
             return
+        oid = str(order_id)
+        tid = str(trade_id) if trade_id not in (None, "") else None
         store = self.__dict__.setdefault("_exit_rp", {})
-        store[str(order_id)] = (value, str(order_id), trade_id)
-        while len(store) > 512:
-            store.pop(next(iter(store)))
+        entry = store.get(oid)
+        if entry is None:
+            entry = store[oid] = {"rp": 0.0, "ids": [], "side": side_key}
+            while len(store) > 512:
+                old_id = next(iter(store))
+                old = store.pop(old_id)
+                self.__dict__.get("_exit_rp_by_side", {}).get(old["side"], {}).pop(
+                    old_id, None
+                )
+        if tid is None:
+            if entry["rp"] or entry["ids"]:
+                return  # no trade id: cannot tell a repeat from a new trade
+        elif tid in entry["ids"]:
+            return
+        else:
+            entry["ids"].append(tid)
+        entry["rp"] += value
         if side_key:
-            self.__dict__.setdefault("_exit_rp_by_side", {})[side_key] = (
-                time.monotonic(),
-                value,
-                str(order_id),
-                trade_id,
+            entry["side"] = side_key
+            sides = self.__dict__.setdefault("_exit_rp_by_side", {}).setdefault(
+                side_key, {}
             )
+            now = time.monotonic()
+            for k in [k for k, (ts, _) in sides.items() if now - ts > 120]:
+                del sides[k]  # past the 120 s fallback window: exit_rp ignores it
+            if not entry.get("claimed"):
+                sides.setdefault(oid, [now, False])
+
+    def claim_exit_rp(self, order_id: Any) -> None:
+        """Mark an exit as published, so no other exit takes its ``rp`` by side (#893)."""
+        entry = self.__dict__.get("_exit_rp", {}).get(str(order_id))
+        seen = self.__dict__.get("_exit_rp_by_side", {}).get(
+            (entry or {}).get("side"), {}
+        )
+        if entry is not None:
+            entry["claimed"] = True
+        seen.pop(str(order_id), None)  # claimed: never a fallback candidate again
 
     def exit_rp(
         self, *order_ids: Any, side_key: str | None = None
-    ) -> tuple[float, str, Any] | None:
-        """Return ``(rp, stream order id)`` for an exit, or None when the stream gave none."""
+    ) -> tuple[float, str, Any, list[str]] | None:
+        """Return ``(summed rp, stream order id, last trade id, every trade id)`` or None.
+
+        An order id match is exact. The side fallback (the stream reports the actual order id, an algo leg
+        is polled under its algo id) answers only when exactly one unclaimed exit of that side was seen in
+        the last 120 s; with two or none it returns None, so no exit takes another exit's ``rp`` (#893).
+        """
         store = self.__dict__.get("_exit_rp", {})
-        for order_id in order_ids:
-            if order_id is not None and str(order_id) in store:
-                return store[str(order_id)]
-        seen = self.__dict__.get("_exit_rp_by_side", {}).get(side_key)
-        if seen and time.monotonic() - seen[0] <= 120:
-            return seen[1], seen[2], seen[3]
-        return None
+        found = next(
+            (str(o) for o in order_ids if o is not None and str(o) in store),
+            None,
+        )
+        if found is None:
+            now = time.monotonic()
+            seen = self.__dict__.get("_exit_rp_by_side", {}).get(side_key, {})
+            open_ids = [
+                oid
+                for oid, (ts, claimed) in seen.items()
+                if now - ts <= 120 and not claimed and oid in store
+            ]
+            if len(open_ids) != 1:
+                return None
+            found = open_ids[0]
+        entry = store[found]
+        self.claim_exit_rp(found)
+        ids = list(entry["ids"])
+        return entry["rp"], found, (ids[-1] if ids else None), ids
 
     async def _close_position_on_oco_completion(
         self,
@@ -2629,7 +2676,12 @@ class OCOManager:
                         filled_quantity=filled_quantity,
                         pnl=pnl if pnl is not None else (stream_rp or (None,))[0],
                         exit_key_order_id=(stream_rp or (None, None))[1],
-                        stream_trade_id=(stream_rp or (None, None, None))[2],
+                        stream_trade_ids=(stream_rp or (None, None, None, None))[3],
+                        pnl_unavailable_reason=(
+                            "no_exact_exit_rp"
+                            if pnl is None and stream_rp is None
+                            else None
+                        ),
                         filled_order_id=exit_order_id or filled_order_id,
                         close_reason=close_reason,
                         fee=order_details.get("commission"),
@@ -2768,7 +2820,8 @@ class OCOManager:
         closed_by_strategy_id: str = "unknown",
         trigger_price: float | None = None,
         exit_key_order_id: str | None = None,
-        stream_trade_id: Any = None,
+        stream_trade_ids: list[str] | None = None,
+        pnl_unavailable_reason: str | None = None,
     ) -> None:
         """Publish a `filled` execution event for a completed OCO exit (#531).
 
@@ -2844,11 +2897,16 @@ class OCOManager:
                     "fee_asset": fee_asset,
                     "fee_status": "known" if fee is not None else "unknown",
                     "trade_id": trade_id
-                    or (str(stream_trade_id) if stream_trade_id else None),
+                    or (stream_trade_ids[-1] if stream_trade_ids else None),
                     "trade_ids": (
-                        [str(trade_id or stream_trade_id)]
-                        if (trade_id or stream_trade_id)
-                        else None
+                        [str(trade_id)]
+                        if trade_id
+                        else (list(stream_trade_ids) if stream_trade_ids else None)
+                    ),
+                    **(
+                        {"pnl_unavailable_reason": pnl_unavailable_reason}
+                        if pnl is None and pnl_unavailable_reason
+                        else {}
                     ),
                     "closed_by_strategy_id": closed_by_strategy_id,
                     "exchange_trade_time": closure.get("trade_time"),
@@ -5961,6 +6019,14 @@ class Dispatcher:
                 "STOP",
                 "TAKE_PROFIT",
             ):
+                # #893: an exit fills in several trades; each adds its rp and trade id.
+                if getattr(self, "oco_manager", None) is not None:
+                    self.oco_manager.note_exit_rp(
+                        str(order_obj.get("i", "")),
+                        order_obj.get("rp"),
+                        f"{order_obj.get('s', '')}_{position_side_of(order_obj.get('ps'))}",
+                        order_obj.get("t"),
+                    )
                 return
             fills = getattr(self.position_manager, "entry_fills", None)
             if isinstance(fills, EntryFillAggregator):
@@ -6133,8 +6199,18 @@ class Dispatcher:
             fee_asset=order_obj.get("N"),
         )
 
-    async def _emit_untracked_protective_fill(self, order_obj: dict[str, Any]) -> None:
-        """Publish a triggered protective fill whose MARKET order is untracked."""
+    async def _emit_untracked_protective_fill(
+        self,
+        order_obj: dict[str, Any],
+        exit_rp: tuple[float, str, Any, list[str]] | None = None,
+    ) -> None:
+        """Publish a triggered protective fill whose MARKET order is untracked.
+
+        ``exit_rp`` is the order's summed ``rp`` and every trade id (#893); without it the update's own
+        ``rp`` and ``t`` (one trade) are used.
+        """
+        if not isinstance(exit_rp, tuple):
+            exit_rp = None
         from tradeengine.strategy_position_manager import strategy_position_manager
 
         symbol = str(order_obj.get("s", ""))
@@ -6179,7 +6255,7 @@ class Dispatcher:
             client_order_id=position.get("client_order_id"),
             idempotency_key=f"exit_fill:{order_obj.get('i')}",
             extra={
-                "pnl": _number(order_obj.get("rp")),
+                "pnl": exit_rp[0] if exit_rp else _number(order_obj.get("rp")),
                 "symbol": symbol,
                 "side": order_obj.get("S"),
                 "position_side": position_side,
@@ -6190,11 +6266,19 @@ class Dispatcher:
                 "fee": fee,
                 "fee_asset": order_obj.get("N"),
                 "fee_status": "known" if fee is not None else "unknown",
-                "trade_id": str(order_obj.get("t", "")) or None,
+                "trade_id": (
+                    (exit_rp[2] if exit_rp else None)
+                    or str(order_obj.get("t", ""))
+                    or None
+                ),
                 "trade_ids": (
-                    [str(order_obj["t"])]
-                    if order_obj.get("t") not in (None, "")
-                    else None
+                    (exit_rp[3] or None)
+                    if exit_rp
+                    else (
+                        [str(order_obj["t"])]
+                        if order_obj.get("t") not in (None, "")
+                        else None
+                    )
                 ),
                 "algo_id": order_obj.get("a"),
                 "reduce_only": True,
@@ -6255,7 +6339,14 @@ class Dispatcher:
                         for pair in (pairs if isinstance(pairs, list) else [pairs])
                     )
                 ):
-                    await self._emit_untracked_protective_fill(order_obj)
+                    await self._emit_untracked_protective_fill(
+                        order_obj,
+                        getattr(
+                            getattr(self, "oco_manager", None),
+                            "exit_rp",
+                            lambda _id: None,
+                        )(order_id),
+                    )
                 await self._record_reduce_only_fill(order_obj)
                 # #651: a closing fill can shrink, flatten or (testnet
                 # residual) invert the side — run the post-fill inversion

@@ -193,4 +193,85 @@ def test_stale_side_rp_is_not_used():
     m.note_exit_rp("1", "5", "X_LONG")
     with patch("tradeengine.dispatcher.time.monotonic", return_value=1e9):
         assert m.exit_rp("2", side_key="X_LONG") is None
-    assert m.exit_rp("1") == (5.0, "1", None)
+    assert m.exit_rp("1") == (5.0, "1", None, [])
+
+
+def _trade(order_id, trade_id, rp, status="PARTIALLY_FILLED"):
+    return _market_exit(i=order_id, t=trade_id, rp=rp, X=status)
+
+
+@pytest.mark.asyncio
+async def test_three_trade_exit_publishes_summed_pnl_and_every_trade_id_once(
+    dispatcher,
+):
+    for t, rp in ((11, "-1.5"), (12, "-2.0"), (13, "-0.5")):
+        dispatcher._on_user_data_trade(_trade(777, t, rp))
+    # the FILLED update repeats the last trade: it must not count twice
+    pub = await _publish_exit(dispatcher, _trade(777, 13, "-0.5", "FILLED"))
+    assert pub.publish.await_count == 1
+    kw = pub.publish.await_args.kwargs
+    assert kw["extra"]["pnl"] == pytest.approx(-4.0)
+    assert kw["extra"]["trade_ids"] == ["11", "12", "13"]
+    assert kw["extra"]["trade_id"] == "13"
+    assert kw["idempotency_key"] == "exit_fill:777"
+
+
+@pytest.mark.asyncio
+async def test_single_trade_exit_is_unchanged(dispatcher):
+    pub = await _publish_exit(dispatcher, _market_exit())
+    extra = pub.publish.await_args.kwargs["extra"]
+    assert extra["pnl"] == -3.2
+    assert extra["trade_ids"] == ["5678"]
+
+
+def test_side_fallback_with_two_exits_in_window_is_refused():
+    m = OCOManager.__new__(OCOManager)
+    m.note_exit_rp("1", "5", "X_LONG", 1)
+    m.note_exit_rp("2", "-9", "X_LONG", 2)
+    assert m.exit_rp("99", side_key="X_LONG") is None
+
+
+def test_side_fallback_takes_one_exit_once_and_never_a_claimed_one():
+    m = OCOManager.__new__(OCOManager)
+    m.note_exit_rp("1", "5", "X_LONG", 1)
+    m.note_exit_rp("1", "2", "X_LONG", 2)
+    assert m.exit_rp("99", side_key="X_LONG") == (7.0, "1", "2", ["1", "2"])
+    assert m.exit_rp("98", side_key="X_LONG") is None  # claimed by the first exit
+
+
+@pytest.mark.asyncio
+async def test_unmatched_oco_exit_with_two_candidates_publishes_null_pnl_with_reason(
+    oco: OCOManager, client, clean_strategy_positions
+):
+    sl_id, tp_id = _row_and_fill_leg(client)
+    assert await oco.reconcile_from_exchange() == 1
+    clean_strategy_positions["spid-dot"] = _strategy_row(tp_id, sl_id)
+    oco.note_exit_rp("98", "-1", f"{SYMBOL}_LONG", 1)
+    oco.note_exit_rp("99", "-7.5", f"{SYMBOL}_LONG", 2)
+    close_mock = AsyncMock(return_value={"decision_id": "d1", "side": "LONG"})
+    with (
+        patch.object(strategy_position_manager, "close_strategy_position", close_mock),
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        pub.publish = AsyncMock(return_value=True)
+        client.fill_leg(sl_id, 0.0)
+        await oco._monitor_iteration()
+    extra = pub.publish.await_args.kwargs["extra"]
+    assert extra["pnl"] is None
+    assert extra["pnl_unavailable_reason"] == "no_exact_exit_rp"
+
+
+def test_exit_rp_maps_stay_bounded():
+    m = OCOManager.__new__(OCOManager)
+    with patch("tradeengine.dispatcher.time.monotonic", return_value=1000.0):
+        for i in range(600):
+            m.note_exit_rp(str(i), "1", "X_LONG", i)
+    assert len(m._exit_rp) == 512
+    assert set(m._exit_rp_by_side["X_LONG"]) <= set(m._exit_rp)
+    with patch("tradeengine.dispatcher.time.monotonic", return_value=1200.0):
+        m.note_exit_rp("new", "1", "X_LONG", 1)
+    assert list(m._exit_rp_by_side["X_LONG"]) == ["new"]  # older than 120 s dropped
+    m.claim_exit_rp("new")
+    assert m._exit_rp_by_side["X_LONG"] == {}
+    m.note_exit_rp("new", "2", "X_LONG", 2)  # late trade of a claimed exit
+    assert m._exit_rp_by_side["X_LONG"] == {}

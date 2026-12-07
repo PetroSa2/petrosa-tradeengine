@@ -2421,7 +2421,11 @@ class OCOManager:
         if entry is None:
             entry = store[oid] = {"rp": 0.0, "ids": [], "side": side_key}
             while len(store) > 512:
-                store.pop(next(iter(store)))
+                old_id = next(iter(store))
+                old = store.pop(old_id)
+                self.__dict__.get("_exit_rp_by_side", {}).get(old["side"], {}).pop(
+                    old_id, None
+                )
         if tid is None:
             if entry["rp"] or entry["ids"]:
                 return  # no trade id: cannot tell a repeat from a new trade
@@ -2435,7 +2439,11 @@ class OCOManager:
             sides = self.__dict__.setdefault("_exit_rp_by_side", {}).setdefault(
                 side_key, {}
             )
-            sides.setdefault(oid, [time.monotonic(), False])
+            now = time.monotonic()
+            for k in [k for k, (ts, _) in sides.items() if now - ts > 120]:
+                del sides[k]  # past the 120 s fallback window: exit_rp ignores it
+            if not entry.get("claimed"):
+                sides.setdefault(oid, [now, False])
 
     def claim_exit_rp(self, order_id: Any) -> None:
         """Mark an exit as published, so no other exit takes its ``rp`` by side (#893)."""
@@ -2443,8 +2451,9 @@ class OCOManager:
         seen = self.__dict__.get("_exit_rp_by_side", {}).get(
             (entry or {}).get("side"), {}
         )
-        if str(order_id) in seen:
-            seen[str(order_id)][1] = True
+        if entry is not None:
+            entry["claimed"] = True
+        seen.pop(str(order_id), None)  # claimed: never a fallback candidate again
 
     def exit_rp(
         self, *order_ids: Any, side_key: str | None = None

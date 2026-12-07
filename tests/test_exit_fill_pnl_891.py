@@ -259,3 +259,19 @@ async def test_unmatched_oco_exit_with_two_candidates_publishes_null_pnl_with_re
     extra = pub.publish.await_args.kwargs["extra"]
     assert extra["pnl"] is None
     assert extra["pnl_unavailable_reason"] == "no_exact_exit_rp"
+
+
+def test_exit_rp_maps_stay_bounded():
+    m = OCOManager.__new__(OCOManager)
+    with patch("tradeengine.dispatcher.time.monotonic", return_value=1000.0):
+        for i in range(600):
+            m.note_exit_rp(str(i), "1", "X_LONG", i)
+    assert len(m._exit_rp) == 512
+    assert set(m._exit_rp_by_side["X_LONG"]) <= set(m._exit_rp)
+    with patch("tradeengine.dispatcher.time.monotonic", return_value=1200.0):
+        m.note_exit_rp("new", "1", "X_LONG", 1)
+    assert list(m._exit_rp_by_side["X_LONG"]) == ["new"]  # older than 120 s dropped
+    m.claim_exit_rp("new")
+    assert m._exit_rp_by_side["X_LONG"] == {}
+    m.note_exit_rp("new", "2", "X_LONG", 2)  # late trade of a claimed exit
+    assert m._exit_rp_by_side["X_LONG"] == {}

@@ -2396,6 +2396,48 @@ class OCOManager:
             raise LookupError(f"algo order {filled_order_id} has no actualOrderId")
         return client.futures_get_order(symbol=symbol, orderId=actual_order_id)
 
+    def note_exit_rp(
+        self,
+        order_id: Any,
+        rp: Any,
+        side_key: str | None = None,
+        trade_id: Any = None,
+    ) -> None:
+        """Remember the exchange realized profit (``rp``) of an exit order (#891).
+
+        Also keyed by exchange side ("SYMBOL_LONG"): an algo leg is polled under its algo id, while the
+        stream reports the actual order id, which a failed fetch cannot map back.
+        shortcut: in-memory, 512 orders, lost on restart (the OCO event then keeps a null pnl).
+        """
+        try:
+            value = float(rp)
+        except (TypeError, ValueError):
+            return
+        store = self.__dict__.setdefault("_exit_rp", {})
+        store[str(order_id)] = (value, str(order_id), trade_id)
+        while len(store) > 512:
+            store.pop(next(iter(store)))
+        if side_key:
+            self.__dict__.setdefault("_exit_rp_by_side", {})[side_key] = (
+                time.monotonic(),
+                value,
+                str(order_id),
+                trade_id,
+            )
+
+    def exit_rp(
+        self, *order_ids: Any, side_key: str | None = None
+    ) -> tuple[float, str, Any] | None:
+        """Return ``(rp, stream order id)`` for an exit, or None when the stream gave none."""
+        store = self.__dict__.get("_exit_rp", {})
+        for order_id in order_ids:
+            if order_id is not None and str(order_id) in store:
+                return store[str(order_id)]
+        seen = self.__dict__.get("_exit_rp_by_side", {}).get(side_key)
+        if seen and time.monotonic() - seen[0] <= 120:
+            return seen[1], seen[2], seen[3]
+        return None
+
     async def _close_position_on_oco_completion(
         self,
         position_id: str,
@@ -2569,13 +2611,25 @@ class OCOManager:
                     # This is the only place with the real exit fill (price, qty,
                     # PnL) fetched from futures_get_order. Best-effort: a NATS or
                     # publisher failure must never propagate into the close path.
+                    # #891: a failed fetch leaves pnl None; the stream's rp fills the event only.
+                    stream_rp = (
+                        None
+                        if pnl is not None
+                        else self.exit_rp(
+                            exit_order_id,
+                            filled_order_id,
+                            side_key=exchange_position_key,
+                        )
+                    )
                     await self._emit_oco_exit_filled_event(
                         closure=closure or {},
                         strategy_id=strategy_id,
                         symbol=symbol,
                         exit_price=exit_price,
                         filled_quantity=filled_quantity,
-                        pnl=pnl,
+                        pnl=pnl if pnl is not None else (stream_rp or (None,))[0],
+                        exit_key_order_id=(stream_rp or (None, None))[1],
+                        stream_trade_id=(stream_rp or (None, None, None))[2],
                         filled_order_id=exit_order_id or filled_order_id,
                         close_reason=close_reason,
                         fee=order_details.get("commission"),
@@ -2713,6 +2767,8 @@ class OCOManager:
         trade_id: str | None = None,
         closed_by_strategy_id: str = "unknown",
         trigger_price: float | None = None,
+        exit_key_order_id: str | None = None,
+        stream_trade_id: Any = None,
     ) -> None:
         """Publish a `filled` execution event for a completed OCO exit (#531).
 
@@ -2787,7 +2843,13 @@ class OCOManager:
                     "fee": fee,
                     "fee_asset": fee_asset,
                     "fee_status": "known" if fee is not None else "unknown",
-                    "trade_id": trade_id,
+                    "trade_id": trade_id
+                    or (str(stream_trade_id) if stream_trade_id else None),
+                    "trade_ids": (
+                        [str(trade_id or stream_trade_id)]
+                        if (trade_id or stream_trade_id)
+                        else None
+                    ),
                     "closed_by_strategy_id": closed_by_strategy_id,
                     "exchange_trade_time": closure.get("trade_time"),
                     "close_reason": close_reason,
@@ -2804,6 +2866,12 @@ class OCOManager:
                 # so the CIO listener can map this exit back to the PositionKey
                 # it registered at admission time.
                 client_order_id=closure.get("client_order_id"),
+                # #891: same key as the protective-leg fill event, so one exit order publishes once.
+                idempotency_key=(
+                    f"exit_fill:{exit_key_order_id or filled_order_id}"
+                    if (exit_key_order_id or filled_order_id)
+                    else None
+                ),
             )
         except Exception as emit_err:
             self.logger.warning(
@@ -6109,8 +6177,9 @@ class Dispatcher:
             decision_id=position.get("decision_id"),
             timestamp=fill_time,
             client_order_id=position.get("client_order_id"),
-            idempotency_key=f"{order_obj.get('i')}:{order_obj.get('t', '')}",
+            idempotency_key=f"exit_fill:{order_obj.get('i')}",
             extra={
+                "pnl": _number(order_obj.get("rp")),
                 "symbol": symbol,
                 "side": order_obj.get("S"),
                 "position_side": position_side,
@@ -6122,6 +6191,11 @@ class Dispatcher:
                 "fee_asset": order_obj.get("N"),
                 "fee_status": "known" if fee is not None else "unknown",
                 "trade_id": str(order_obj.get("t", "")) or None,
+                "trade_ids": (
+                    [str(order_obj["t"])]
+                    if order_obj.get("t") not in (None, "")
+                    else None
+                ),
                 "algo_id": order_obj.get("a"),
                 "reduce_only": True,
                 "close_reason": "protective_leg_triggered",
@@ -6158,6 +6232,14 @@ class Dispatcher:
                 "STOP",
                 "TAKE_PROFIT",
             ):
+                # #891: keep the exchange realized profit so the OCO exit event can use it.
+                if getattr(self, "oco_manager", None) is not None:
+                    self.oco_manager.note_exit_rp(
+                        order_id,
+                        order_obj.get("rp"),
+                        f"{symbol}_{position_side_of(order_obj.get('ps'))}",
+                        order_obj.get("t"),
+                    )
                 if (
                     is_reduce_only
                     and order_type == "MARKET"

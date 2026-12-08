@@ -213,7 +213,8 @@ class EquityPeakTracker:
             and _within_window(self.peak_at, self.peak_window_days)
         ):
             return
-        if (peak, at) != (self.equity_peak, self.peak_at):
+        # CIO keys its halt lifecycle on peak_at: keep it while the peak value is the same.
+        if peak != self.equity_peak:
             logger.info(
                 "Equity peak re-seeded %s -> %s (%s)", self.equity_peak, peak, at
             )

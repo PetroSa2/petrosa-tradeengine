@@ -487,3 +487,21 @@ def test_the_window_boundary_is_inclusive():
             ep._within_window((now - timedelta(days=7, seconds=1)).isoformat(), 7)
             is False
         )
+
+
+@pytest.mark.asyncio
+async def test_peak_at_stays_put_when_the_reseed_returns_the_same_peak_value():
+    clock = Clock()
+    dm = {"equity": {"peak": 9555.2, "peak_at": "2026-12-06T00:00:00+00:00"}}
+    tracker = _tracker([_account(9000), _account(9000)], risk_inputs=dm, clock=clock)
+    await tracker.sample()
+    tracker.client.request = AsyncMock(
+        return_value={
+            "equity": {"peak": 9555.2, "peak_at": "2026-12-07T00:00:00+00:00"}
+        }
+    )
+    clock.advance(RESEED_SECONDS)
+
+    await tracker.sample()
+
+    assert tracker.state()["peak_at"] == "2026-12-06T00:00:00+00:00"

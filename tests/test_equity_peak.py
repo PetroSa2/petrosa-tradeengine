@@ -1,12 +1,14 @@
-"""Drawdown from the equity peak, including unrealized P&L, on /state (te#730)."""
+"""Drawdown from the wallet-basis equity peak, which ages out, on /state (te#730, te#872)."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from tradeengine.equity_peak import (
     COLLECTION,
+    RESEED_SECONDS,
     SAVE_MIN_SECONDS,
     EquityPeakTracker,
     peak_from_risk_inputs,
@@ -63,26 +65,22 @@ def _tracker(
 
 
 @pytest.mark.asyncio
-async def test_unrealized_pnl_is_included_so_a_losing_position_lowers_equity_below_the_peak():
-    tracker = _tracker([_account(10000, 0), _account(10000, -250)])
+async def test_unrealized_pnl_is_excluded_from_equity():
+    tracker = _tracker([_account(100, 5)])
 
-    await tracker.sample()  # flat: equity 10,000 is the peak
-    await tracker.sample()  # an open losing position
+    await tracker.sample()
 
-    state = tracker.state()
-    assert state["equity_peak"] == 10000
-    assert state["equity_now"] == 9750
-    assert state["equity_now"] < state["equity_peak"]
-    assert state["from_peak_pct"] == pytest.approx(0.025)
+    assert tracker.state()["equity_now"] == 100
 
 
 @pytest.mark.asyncio
-async def test_the_position_manager_supplies_unrealized_pnl_when_the_account_has_none():
+async def test_the_position_manager_is_not_asked_for_unrealized_pnl():
     tracker = _tracker([_account(10000)], unrealized_pnl=-400.0)
 
     await tracker.sample()
 
-    assert tracker.state()["equity_now"] == 9600
+    assert tracker.state()["equity_now"] == 10000
+    tracker.position_manager.get_total_unrealized_pnl.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -140,17 +138,96 @@ async def test_the_peak_survives_a_restart():
     assert state["from_peak_pct"] == pytest.approx((10500 - 10200) / 10500)
 
 
+def _ago(days):
+    return (datetime.now(UTC) - timedelta(days=days)).isoformat()
+
+
 @pytest.mark.asyncio
-async def test_the_seed_is_the_higher_of_data_manager_and_the_stored_value():
-    stored = {"equity_peak": 10100, "peak_at": "2026-10-01T00:00:00+00:00"}
-    risk_inputs = {"equity": {"peak": 10900, "peak_at": "2026-09-30T00:00:00+00:00"}}
-    tracker = _tracker([_account(10000, 0)], stored=stored, risk_inputs=risk_inputs)
+async def test_the_seed_is_data_managers_peak_even_when_the_stored_value_is_higher():
+    stored = {"equity_peak": 9643.87, "peak_at": _ago(1)}
+    risk_inputs = {
+        "equity": {"peak": 9555.20, "peak_at": "2026-12-06", "peak_window_days": 7}
+    }
+    tracker = _tracker([_account(9000)], stored=stored, risk_inputs=risk_inputs)
 
     await tracker.seed()
 
     state = tracker.state()
-    assert state["equity_peak"] == 10900
-    assert state["peak_at"] == "2026-09-30T00:00:00+00:00"
+    assert state["equity_peak"] == 9555.20
+    assert state["peak_at"] == "2026-12-06"
+    assert state["peak_source"] == "risk_inputs"
+
+
+@pytest.mark.asyncio
+async def test_a_wallet_close_above_the_peak_raises_it():
+    risk_inputs = {"equity": {"peak": 100.0, "peak_at": _ago(1)}}
+    tracker = _tracker([_account(105)], risk_inputs=risk_inputs)
+
+    await tracker.sample()
+
+    assert tracker.state()["equity_peak"] == 105
+
+
+@pytest.mark.asyncio
+async def test_the_reseed_drops_a_peak_older_than_the_window():
+    clock = Clock()
+    old = {"equity": {"peak": 10000.0, "peak_at": _ago(1), "peak_window_days": 7}}
+    tracker = _tracker([_account(9000), _account(9000)], risk_inputs=old, clock=clock)
+    await tracker.sample()
+    assert tracker.state()["equity_peak"] == 10000.0
+    # data-manager's window has moved on: its peak is now lower
+    tracker.client.request = AsyncMock(
+        return_value={
+            "equity": {"peak": 9500.0, "peak_at": _ago(0), "peak_window_days": 7}
+        }
+    )
+    clock.advance(RESEED_SECONDS)
+
+    await tracker.sample()
+
+    state = tracker.state()
+    assert state["equity_peak"] == 9500.0
+    assert state["from_peak_pct"] == pytest.approx(500 / 9500)
+
+
+@pytest.mark.asyncio
+async def test_a_local_wallet_high_inside_the_window_survives_the_reseed():
+    clock = Clock()
+    dm = {"equity": {"peak": 9500.0, "peak_at": _ago(2), "peak_window_days": 7}}
+    tracker = _tracker([_account(9800), _account(9700)], risk_inputs=dm, clock=clock)
+    await tracker.sample()  # wallet 9800 above data-manager's 9500
+    clock.advance(RESEED_SECONDS)
+
+    await tracker.sample()
+
+    assert tracker.state()["equity_peak"] == 9800
+
+
+@pytest.mark.asyncio
+async def test_a_local_wallet_high_older_than_the_window_is_dropped_on_the_reseed():
+    clock = Clock()
+    dm = {"equity": {"peak": 9500.0, "peak_at": _ago(2), "peak_window_days": 7}}
+    tracker = _tracker([_account(9400)], risk_inputs=dm, clock=clock)
+    await tracker.seed()
+    tracker.equity_peak, tracker.peak_at = 9800.0, _ago(8)
+    tracker.peak_source = "wallet_high"
+    clock.advance(RESEED_SECONDS)
+
+    await tracker.sample()
+
+    assert tracker.state()["equity_peak"] == 9500.0
+
+
+@pytest.mark.asyncio
+async def test_a_stored_peak_older_than_the_window_is_not_used_when_data_manager_is_down():
+    stored = {"equity_peak": 9643.87, "peak_at": _ago(8)}
+    tracker = _tracker([_account(9000)], stored=stored, dm_down=True)
+
+    await tracker.seed()
+    await tracker.sample()
+
+    assert tracker.state()["equity_peak"] is None
+    assert tracker.state()["from_peak_pct"] is None
 
 
 @pytest.mark.asyncio
@@ -228,7 +305,7 @@ async def test_the_loop_seeds_once_and_then_samples():
 async def test_state_endpoint_reports_the_drawdown_block():
     import tradeengine.api as api
 
-    tracker = _tracker([_account(10000, 0), _account(10000, -250)])
+    tracker = _tracker([_account(10000, 0), _account(9750, 300)])
     await tracker.sample()
     await tracker.sample()
     dispatcher = MagicMock()
@@ -299,7 +376,7 @@ async def test_unseeded_tracker_retries_and_seeds_when_data_manager_answers():
 async def test_a_stored_peak_alone_seeds_while_data_manager_is_down():
     tracker = _tracker(
         [_account(9800, 0)],
-        stored={"equity_peak": 10000.0, "peak_at": "x"},
+        stored={"equity_peak": 10000.0, "peak_at": _ago(1)},
         dm_down=True,
     )
     await tracker.seed()

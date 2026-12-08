@@ -443,3 +443,75 @@ async def test_records_metric_reports_all_open_records():
     with patch.object(pm_module.otel_position_sync_records, "record") as recs:
         assert await _run_pass(pm, updated) == []
     assert recs.call_args.args[0] == 4
+
+
+def test_duration_histogram_has_second_scale_buckets(monkeypatch):
+    """A 1.5 s sync lands in the (1, 2] bucket, not the default 0-5 s one."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from tradeengine import metrics
+
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "false")  # conftest disables the SDK
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    meter = provider.get_meter("t")
+    # The module instrument is a proxy bound to the real meter once one is set.
+    proxy = metrics.otel_position_sync_duration_seconds
+    real = meter.create_histogram(
+        proxy._name,
+        unit=proxy._unit,
+        explicit_bucket_boundaries_advisory=proxy._explicit_bucket_boundaries_advisory,
+    )
+    real.record(1.5)
+    point = (
+        reader.get_metrics_data()
+        .resource_metrics[0]
+        .scope_metrics[0]
+        .metrics[0]
+        .data.data_points[0]
+    )
+    assert list(point.explicit_bounds) == metrics.BUCKETS_S
+    assert point.bucket_counts[metrics.BUCKETS_S.index(2)] == 1  # the (1, 2] bucket
+    assert sum(point.bucket_counts) == 1
+
+
+@pytest.mark.asyncio
+async def test_record_outcomes_counted_once_per_record():
+    pm = _manager(n=3, budget=0.05)
+    updated: list[str] = []
+    p = _patches(*_store("p0", updated))
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(
+            pm_module.otel_position_sync_record_outcomes_total, "add"
+        ) as outcomes,
+    ):
+        await pm._sync_positions_to_store()
+    seen = sorted(c.args[1]["outcome"] for c in outcomes.call_args_list)
+    assert seen == ["synced", "synced", "timed_out"]
+    assert all(c.args[0] == 1 for c in outcomes.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_error_counted():
+    pm = _manager(n=1, budget=1.0)
+
+    async def boom(position_id):
+        raise RuntimeError("down")
+
+    p = _patches(boom, AsyncMock())
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(
+            pm_module.otel_position_sync_record_outcomes_total, "add"
+        ) as outcomes,
+    ):
+        await pm._sync_positions_to_store()
+    assert [c.args[1]["outcome"] for c in outcomes.call_args_list] == ["error"]

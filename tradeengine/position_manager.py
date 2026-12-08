@@ -53,6 +53,7 @@ from tradeengine.metrics import (
     net_exposure_verify_total,
     otel_algo_orders_open,
     otel_position_sync_duration_seconds,
+    otel_position_sync_record_outcomes_total,
     otel_position_sync_records,
     otel_position_sync_total,
     otel_realized_loss_usd,
@@ -668,6 +669,15 @@ class PositionManager:
                     else "success"
                 )
                 labels = {"environment": self.settings.environment}
+                record_outcomes = {"success": "synced", "timeout": "timed_out"}
+                for result in results:
+                    otel_position_sync_record_outcomes_total.add(
+                        1,
+                        {
+                            **labels,
+                            "outcome": record_outcomes.get(result, "error"),
+                        },
+                    )
                 otel_position_sync_total.add(1, {**labels, "outcome": outcome})
                 otel_position_sync_duration_seconds.record(
                     time.monotonic() - started, labels

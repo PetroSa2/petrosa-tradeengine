@@ -415,3 +415,14 @@ async def test_an_errored_equity_block_is_not_empty_history():
     await tracker.seed()
     await tracker.sample()
     assert tracker.state()["from_peak_pct"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_november_stored_peak_loses_to_the_data_manager_peak_of_december():
+    stored = {"equity_peak": 9643.87, "peak_at": "2026-11-20T10:00:00+00:00"}
+    risk_inputs = {"equity": {"peak": 9555.20, "peak_at": "2026-12-06T00:00:00+00:00"}}
+    tracker = _tracker([_account(9400)], stored=stored, risk_inputs=risk_inputs)
+
+    await tracker.seed()
+
+    assert tracker.state()["equity_peak"] == 9555.20

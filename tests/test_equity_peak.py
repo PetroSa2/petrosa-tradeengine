@@ -505,3 +505,22 @@ async def test_peak_at_stays_put_when_the_reseed_returns_the_same_peak_value():
     await tracker.sample()
 
     assert tracker.state()["peak_at"] == "2026-12-06T00:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_wallet_high_survives_the_first_reseed():
+    clock = Clock()
+    stored = {"equity_peak": 9800.0, "peak_at": _ago(1), "peak_source": "wallet_high"}
+    dm = {"equity": {"peak": 9500.0, "peak_at": _ago(2), "peak_window_days": 7}}
+    tracker = _tracker(
+        [_account(9700), _account(9700)], stored=stored, risk_inputs=dm, clock=clock
+    )
+    await tracker.seed()
+    await tracker.sample()
+    clock.advance(RESEED_SECONDS)
+
+    await tracker.sample()  # runs the re-read
+
+    state = tracker.state()
+    assert state["equity_peak"] == 9800.0
+    assert state["from_peak_pct"] == pytest.approx(100 / 9800)

@@ -17,6 +17,7 @@ OTLP_ONLY_INSTRUMENTS = [
     "otel_position_sync_total",
     "otel_position_sync_duration_seconds",
     "otel_position_sync_records",
+    "otel_position_sync_record_outcomes_total",
 ]
 OTEL_COUNTERS = [
     "otel_orders_executed_by_type",

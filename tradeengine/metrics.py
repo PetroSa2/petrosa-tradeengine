@@ -1137,6 +1137,9 @@ otel_protective_leg_sync_actions = meter.create_counter(
 # shortcut: a new OTLP-only metric must use otlp_meter and be listed in
 # OTLP_ONLY_INSTRUMENTS in tests/test_otel_metric_instruments.py.
 otlp_meter = get_meter("tradeengine.metrics")
+# Seconds. The default OTel buckets (0, 5, 10, 25, ...) cannot show a 0.05-2 s
+# sync, so the histogram declares its own (needs opentelemetry-api >= 1.30).
+BUCKETS_S = [0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10]
 otel_position_sync_total = otlp_meter.create_counter(
     "tradeengine_position_sync_total",
     description="Position store syncs by outcome: success, timeout or error",
@@ -1145,6 +1148,11 @@ otel_position_sync_duration_seconds = otlp_meter.create_histogram(
     "tradeengine_position_sync_duration_seconds",
     description="Duration of one position store sync in seconds",
     unit="s",
+    explicit_bucket_boundaries_advisory=BUCKETS_S,
+)
+otel_position_sync_record_outcomes_total = otlp_meter.create_counter(
+    "tradeengine_position_sync_record_outcomes_total",
+    description="Position records per sync by outcome: synced, timed_out or error",
 )
 otel_position_sync_records = otlp_meter.create_histogram(
     "tradeengine_position_sync_records",

@@ -156,14 +156,17 @@ class EquityPeakTracker:
             rows = stored.get("data") or []
             if rows:
                 peak = _number(rows[0].get("equity_peak"))
-                # shortcut: a stored peak may hold old unrealized P&L; it is trusted only inside the
-                # window and only when data-manager gave no peak. Drop it when data-manager is stable.
+                # A stored peak may hold old unrealized P&L, so it counts only inside the window. With a
+                # data-manager peak it counts only when saved as a wallet high (an in-window high a
+                # restart must not lose); unlabelled rows are the fallback when data-manager has none.
+                row_source = rows[0].get("peak_source")
                 if (
                     peak is not None
-                    and not candidates
+                    and (not candidates or row_source == "wallet_high")
                     and _within_window(rows[0].get("peak_at"), self.peak_window_days)
                 ):
-                    candidates.append((peak, rows[0].get("peak_at"), "stored"))
+                    label = "wallet_high" if row_source == "wallet_high" else "stored"
+                    candidates.append((peak, rows[0].get("peak_at"), label))
             else:
                 store_empty = True
         except Exception as exc:
@@ -231,6 +234,7 @@ class EquityPeakTracker:
                     **SCOPE,
                     "equity_peak": self.equity_peak,
                     "peak_at": self.peak_at,
+                    "peak_source": self.peak_source,
                     "updated_at": datetime.now(UTC).isoformat(),
                 },
             )

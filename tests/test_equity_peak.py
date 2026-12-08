@@ -426,3 +426,64 @@ async def test_a_november_stored_peak_loses_to_the_data_manager_peak_of_december
     await tracker.seed()
 
     assert tracker.state()["equity_peak"] == 9555.20
+
+
+@pytest.mark.asyncio
+async def test_a_restart_keeps_an_in_window_wallet_high_above_the_data_manager_peak():
+    stored = {
+        "equity_peak": 9800.0,
+        "peak_at": _ago(1),
+        "peak_source": "wallet_high",
+    }
+    dm = {"equity": {"peak": 9500.0, "peak_at": _ago(2), "peak_window_days": 7}}
+    tracker = _tracker([_account(9700)], stored=stored, risk_inputs=dm)
+
+    await tracker.seed()
+    await tracker.sample()
+
+    state = tracker.state()
+    assert state["equity_peak"] == 9800.0
+    assert state["from_peak_pct"] == pytest.approx(100 / 9800)
+
+
+@pytest.mark.asyncio
+async def test_a_wallet_high_older_than_the_window_is_not_kept_on_restart():
+    stored = {"equity_peak": 9800.0, "peak_at": _ago(8), "peak_source": "wallet_high"}
+    dm = {"equity": {"peak": 9500.0, "peak_at": _ago(2), "peak_window_days": 7}}
+    tracker = _tracker([_account(9400)], stored=stored, risk_inputs=dm)
+
+    await tracker.seed()
+
+    assert tracker.state()["equity_peak"] == 9500.0
+
+
+@pytest.mark.asyncio
+async def test_a_data_manager_seed_that_beats_the_stored_value_is_saved_over_it():
+    stored = {"equity_peak": 9643.87, "peak_at": _ago(1)}
+    dm = {"equity": {"peak": 9555.20, "peak_at": _ago(2), "peak_window_days": 7}}
+    tracker = _tracker([_account(9000)], stored=stored, risk_inputs=dm)
+
+    await tracker.seed()
+    await tracker.sample()
+
+    record = tracker.client.upsert_one.await_args.kwargs["record"]
+    assert record["equity_peak"] == 9555.20
+    assert record["peak_source"] == "risk_inputs"
+
+
+def test_the_window_boundary_is_inclusive():
+    import tradeengine.equity_peak as ep
+
+    now = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    with patch.object(ep, "datetime", FixedDatetime):
+        assert ep._within_window((now - timedelta(days=7)).isoformat(), 7) is True
+        assert (
+            ep._within_window((now - timedelta(days=7, seconds=1)).isoformat(), 7)
+            is False
+        )

@@ -39,9 +39,16 @@ def test_no_direct_database_clients_or_mysql_requests() -> None:
         for path in (ROOT / directory).rglob("*.py"):
             assert violations(path.read_text(), str(path)) == []
 
-    requirements = (ROOT / "requirements.txt").read_text().lower()
+    # Compare package names, not substrings: the locked set legitimately holds
+    # opentelemetry-instrumentation-pymongo/-pymysql (via petrosa-otel[all]),
+    # which are instrumentations and not database drivers.
+    locked = {
+        line.split("==")[0].strip().lower()
+        for line in (ROOT / "requirements.txt").read_text().splitlines()
+        if "==" in line and not line.startswith((" ", "#"))
+    }
     for package in ("motor", "pymongo", "aiomysql", "pymysql", "sqlalchemy"):
-        assert package not in requirements
+        assert package not in locked
 
 
 def test_guard_detects_forbidden_import(tmp_path: Path) -> None:

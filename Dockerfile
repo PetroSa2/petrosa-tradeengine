@@ -1,7 +1,31 @@
 # syntax=docker/dockerfile:1.4
 # Enable BuildKit for advanced caching features
 # Multi-stage Dockerfile for Petrosa Trading Engine
-FROM python:3.11-alpine AS base
+FROM python:3.11-alpine AS builder
+
+# Build tools stay in this stage only: a locked package without a musllinux
+# wheel (nats-py is a source distribution) can still build here.
+RUN apk add --no-cache \
+    gcc \
+    g++ \
+    musl-dev \
+    libffi-dev \
+    linux-headers
+
+# uv installs exactly what uv.lock pins (petrosa_k8s#1646). The lock equals the
+# package set of the image that ran before this change, including the
+# OpenTelemetry instrumentations that opentelemetry-bootstrap used to add.
+COPY --from=ghcr.io/astral-sh/uv:0.11.24 /uv /bin/uv
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON_DOWNLOADS=never
+WORKDIR /build
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv venv /opt/venv && \
+    uv sync --locked --no-dev --no-install-project
+
+# Shipped stage: runtime libraries, the locked venv and the runtime code only
+FROM python:3.11-alpine AS production
 
 # Build arguments
 ARG VERSION=dev
@@ -12,6 +36,7 @@ ARG BUILD_DATE=unknown
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
+    PATH="/opt/venv/bin:$PATH" \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     APP_VERSION="${VERSION}" \
     SERVICE_VERSION="${VERSION}" \
@@ -30,43 +55,29 @@ LABEL org.opencontainers.image.title="Petrosa Trading Engine" \
       org.opencontainers.image.vendor="Petrosa" \
       org.opencontainers.image.licenses="MIT"
 
-# Install system dependencies
+# Runtime libraries only (libstdc++ for numpy); no compilers in the shipped image
 RUN apk add --no-cache \
-    gcc \
-    g++ \
-    musl-dev \
     curl \
-    ca-certificates
+    ca-certificates \
+    libstdc++
 
 # Create app user
 RUN addgroup -S appuser && adduser -S -G appuser appuser
 
+# Locked virtual environment from the builder stage
+COPY --from=builder /opt/venv /opt/venv
+
 # Set work directory
 WORKDIR /app
+RUN chown appuser:appuser /app
 
-# Copy requirements first for better caching
-COPY requirements.txt .
-
-# Install Python dependencies with BuildKit cache mount
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -r requirements.txt
-
-# Copy application code (including otel_init.py)
-COPY . .
-
-# Install OpenTelemetry auto-instrumentation
-# This enables automatic instrumentation of Python applications
-# The opentelemetry-instrument command will be available for use
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install opentelemetry-distro opentelemetry-exporter-otlp-proto-grpc \
-    opentelemetry-instrumentation-requests \
-    opentelemetry-instrumentation-logging \
-    opentelemetry-instrumentation-urllib3 \
-    opentelemetry-instrumentation-fastapi \
-    && opentelemetry-bootstrap --action=install
-
-# Change ownership to app user
-RUN chown -R appuser:appuser /app
+# Copy only the runtime code: tests/, requirements-dev.txt, docs/ and scripts/
+# stay out of the shipped image
+COPY --chown=appuser:appuser profiler_init.py ./
+COPY --chown=appuser:appuser contracts/ contracts/
+COPY --chown=appuser:appuser shared/ shared/
+COPY --chown=appuser:appuser tradeengine/ tradeengine/
+COPY --chown=appuser:appuser tradeengine_probe/ tradeengine_probe/
 
 # Switch to app user
 USER appuser

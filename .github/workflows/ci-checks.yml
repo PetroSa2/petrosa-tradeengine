@@ -30,6 +30,23 @@ jobs:
       - name: Run real producer-consumer contract
         run: pytest -q tests/test_contract_ci.py -c /dev/null
 
+  lock-drift:
+    name: Lock drift (uv.lock vs requirements.txt)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Install uv
+        run: pip install uv==0.11.24
+      - name: uv.lock matches pyproject.toml
+        run: uv lock --check
+      - name: requirements.txt matches uv.lock
+        run: |
+          uv export --locked --no-dev --no-emit-project \
+            --no-hashes -o requirements.txt
+          git diff --exit-code requirements.txt
+
   pipeline:
     name: CI Pipeline
     uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@7a2c990db8bf18394ca8f104694092c16f86349a  # yamllint disable-line rule:line-length

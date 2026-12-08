@@ -349,7 +349,7 @@ requests==2.34.2
     #   python-binance
 rsa==4.9.1
     # via python-jose
-setuptools==79.0.1
+setuptools==84.2.1
     # via ccxt
 six==1.17.0
     # via

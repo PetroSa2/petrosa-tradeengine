@@ -17,9 +17,9 @@ def pm():
 
 async def _load(pm, value):
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=value,
+        return_value=None if value is None else {"daily_pnl": value},
     ):
         await pm._load_daily_pnl_from_store()
 
@@ -65,7 +65,7 @@ async def test_day_roll_resets_ledger_for_new_day(pm):
 @pytest.mark.asyncio
 async def test_refresh_seeds_ledger_when_startup_load_failed(pm):
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
         side_effect=RuntimeError("data-manager down"),
     ):
@@ -73,9 +73,9 @@ async def test_refresh_seeds_ledger_when_startup_load_failed(pm):
     assert pm._fill_ledger == {}
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=-50.0,
+        return_value={"daily_pnl": -50.0},
     ):
         await pm._refresh_daily_pnl_from_store()
     with patch(
@@ -138,7 +138,7 @@ async def test_non_usdt_fee_is_not_subtracted(pm):
 async def test_fill_before_refresh_reads_store_and_adds(pm):
     """Startup load failed and a fill arrives before any refresh."""
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
         side_effect=RuntimeError("down"),
     ):
@@ -170,9 +170,9 @@ async def test_fill_with_store_down_is_held_then_added_on_refresh(pm):
 
     with (
         patch(
-            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            "tradeengine.position_manager.trading_store.get_daily_pnl_record",
             new_callable=AsyncMock,
-            return_value=-50.0,
+            return_value={"daily_pnl": -50.0},
         ),
         patch("tradeengine.position_manager.position_client.update_daily_pnl", persist),
     ):
@@ -188,7 +188,7 @@ async def test_held_fill_survives_day_roll(pm):
     persist = AsyncMock()
     with (
         patch(
-            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            "tradeengine.position_manager.trading_store.get_daily_pnl_record",
             new_callable=AsyncMock,
             side_effect=RuntimeError("down"),
         ),

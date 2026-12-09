@@ -411,7 +411,7 @@ class PositionManager:
             self._daily_pnl_date = today
             record = await position_client.get_daily_pnl_record(today.isoformat())
             daily_pnl = None if record is None else record["daily_pnl"]
-            if daily_pnl is not None:
+            if record is not None and daily_pnl is not None:
                 self.daily_pnl = float(daily_pnl)
                 # Keep the day's start-of-day base across a restart, so the
                 # loss limit is not re-sampled from the post-loss balance.

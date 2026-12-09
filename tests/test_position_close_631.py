@@ -239,3 +239,57 @@ async def test_risk_order_patch_404_logs_warning(caplog):
     assert any(
         r.levelname == "WARNING" and "404" in r.getMessage() for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_close_404_still_queues_when_create_is_pending():
+    from shared.retry import PersistResult
+    from tradeengine.services.persist_retry_queue import (
+        PendingWrite,
+        PersistRetryQueue,
+    )
+
+    manager = _manager()
+    queue = PersistRetryQueue()
+    landed: list[dict] = []
+
+    async def upsert(**data):
+        landed.append(("upsert", data))
+        return PersistResult(ok=True)
+
+    async def update(**data):
+        landed.append(("update", data))
+        return PersistResult(ok=True)
+
+    queue.register("upsert_position", upsert)
+    queue.register("update_position", update)
+    queue.enqueue(
+        PendingWrite(
+            operation="upsert_position",
+            data={"position_id": "P"},
+            symbol="BTCUSDT",
+            position_id="P",
+        )
+    )
+    failure = PersistResult(ok=False, error="x", status_code=404)
+    with (
+        patch("tradeengine.position_manager.persist_retry_queue", queue),
+        patch(
+            "shared.mysql_client.position_client.update_position",
+            new_callable=AsyncMock,
+            return_value=failure,
+        ),
+        patch(
+            "tradeengine.position_manager.trading_store.update_daily_pnl",
+            new_callable=AsyncMock,
+        ),
+    ):
+        await manager.record_position_close(
+            "P", 110.0, 2.0, "exit-p", datetime.now(UTC), "take_profit"
+        )
+
+    assert queue.has_pending("P")
+    assert not queue.has_pending("other")
+    first = queue._queue.get_nowait()
+    second = queue._queue.get_nowait()
+    assert (first.operation, second.operation) == ("upsert_position", "update_position")

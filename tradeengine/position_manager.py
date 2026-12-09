@@ -1608,8 +1608,11 @@ class PositionManager:
             except Exception as persist_error:
                 result = SimpleNamespace(ok=False, error=str(persist_error))
             if getattr(result, "ok", True) is False:
-                if getattr(result, "status_code", None) == 404:
-                    # 404 is terminal: the row is gone, retrying cannot succeed.
+                if getattr(
+                    result, "status_code", None
+                ) == 404 and not persist_retry_queue.has_pending(position_id):
+                    # 404 is terminal unless the create is still queued: then
+                    # the close must queue behind it (FIFO) or the row lands open.
                     position_close_patch_404_total.labels(
                         symbol=str(record.get("symbol", "unknown")),
                         position_side=str(record.get("position_side", "unknown")),

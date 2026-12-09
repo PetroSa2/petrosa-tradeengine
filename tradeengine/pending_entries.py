@@ -228,7 +228,9 @@ async def settle_after_rollback(
             order, f"rollback_close_{status.lower() or 'unknown'}"
         )
         return
-    executed = _number(close.get("executed_qty")) or _number(close.get("amount"))
+    # Only the exchange-reported executed quantity counts. ``amount`` can be the requested size (the exchange
+    # adapter falls back to it when a response carries no fills), so it never proves execution.
+    executed = _number(close.get("executed_qty"))
     if executed <= 0 or executed < filled_qty * (1 - 1e-6):
         await mark_needs_protection(order, "rollback_close_short")
         return

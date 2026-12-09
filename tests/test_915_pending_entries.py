@@ -535,6 +535,16 @@ async def test_failed_legs_roll_back_and_drop_the_record(pending_entry_store):
         ),
         (None, "rollback_close_unknown"),
         ({"status": "FILLED", "executed_qty": "0.5"}, "rollback_close_short"),
+        # FILLED-shaped, but no executed quantity: the requested amount is not proof of execution
+        ({"status": "FILLED", "amount": 1.5}, "rollback_close_short"),
+        (
+            {"status": "FILLED", "amount": 1.5, "executed_qty": None},
+            "rollback_close_short",
+        ),
+        (
+            {"status": "FILLED", "amount": 1.5, "executed_qty": "0"},
+            "rollback_close_short",
+        ),
     ],
 )
 async def test_an_accepted_partial_or_short_close_never_drops_the_entry(

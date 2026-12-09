@@ -189,6 +189,15 @@ async def mark_dropped(order: Any, reason: str) -> None:
     )
 
 
+async def mark_needs_protection(order: Any, reason: str) -> None:
+    """A rollback could not confirm the position flat: keep the entry open (recovery re-checks the exchange)."""
+    if not is_tracked(order):
+        return
+    await _best_effort(
+        str(order.client_order_id), "pending", "needs_protection", {"reason": reason}
+    )
+
+
 async def _best_effort(
     cid: str, expected: str, status: str, fields: dict[str, Any] | None
 ) -> None:

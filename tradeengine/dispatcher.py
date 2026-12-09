@@ -5005,10 +5005,8 @@ class Dispatcher:
                             order, {"legs": "inline"}
                         )
                     except Exception as e:
-                        # #915: the rollback below closes the position, so the entry no longer owes legs.
-                        await pending_entries_module.mark_dropped(
-                            order, "atomic_rollback_oco_failure"
-                        )
+                        # #915: the durable row stays open until the rollback below is CONFIRMED (flat); a
+                        # failed rollback parks it as needs_protection so a restart can still protect the position.
                         failure_context = getattr(e, "oco_failure_context", {})
                         exception_context = _exception_context(e)
                         failure_message = (
@@ -5079,6 +5077,10 @@ class Dispatcher:
                                     result["rollback_skipped_reason"] = (
                                         f"non_positive_filled_qty_and_binance_zero: local={filled_qty}"
                                     )
+                                    # Binance reports no position: nothing left to protect.
+                                    await pending_entries_module.mark_dropped(
+                                        order, "rollback_skipped_flat"
+                                    )
                                     return result
 
                             # RC#2: close_position_with_cleanup reaches the exchange via
@@ -5140,6 +5142,10 @@ class Dispatcher:
                                 if rollback_position_id
                                 else "rolled_back_partial"
                             )
+                            # Confirmed closed: the entry no longer owes legs.
+                            await pending_entries_module.mark_dropped(
+                                order, "atomic_rollback_oco_failure"
+                            )
 
                         except Exception as rollback_error:
                             self.logger.error(
@@ -5147,6 +5153,10 @@ class Dispatcher:
                             )
                             result["status"] = "rollback_failed"
                             result["rollback_error"] = str(rollback_error)
+                            # The position may still be open and unprotected: keep the durable row open.
+                            await pending_entries_module.mark_needs_protection(
+                                order, "rollback_failed"
+                            )
 
                             # RC#2: surface to ops via metric + NATS alert so the
                             # unhedged-on-Binance state is observable. Both wrapped in

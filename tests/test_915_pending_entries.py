@@ -441,12 +441,12 @@ from unittest.mock import MagicMock, patch  # noqa: E402
 from tradeengine.dispatcher import Dispatcher  # noqa: E402
 
 
-async def _run_entry(order, execute_order, place_legs=None):
+async def _run_entry(order, execute_order, place_legs=None, close_result=None):
     dispatcher = Dispatcher(exchange=AsyncMock())
     dispatcher.logger = MagicMock()
     dispatcher._place_risk_management_orders = place_legs or AsyncMock()
     dispatcher.close_position_with_cleanup = AsyncMock(
-        return_value={"status": "success", "position_closed": True}
+        return_value=close_result or {"status": "success", "position_closed": True}
     )
     with (
         patch.object(
@@ -510,6 +510,36 @@ async def test_failed_legs_roll_back_and_drop_the_record(pending_entry_store):
     order = _live_order()
     send = AsyncMock(return_value={"status": "filled", "order_id": "42", "amount": 1.5})
     await _run_entry(order, send, place_legs=AsyncMock(side_effect=RuntimeError("oco")))
+    assert pending_entry_store.rows[order.client_order_id]["status"] == "dropped"
+
+
+@pytest.mark.asyncio
+async def test_failed_rollback_keeps_the_row_open_and_recovery_can_still_protect(
+    pending_entry_store,
+):
+    order = _live_order()
+    send = AsyncMock(return_value={"status": "filled", "order_id": "42", "amount": 1.5})
+    result = await _run_entry(
+        order,
+        send,
+        place_legs=AsyncMock(side_effect=RuntimeError("oco")),
+        close_result={"status": "failed", "position_closed": False},
+    )
+    assert result["status"] == "rollback_failed"
+    row = pending_entry_store.rows[order.client_order_id]
+    assert row["status"] == "needs_protection"
+    assert row["data"]["reason"] == "rollback_failed"
+    # after a restart the open row is adopted; the position still stands with no legs: it stays open
+    manager = _manager(place=False)
+    await pe.PendingEntryProcessor(manager).refresh(force=True)
+    await _tick(manager)
+    assert (
+        pending_entry_store.rows[order.client_order_id]["status"] == "needs_protection"
+    )
+    assert manager.pending_entries
+    # the position is later confirmed flat: closed
+    manager.exchange.get_position_info = AsyncMock(return_value=[])
+    await _tick(manager)
     assert pending_entry_store.rows[order.client_order_id]["status"] == "dropped"
 
 

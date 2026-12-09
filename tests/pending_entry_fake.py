@@ -4,6 +4,18 @@ import time
 from typing import Any
 
 from shared.pending_entry_client import OPEN_STATUSES, PendingEntryConflict
+from tradeengine.services.data_manager_client import APIError
+
+# A copy of data-manager's ALLOWED_TRANSITIONS (data_manager/db/repositories/pending_entry_repository.py, PR #1039):
+# the store refuses the same moves, so a transition data-manager would answer 422 fails here too. Keep in step.
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "submitting": frozenset({"pending", "dropped", "needs_protection"}),
+    "pending": frozenset({"placing", "done", "dropped", "needs_protection"}),
+    "placing": frozenset({"placing", "pending", "done", "dropped", "needs_protection"}),
+    "needs_protection": frozenset({"placing", "done", "dropped"}),
+    "done": frozenset(),
+    "dropped": frozenset(),
+}
 
 
 class FakePendingEntryStore:
@@ -38,6 +50,10 @@ class FakePendingEntryStore:
     ):
         self._check()
         self.calls.append(("transition", f"{expected_status}>{status}"))
+        if status not in ALLOWED_TRANSITIONS.get(expected_status, frozenset()):
+            raise APIError(
+                f"{expected_status} -> {status}", status_code=422, body="illegal"
+            )
         row = self.rows.get(client_order_id)
         if (
             row is None

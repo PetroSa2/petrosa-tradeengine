@@ -752,3 +752,63 @@ async def test_a_422_on_the_submit_record_is_logged_as_an_error_not_swallowed(
     with caplog.at_level(logging.ERROR):
         await pe.mark_entry_submitted(order, {"order_id": 5, "status": "NEW"})
     assert "could not record the submit" in caplog.text
+
+
+# -- review round 3 -----------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_the_fake_store_refuses_what_data_manager_refuses(pending_entry_store):
+    pending_entry_store.rows[CID] = _row(status="done")
+    with pytest.raises(APIError) as refused:
+        await pending_entry_store.transition(CID, "done", "pending")
+    assert refused.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_list_open_follows_next_after_to_the_end():
+    page1 = {
+        "entries": [{"client_order_id": "a"}],
+        "truncated": True,
+        "next_after": "a",
+    }
+    page2 = {
+        "entries": [{"client_order_id": "b"}],
+        "truncated": False,
+        "next_after": None,
+    }
+    client = _client([page1, page2])
+    listed = await client.list_open()
+    assert [e["client_order_id"] for e in listed] == ["a", "b"]
+    assert client._request.calls[1][2]["params"]["after"] == "a"
+
+
+@pytest.mark.asyncio
+async def test_list_open_refuses_a_partial_result():
+    client = _client(
+        [{"entries": [{"client_order_id": "a"}], "truncated": True, "next_after": None}]
+    )
+    with pytest.raises(RuntimeError):
+        await client.list_open()
+
+
+@pytest.mark.asyncio
+async def test_metadata_keys_with_dots_or_dollars_never_refuse_the_entry(
+    pending_entry_store,
+):
+    order = _order(
+        strategy_metadata={"model.v2": 1, "$tag": {"a.b": [{"c.d": 2}]}, "ok": 3}
+    )
+    assert await pe.persist_entry_intent(_manager(), order) is True
+    stored = pending_entry_store.rows[order.client_order_id]["data"]["order"]
+
+    def keys(value):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                yield k
+                yield from keys(v)
+        elif isinstance(value, list):
+            for v in value:
+                yield from keys(v)
+
+    assert not [k for k in keys(stored) if "." in k or "$" in k]
+    assert stored["strategy_metadata"]["ok"] == 3
+    assert stored["stop_loss"] == 48000.0

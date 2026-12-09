@@ -100,6 +100,19 @@ def legs_required(order: Any) -> tuple[bool, bool]:
     )
 
 
+def sanitize_keys(value: Any) -> Any:
+    """data-manager refuses a payload whose keys hold '$' or '.' (Mongo operators and paths); an entry must never be
+    refused for a metadata key, so those characters become '_' at every depth."""
+    if isinstance(value, dict):
+        return {
+            str(k).replace("$", "_").replace(".", "_") or "_": sanitize_keys(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [sanitize_keys(v) for v in value]
+    return value
+
+
 def ensure_client_order_id(order: Any) -> str:
     if not order.client_order_id:
         order.client_order_id = f"te{uuid.uuid4().hex[:30]}"
@@ -112,7 +125,7 @@ async def persist_entry_intent(oco_manager: Any, order: Any) -> bool:
         return True
     cid = ensure_client_order_id(order)
     data = {
-        "order": order.model_dump(mode="json"),
+        "order": sanitize_keys(order.model_dump(mode="json")),
         "symbol": order.symbol,
         "registered_at": time.time(),
     }

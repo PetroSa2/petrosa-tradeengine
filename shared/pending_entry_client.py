@@ -11,6 +11,8 @@ from tradeengine.services.data_manager_client import APIError, DataManagerClient
 
 logger = logging.getLogger(__name__)
 BASE_PATH = "/api/v1/trading/pending-entries"
+PAGE_SIZE = 500
+MAX_LIST_PAGES = 100
 OPEN_STATUSES = ("submitting", "pending", "placing", "needs_protection")
 
 
@@ -74,10 +76,24 @@ class PendingEntryClient:
         return dict(response["entry"])
 
     async def list_open(self) -> list[dict[str, Any]]:
-        response = await self._request(
-            "GET", BASE_PATH, params={"status": "open", "limit": 1000}
-        )
-        return [dict(entry) for entry in response.get("entries", [])]
+        """Every open entry. Follows ``next_after`` until the listing is complete; a page that says it was cut
+        short but names no continuation raises, so a caller never works from a partial list."""
+        entries: list[dict[str, Any]] = []
+        after: str | None = None
+        for _ in range(MAX_LIST_PAGES):
+            params: dict[str, Any] = {"status": "open", "limit": PAGE_SIZE}
+            if after:
+                params["after"] = after
+            response = await self._request("GET", BASE_PATH, params=params)
+            entries.extend(dict(entry) for entry in response.get("entries", []))
+            if not response.get("truncated"):
+                return entries
+            after = response.get("next_after")
+            if not after:
+                raise RuntimeError(
+                    "pending-entries listing truncated without next_after"
+                )
+        raise RuntimeError("pending-entries listing did not finish")
 
 
 pending_entry_store = PendingEntryClient()

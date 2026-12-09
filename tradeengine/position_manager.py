@@ -218,7 +218,6 @@ class PositionManager:
 
                 # Load daily P&L from Data Manager
                 await self._load_daily_pnl_from_store()
-                await self._seed_fill_dedupe_from_store()
 
                 # Fetch initial portfolio value from exchange
                 await self._refresh_portfolio_value()
@@ -425,38 +424,6 @@ class PositionManager:
         except Exception as e:
             self._daily_pnl_refresh_stale = True
             logger.warning(f"Failed to load daily P&L from Data Manager: {e}")
-
-    async def _seed_fill_dedupe_from_store(self) -> None:
-        """Seed fill dedupe from today's persisted fills so a replayed fill is not booked twice.
-
-        Best effort: a failed read leaves the sets empty, as before.
-        """
-        today = datetime.now(UTC).date().isoformat()
-
-        def _is_today(value: Any) -> bool:
-            if isinstance(value, datetime):
-                return value.astimezone(UTC).date().isoformat() == today
-            return isinstance(value, str) and value[:10] == today
-
-        try:
-            rows = list(self.position_records.values())
-            rows += await position_client.get_closed_positions()
-        except Exception as exc:
-            logger.error("Failed to seed fill dedupe from the store: %s", exc)
-            return
-        for row in rows:
-            order_id = row.get("exit_order_id")
-            trade_id = str(row.get("trade_id") or "")
-            if order_id and _is_today(row.get("exit_time")):
-                self._recorded_exit_fill_keys.add((str(order_id), trade_id))
-                if not trade_id:
-                    self._recorded_exit_order_ids.add(str(order_id))
-            elif (
-                not order_id
-                and row.get("order_id")
-                and _is_today(row.get("entry_time"))
-            ):
-                self._recorded_fill_keys.add((str(row["order_id"]), trade_id))
 
     async def _roll_daily_pnl_if_new_day(self, *, force: bool = False) -> bool:
         """Close the previous UTC day and establish a zero baseline for today.

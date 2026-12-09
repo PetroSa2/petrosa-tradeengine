@@ -32,7 +32,6 @@ from shared.fees import fee_cost_usdt
 # Import Data Manager position client
 from shared.mysql_client import position_client
 from shared.retry import PersistResult
-from shared.trading_store_client import trading_store
 from tradeengine.exchange_truth_store import ExchangeTruthStore
 from tradeengine.external_close_fills import (
     PNL_SOURCE_EXCHANGE_FILLS,
@@ -188,29 +187,12 @@ class StrategyPositionManager:
             try:
                 await position_client.connect()
                 logger.info("Strategy position manager initialized with Data Manager")
-                await self._seed_processed_fills()
             except Exception as data_manager_error:
                 logger.warning(
                     f"Data Manager not available - strategy position tracking disabled: {data_manager_error}"
                 )
         except Exception as e:
             logger.error(f"Failed to initialize strategy position manager: {e}")
-
-    async def _seed_processed_fills(self) -> None:
-        """Seed fill dedupe from today's closed rows so a replayed exit fill is not allocated twice."""
-        today = datetime.now(UTC).date().isoformat()
-        try:
-            rows = await trading_store.get_closed_positions()
-        except Exception as exc:
-            logger.warning("Could not seed processed fills: %s", exc)
-            return
-        for row in rows:
-            order_id, trade_id = row.get("exit_order_id"), row.get("trade_id")
-            exit_time = row.get("exit_time")
-            if isinstance(exit_time, datetime):
-                exit_time = exit_time.astimezone(UTC).date().isoformat()
-            if order_id and trade_id and str(exit_time)[:10] == today:
-                self._processed_fill_keys.add((str(order_id), str(trade_id)))
 
     async def create_strategy_position(
         self, signal: Signal, order: TradeOrder, execution_result: dict[str, Any]

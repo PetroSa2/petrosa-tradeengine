@@ -2569,7 +2569,11 @@ class BinanceFuturesExchange:
                 "quantity": order.get("origQty") or order.get("quantity"),
                 "price": order.get("price"),
                 "executed_qty": order.get("executedQty", 0),
-                "cummulative_quote_qty": order.get("cummulativeQuoteQty", 0),
+                # USDM futures names these cumQuote and avgPrice (cummulativeQuoteQty is the spot name)
+                "cummulative_quote_qty": order.get("cummulativeQuoteQty")
+                or order.get("cumQuote")
+                or 0,
+                "avg_price": order.get("avgPrice"),
                 "time": order.get("time") or order.get("createTime"),
                 "update_time": order.get("updateTime"),
             }
@@ -2607,7 +2611,11 @@ class BinanceFuturesExchange:
             "quantity": order.get("origQty"),
             "price": order.get("price"),
             "executed_qty": order.get("executedQty", 0),
-            "cummulative_quote_qty": order.get("cummulativeQuoteQty", 0),
+            # USDM futures names these cumQuote and avgPrice (cummulativeQuoteQty is the spot name)
+            "cummulative_quote_qty": order.get("cummulativeQuoteQty")
+            or order.get("cumQuote")
+            or 0,
+            "avg_price": order.get("avgPrice"),
             "update_time": order.get("updateTime"),
         }
 

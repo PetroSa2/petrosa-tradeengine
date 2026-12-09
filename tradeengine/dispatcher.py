@@ -7525,12 +7525,14 @@ class Dispatcher:
         """Fallback method to place individual SL/TP orders (non-OCO)"""
         try:
             # Place stop loss order if specified
+            # #915: the "f" ids differ from the OCO leg ids, so a leg the failed OCO attempt left behind (or
+            # cancelled) cannot make the exchange refuse the fallback leg.
             if order.stop_loss and order.stop_loss > 0:
-                await self._place_stop_loss_order(order, result)
+                await self._place_stop_loss_order(order, result, leg_name="fsl")
 
             # Place take profit order if specified
             if order.take_profit and order.take_profit > 0:
-                await self._place_take_profit_order(order, result)
+                await self._place_take_profit_order(order, result, leg_name="ftp")
         except Exception as e:
             self.logger.error(
                 f"Failed to place individual risk orders: {e}", exc_info=True
@@ -7538,7 +7540,7 @@ class Dispatcher:
             raise
 
     async def _place_stop_loss_order(
-        self, order: TradeOrder, result: dict[str, Any]
+        self, order: TradeOrder, result: dict[str, Any], leg_name: str = "sl"
     ) -> None:
         """Place stop loss order"""
         try:
@@ -7665,7 +7667,12 @@ class Dispatcher:
                 conditional_direction=None,
                 conditional_timeout=None,
                 iceberg_quantity=None,
-                client_order_id=None,
+                # #915: collision-safe leg id, found again by recovery (pending_entries.leg_client_id)
+                client_order_id=pending_entries_module.leg_client_id(
+                    order.client_order_id, leg_name
+                )
+                if pending_entries_module.is_tracked(order)
+                else None,
                 filled_amount=0.0,
                 average_price=None,
                 simulate=False,
@@ -7719,7 +7726,7 @@ class Dispatcher:
             raise
 
     async def _place_take_profit_order(
-        self, order: TradeOrder, result: dict[str, Any]
+        self, order: TradeOrder, result: dict[str, Any], leg_name: str = "tp"
     ) -> None:
         """Place take profit order"""
         try:
@@ -7813,7 +7820,12 @@ class Dispatcher:
                 conditional_direction=None,
                 conditional_timeout=None,
                 iceberg_quantity=None,
-                client_order_id=None,
+                # #915: collision-safe leg id, found again by recovery (pending_entries.leg_client_id)
+                client_order_id=pending_entries_module.leg_client_id(
+                    order.client_order_id, leg_name
+                )
+                if pending_entries_module.is_tracked(order)
+                else None,
                 filled_amount=0.0,
                 average_price=None,
                 simulate=False,

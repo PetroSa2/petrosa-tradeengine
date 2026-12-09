@@ -14,6 +14,7 @@ Lifecycle of one record in data-manager, keyed by the entry's client order id:
 * ``done`` / ``dropped``: terminal. data-manager expires them after 7 days.
 """
 
+import hashlib
 import logging
 import os
 import time
@@ -34,6 +35,8 @@ REFRESH_SECONDS = float(os.getenv("PENDING_ENTRY_REFRESH_SECONDS", "30"))
 # A record this process is still handling inline (market entry, legs placed right after the fill) is left alone.
 INLINE_GRACE_SECONDS = 120.0
 MAX_LEG_ATTEMPTS = 3
+# How often an unprotected entry is alerted again (log at error level plus a counter).
+ALERT_SECONDS = float(os.getenv("PENDING_ENTRY_ALERT_SECONDS", "60"))
 CANCELLED_STATUSES = {
     "CANCELED",
     "CANCELLED",
@@ -69,8 +72,32 @@ def entry_needs_legs(order: Any) -> bool:
 
 
 def leg_client_id(entry_client_order_id: str, leg: str) -> str:
-    """Stable id of a leg (at most 35 characters, inside the exchange's 36)."""
-    return f"{entry_client_order_id[:32]}-{leg}"
+    """Collision-safe id of a leg: a hash of the whole entry id (never a truncation of it), at most 35 characters.
+
+    ``sl`` and ``tp`` are the OCO legs; ``fsl`` and ``ftp`` the individual fallback legs.
+    """
+    digest = hashlib.sha256(entry_client_order_id.encode()).hexdigest()[:30]
+    return f"p{digest}-{leg}"
+
+
+def leg_client_ids(entry_client_order_id: str, kind: str) -> set[str]:
+    """Every id a stop (``sl``) or target (``tp``) leg of this entry can carry."""
+    return {
+        leg_client_id(entry_client_order_id, kind),
+        leg_client_id(entry_client_order_id, f"f{kind}"),
+    }
+
+
+def legs_required(order: Any) -> tuple[bool, bool]:
+    return (
+        bool(
+            getattr(order, "stop_loss", None) or getattr(order, "stop_loss_pct", None)
+        ),
+        bool(
+            getattr(order, "take_profit", None)
+            or getattr(order, "take_profit_pct", None)
+        ),
+    )
 
 
 def ensure_client_order_id(order: Any) -> str:
@@ -160,6 +187,27 @@ async def _best_effort(
         logger.error(
             "pending entry %s: %s -> %s not recorded: %s", cid, expected, status, exc
         )
+
+
+def fill_of(status_resp: dict[str, Any]) -> tuple[float, float]:
+    """(executed quantity, average price) of an exchange order. USDM futures report avgPrice and cumQuote; a
+    MARKET entry has price 0, so the price is only the last fallback."""
+    executed = _number(status_resp.get("executed_qty"))
+    avg = _number(status_resp.get("avg_price"))
+    if avg <= 0:
+        quote = _number(status_resp.get("cummulative_quote_qty"))
+        if executed > 0 and quote > 0:
+            avg = quote / executed
+    if avg <= 0:
+        avg = _number(status_resp.get("price"))
+    return executed, avg
+
+
+def _side_of(order: Any) -> str:
+    side = str(getattr(order, "position_side", "") or "").upper()
+    if side in ("LONG", "SHORT"):
+        return side
+    return "LONG" if str(getattr(order, "side", "")).lower() == "buy" else "SHORT"
 
 
 def _number(value: Any) -> float:
@@ -264,6 +312,10 @@ class PendingEntryProcessor:
         exchange = self.m.exchange
         age = time.time() - float(info.get("registered_at") or time.time())
 
+        if state == "needs_protection":
+            await self._confirm_protection(key, info)
+            return
+
         if state == "placing" and info.get("claimed"):
             await self._place_legs(
                 key, info, _number(info.get("qty")), _number(info.get("avg_price"))
@@ -274,6 +326,17 @@ class PendingEntryProcessor:
             found = await exchange.get_order_by_client_id(symbol, cid)
             if found is None:
                 if age < SUBMIT_GRACE_SECONDS:
+                    return
+                # The exchange does not know the id. Before dropping, make sure no position stands that this
+                # entry could have opened (an accepted order can be invisible for a moment, or a fill can race
+                # the lookup). A failed position read keeps the row.
+                held = await self._position_qty(order, symbol)
+                if held is None:
+                    return
+                if held > 0:
+                    await self._hold(
+                        key, info, "submitting", "unknown_order_with_open_position"
+                    )
                     return
                 await self._finish(
                     key, info, "submitting", "dropped", {"reason": "never_accepted"}
@@ -304,30 +367,32 @@ class PendingEntryProcessor:
                 return
 
         status = str(status_resp.get("status") or "").upper()
-        executed = _number(status_resp.get("executed_qty"))
-        quote = _number(status_resp.get("cummulative_quote_qty"))
-        avg = (
-            quote / executed
-            if executed > 0 and quote > 0
-            else _number(status_resp.get("price"))
-        )
+        executed, avg = fill_of(status_resp)
 
         if status == "FILLED" or (status in CANCELLED_STATUSES and executed > 0):
-            if avg <= 0 or executed <= 0:
-                self.log.warning(
-                    f"⚠ Cannot place deferred OCO for {symbol}: avg_price={avg}, "
-                    f"executed_qty={executed}. Dropping pending entry {key}."
-                )
-                await self._finish(
-                    key, info, "pending", "dropped", {"reason": "no_fill_data"}
-                )
+            qty = executed
+            if qty <= 0 and status == "FILLED":
+                qty = _number(status_resp.get("quantity"))
+            if qty <= 0:
+                if not cid:
+                    # Legacy in-memory entry (no durable record to park): the original behaviour.
+                    self.log.warning(
+                        f"⚠ Cannot place deferred OCO for {symbol}: no fill quantity. "
+                        f"Dropping pending entry {key}."
+                    )
+                    self.m.pending_entries.pop(key, None)
+                    return
+                # A durable filled entry with no usable quantity is never dropped: the position may exist.
+                await self._hold(key, info, "pending", "fill_quantity_unknown")
                 return
+            # avg == 0 is allowed: placement then anchors on the live market price.
             self.log.info(
                 f"▶ Deferred OCO trigger: entry {key} {status} at avg_price={avg} "
-                f"qty={executed}. Placing OCO now."
+                f"qty={qty}. Placing OCO now."
             )
-            await self._place_legs(key, info, executed, avg)
+            await self._place_legs(key, info, qty, avg)
         elif status in CANCELLED_STATUSES:
+            # Confirmed terminal status with nothing executed.
             await self._finish(
                 key, info, "pending", "dropped", {"reason": f"entry_{status.lower()}"}
             )
@@ -341,8 +406,112 @@ class PendingEntryProcessor:
             except Exception as exc:
                 self.log.warning(f"pending entry {key}: cancel failed: {exc}")
 
+    # -- unprotected entries ---------------------------------------------------------------------------------
+    async def _position_qty(self, order: Any, symbol: str) -> float | None:
+        """|positionAmt| on the entry's side; None when the exchange cannot be read (never read as zero)."""
+        try:
+            raw = await self.m.exchange.get_position_info()
+        except Exception as exc:
+            self.log.warning(
+                "pending entries: position read failed for %s: %s", symbol, exc
+            )
+            return None
+        side = _side_of(order)
+        total = 0.0
+        for pos in raw or []:
+            if pos.get("symbol") != symbol:
+                continue
+            amt = _number(pos.get("positionAmt"))
+            pos_side = str(pos.get("positionSide", "BOTH")).upper()
+            if pos_side == "BOTH":
+                pos_side = "LONG" if amt > 0 else "SHORT"
+            if pos_side == side:
+                total += abs(amt)
+        return total
+
+    async def _hold(
+        self, key: str, info: dict[str, Any], expected: str, reason: str
+    ) -> None:
+        """Park the entry as needs_protection. It is NOT terminal: it stays until the exchange shows legs or a
+        flat position, and it is alerted every tick."""
+        cid = str(info.get("client_order_id") or "")
+        version = info.get("version") if expected == "placing" else None
+        if cid:
+            try:
+                await pec.pending_entry_store.transition(
+                    cid,
+                    expected,
+                    "needs_protection",
+                    {"reason": reason, "attempts": int(info.get("attempts") or 0)},
+                    expected_version=version,
+                )
+            except PendingEntryConflict:
+                self.m.pending_entries.pop(key, None)
+                return
+            except Exception as exc:
+                self.log.error(
+                    "pending entry %s: needs_protection not stored (%s); retrying next tick",
+                    cid,
+                    exc,
+                )
+                return
+        info.pop("claimed", None)
+        info["state"] = "needs_protection"
+        info["hold_reason"] = reason
+        info["last_alert"] = 0.0
+        await self._confirm_protection(key, info)
+
+    async def _confirm_protection(self, key: str, info: dict[str, Any]) -> None:
+        order = info["order"]
+        symbol = info["symbol"]
+        held = await self._position_qty(order, symbol)
+        if held is None:
+            return
+        if held <= 0:
+            await self._finish(
+                key, info, "needs_protection", "dropped", {"reason": "position_flat"}
+            )
+            return
+        try:
+            covered = await self.m._exchange_has_protective_pair(
+                symbol, _side_of(order)
+            )
+        except Exception as exc:
+            self.log.warning(
+                "pending entries: protection check failed for %s: %s", symbol, exc
+            )
+            return
+        if covered:
+            await self._finish(
+                key, info, "needs_protection", "done", {"legs": "confirmed_on_exchange"}
+            )
+            return
+        now = time.time()
+        if now - float(info.get("last_alert") or 0.0) >= ALERT_SECONDS:
+            info["last_alert"] = now
+            reason = str(info.get("hold_reason") or "legs_missing")
+            self.log.error(
+                "[CRITICAL] pending entry %s (%s %s): position %s is open and no protective legs are on the "
+                "exchange (%s). The naked-position remediator must re-arm it; this entry stays open until the "
+                "exchange shows legs or a flat position.",
+                info.get("client_order_id"),
+                symbol,
+                _side_of(order),
+                held,
+                reason,
+            )
+            try:
+                from tradeengine.metrics import pending_entry_unprotected_total
+
+                pending_entry_unprotected_total.labels(
+                    symbol=symbol, reason=reason
+                ).inc()
+            except Exception:
+                self.log.debug("unprotected counter failed", exc_info=True)
+
     # -- the legs --------------------------------------------------------------------------------------------
     async def _legs_present(self, order: Any, symbol: str) -> tuple[bool, bool] | None:
+        """(stop standing or not owed, target standing or not owed); None when the exchange cannot be read."""
         try:
             algo = await self.m.exchange.get_open_algo_orders(symbol)
         except Exception as exc:
@@ -352,7 +521,11 @@ class PendingEntryProcessor:
             return None
         ids = {str(o.get("clientAlgoId") or o.get("clientOrderId") or "") for o in algo}
         cid = str(order.client_order_id)
-        return leg_client_id(cid, "sl") in ids, leg_client_id(cid, "tp") in ids
+        need_sl, need_tp = legs_required(order)
+        return (
+            not need_sl or bool(ids & leg_client_ids(cid, "sl")),
+            not need_tp or bool(ids & leg_client_ids(cid, "tp")),
+        )
 
     async def _place_legs(
         self, key: str, info: dict[str, Any], qty: float, avg: float
@@ -402,11 +575,17 @@ class PendingEntryProcessor:
                 self.m.pending_entries.pop(key, None)
                 return
             except Exception as exc:
-                # data-manager is down. The legs are idempotent (stable client ids), so a late duplicate is refused
-                # by the exchange; an unprotected position is the worse outcome, so place anyway.
+                # No confirmed claim, no legs: with a lease two dispatchers cannot both place, without one they
+                # could. The claim is retried on the next tick; the exchange-authoritative naked-position
+                # remediator covers the position meanwhile.
+                info["claim_failures"] = int(info.get("claim_failures") or 0) + 1
                 self.log.error(
-                    "pending entry %s: claim failed (%s): placing anyway", cid, exc
+                    "pending entry %s: claim not confirmed (%s), attempt %s; legs NOT placed, retrying next tick",
+                    cid,
+                    exc,
+                    info["claim_failures"],
                 )
+                return
 
         legs = await self._legs_present(order, symbol)
         if legs is None:
@@ -425,20 +604,20 @@ class PendingEntryProcessor:
                 if info["attempts"] < MAX_LEG_ATTEMPTS:
                     await self._release(cid, info)
                     return
+                await self._hold(key, info, "placing", "placement_failed")
+                return
             legs = await self._legs_present(order, symbol)
             if legs is None:
                 await self._release(cid, info)
                 return
 
-        # Both legs: placed. Otherwise the placement already handed the position to the naked-position
-        # remediator (for example after a -2021), which owns it from here.
-        outcome = "placed" if all(legs) else "handed_to_remediator"
         if not all(legs):
-            self.log.error(
-                f"pending entry {cid}: legs sl={legs[0]} tp={legs[1]} after placement; "
-                "naked-position remediator owns it"
-            )
-        await self._finish(key, info, "placing", "done", {"legs": outcome})
+            # Placement returned without a leg of ours standing (for example Binance -2021, or an existing pair
+            # that covers the side). Nothing confirms who owns the position now, so the entry is NOT closed: it
+            # stays needs_protection until the exchange shows protective legs or a flat position, and alerts.
+            await self._hold(key, info, "placing", "legs_missing_after_placement")
+            return
+        await self._finish(key, info, "placing", "done", {"legs": "placed"})
 
     def _adopt_strategy_position(self, order: Any, entry_id: str) -> None:
         """After a restart the order to strategy-position map is empty: look it up by the entry order id."""
@@ -463,7 +642,8 @@ class PendingEntryProcessor:
             mapping[order.order_id] = str(spid)
 
     async def _release(self, cid: str, info: dict[str, Any]) -> None:
-        """Give the claim back (placing -> pending) so the next tick retries."""
+        """Give the claim back (placing -> pending) so the next tick retries. Compare-and-set on the claim's
+        version: an expired owner can never flip a newer lease back to pending."""
         if not info.pop("claimed", None):
             return
         try:
@@ -472,6 +652,23 @@ class PendingEntryProcessor:
                 "placing",
                 "pending",
                 {"attempts": int(info.get("attempts") or 0), "claimed_by": ""},
+                expected_version=info.get("version"),
+            )
+        except PendingEntryConflict:
+            # Someone else owns the row now; this process stops handling it.
+            self.m.pending_entries.pop(
+                next(
+                    (
+                        k
+                        for k, v in self.m.pending_entries.items()
+                        if v.get("client_order_id") == cid
+                    ),
+                    None,
+                ),
+                None,
+            )
+            self.log.warning(
+                "pending entry %s: claim was superseded; released nothing", cid
             )
         except Exception as exc:
             self.log.warning("pending entry %s: claim not released: %s", cid, exc)
@@ -488,7 +685,15 @@ class PendingEntryProcessor:
         cid = info.get("client_order_id")
         if cid:
             try:
-                await pec.pending_entry_store.transition(cid, expected, status, fields)
+                await pec.pending_entry_store.transition(
+                    cid,
+                    expected,
+                    status,
+                    fields,
+                    expected_version=info.get("version")
+                    if expected == "placing"
+                    else None,
+                )
             except PendingEntryConflict:
                 pass
             except Exception as exc:

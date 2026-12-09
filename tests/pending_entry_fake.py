@@ -51,6 +51,13 @@ class FakePendingEntryStore:
         row["updated_at"] = time.time()
         return dict(row)
 
+    async def get(self, client_order_id):
+        self._check()
+        row = self.rows.get(client_order_id)
+        if row is None:
+            raise KeyError(client_order_id)
+        return dict(row)
+
     async def list_open(self):
         self._check()
         return [dict(r) for r in self.rows.values() if r["status"] in OPEN_STATUSES]

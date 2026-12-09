@@ -2,6 +2,7 @@
 
 import logging
 import time
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -16,7 +17,7 @@ TP_ID = pe.leg_client_id(CID, "tp")
 
 
 def _order(**over) -> TradeOrder:
-    fields = {
+    fields: dict[str, Any] = {
         "symbol": "BTCUSDT",
         "type": OrderType.MARKET,
         "side": "buy",
@@ -45,24 +46,38 @@ def _row(status="pending", version=1, **data) -> dict:
     return {"client_order_id": CID, "status": status, "version": version, "data": base}
 
 
-def _manager(algo=None, status=None):
+LONG_POSITION = [{"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "0.002"}]
+
+
+def _manager(algo=None, status=None, positions=None, place=True):
+    """``place``: the (mocked) placement leaves a stop and a target standing, as the real one does."""
+    algo_orders = list(algo or [])
     exchange = Mock()
     exchange.get_order_status = AsyncMock(
         return_value=status
         or {"status": "FILLED", "executed_qty": "0.002", "cummulative_quote_qty": "100"}
     )
     exchange.get_open_algo_orders = AsyncMock(
-        return_value=algo if algo is not None else []
+        side_effect=lambda *a, **k: list(algo_orders)
+    )
+    exchange.get_position_info = AsyncMock(
+        return_value=LONG_POSITION if positions is None else positions
     )
     exchange.get_order_by_client_id = AsyncMock(return_value=None)
     exchange.cancel_order = AsyncMock(return_value={})
+
+    async def placement(order, result):
+        if place:
+            algo_orders.extend(_legs(SL_ID, TP_ID))
+
     dispatcher = Mock()
-    dispatcher._place_risk_management_orders = AsyncMock(return_value=None)
+    dispatcher._place_risk_management_orders = AsyncMock(side_effect=placement)
     dispatcher.order_to_strategy_position = {}
     manager = OCOManager(
         exchange=exchange, logger=logging.getLogger("t915"), dispatcher=dispatcher
     )
     manager.start_monitoring = AsyncMock()
+    manager.algo_orders = algo_orders
     return manager
 
 
@@ -172,7 +187,7 @@ async def test_lost_submit_unknown_order_is_kept_until_grace_then_dropped(
     pending_entry_store.rows[CID] = _row(
         status="submitting", entry_order_id="", registered_at=time.time()
     )
-    manager = _manager()
+    manager = _manager(positions=[])
     await _tick(manager)
     assert pending_entry_store.rows[CID]["status"] == "submitting"
     pending_entry_store.rows[CID]["data"]["registered_at"] = time.time() - 3600
@@ -233,15 +248,73 @@ async def test_timeout_cancels_then_waits_for_the_exchange_status(
     assert pending_entry_store.rows[CID]["status"] == "pending"
 
 
+PROTECTIVE_PAIR = [
+    {"positionSide": "LONG", "type": "STOP_MARKET"},
+    {"positionSide": "LONG", "type": "TAKE_PROFIT_MARKET"},
+]
+
+
 @pytest.mark.asyncio
-async def test_naked_after_minus_2021_is_handed_to_the_remediator(pending_entry_store):
+async def test_no_leg_after_placement_stays_open_alerts_and_closes_only_on_exchange_proof(
+    pending_entry_store, caplog
+):
     pending_entry_store.rows[CID] = _row()
-    manager = _manager(algo=[])  # placement ran but no leg stands
-    await _tick(manager)
-    manager.dispatcher._place_risk_management_orders.assert_awaited_once()
+    manager = _manager(
+        place=False
+    )  # placement returned (for example -2021) with no leg standing
+    with caplog.at_level(logging.ERROR, logger="t915"):
+        await _tick(manager)
     row = pending_entry_store.rows[CID]
-    assert row["status"] == "done"
-    assert row["data"]["legs"] == "handed_to_remediator"
+    assert row["status"] == "needs_protection"
+    assert row["data"]["reason"] == "legs_missing_after_placement"
+    assert "[CRITICAL]" in caplog.text
+    assert manager.pending_entries  # still tracked
+    # still unprotected on a later tick: stays open
+    manager.pending_entries[next(iter(manager.pending_entries))]["last_alert"] = 0.0
+    await _tick(manager)
+    assert pending_entry_store.rows[CID]["status"] == "needs_protection"
+    # the remediator re-arms: the exchange now shows a protective pair
+    manager.algo_orders.extend(PROTECTIVE_PAIR)
+    await _tick(manager)
+    assert pending_entry_store.rows[CID]["status"] == "done"
+    assert pending_entry_store.rows[CID]["data"]["legs"] == "confirmed_on_exchange"
+    assert manager.pending_entries == {}
+
+
+@pytest.mark.asyncio
+async def test_needs_protection_is_dropped_only_when_the_position_is_flat(
+    pending_entry_store,
+):
+    pending_entry_store.rows[CID] = _row(status="needs_protection")
+    manager = _manager(positions=[])
+    await _tick(manager)
+    assert pending_entry_store.rows[CID]["status"] == "dropped"
+    assert pending_entry_store.rows[CID]["data"]["reason"] == "position_flat"
+
+
+@pytest.mark.asyncio
+async def test_needs_protection_survives_a_failed_position_read(pending_entry_store):
+    pending_entry_store.rows[CID] = _row(status="needs_protection")
+    manager = _manager()
+    manager.exchange.get_position_info = AsyncMock(side_effect=OSError("down"))
+    await _tick(manager)
+    assert pending_entry_store.rows[CID]["status"] == "needs_protection"
+
+
+@pytest.mark.asyncio
+async def test_repeated_placement_failures_end_in_needs_protection_not_done(
+    pending_entry_store,
+):
+    pending_entry_store.rows[CID] = _row()
+    manager = _manager()
+    manager.dispatcher._place_risk_management_orders = AsyncMock(
+        side_effect=RuntimeError("-2021")
+    )
+    for _ in range(pe.MAX_LEG_ATTEMPTS):
+        await _tick(manager)
+    row = pending_entry_store.rows[CID]
+    assert row["status"] == "needs_protection"
+    assert row["data"]["reason"] == "placement_failed"
 
 
 @pytest.mark.asyncio
@@ -257,14 +330,25 @@ async def test_failed_placement_is_released_and_retried(pending_entry_store):
 
 
 @pytest.mark.asyncio
-async def test_store_down_while_claiming_still_places_legs(pending_entry_store):
+async def test_no_legs_without_a_confirmed_claim_then_the_claim_is_retried(
+    pending_entry_store, monkeypatch
+):
     pending_entry_store.rows[CID] = _row()
     manager = _manager()
     await pe.PendingEntryProcessor(manager).refresh(force=True)
-    pending_entry_store.down = True
+    real = pending_entry_store.transition
+
+    async def broken(*args, **kwargs):
+        raise ConnectionError("data-manager down")
+
+    monkeypatch.setattr(pending_entry_store, "transition", broken)
+    await _tick(manager)
+    manager.dispatcher._place_risk_management_orders.assert_not_awaited()
+    assert len(manager.pending_entries) == 1  # kept, claim retried next tick
+    monkeypatch.setattr(pending_entry_store, "transition", real)
     await _tick(manager)
     manager.dispatcher._place_risk_management_orders.assert_awaited_once()
-    assert len(manager.pending_entries) == 1  # not forgotten until "done" is stored
+    assert pending_entry_store.rows[CID]["status"] == "done"
 
 
 @pytest.mark.asyncio
@@ -437,3 +521,234 @@ async def test_lost_submit_leaves_the_record_submitting(pending_entry_store):
         order, send
     )  # the dispatcher turns the failure into an error result
     assert pending_entry_store.rows[order.client_order_id]["status"] == "submitting"
+
+
+# -- review round: fills, recovery of unknown orders, release race, ids, client ---------------------------------
+MARKET_FILLED = {
+    "status": "FILLED",
+    "executed_qty": "0.002",
+    "quantity": "0.002",
+    "price": "0",  # a MARKET order has no limit price
+    "avg_price": "50010.5",
+    "cummulative_quote_qty": "100.021",
+}
+
+
+@pytest.mark.asyncio
+async def test_recovered_filled_market_entry_gets_legs_at_the_average_price(
+    pending_entry_store,
+):
+    pending_entry_store.rows[CID] = _row()
+    manager = _manager(status=MARKET_FILLED)
+    await _tick(manager)
+    _, result = manager.dispatcher._place_risk_management_orders.await_args.args
+    assert result["fill_price"] == pytest.approx(50010.5)
+    assert pending_entry_store.rows[CID]["status"] == "done"
+
+
+def test_fill_of_uses_cum_quote_when_avg_price_is_missing_and_never_the_zero_price():
+    executed, avg = pe.fill_of(
+        {"executed_qty": "2", "price": "0", "cummulative_quote_qty": "100"}
+    )
+    assert (executed, avg) == (2.0, 50.0)
+    assert pe.fill_of({"executed_qty": "2", "price": "0"}) == (2.0, 0.0)
+
+
+@pytest.mark.asyncio
+async def test_filled_entry_without_price_data_is_still_given_legs(pending_entry_store):
+    pending_entry_store.rows[CID] = _row()
+    manager = _manager(
+        status={
+            "status": "FILLED",
+            "executed_qty": "0",
+            "quantity": "0.002",
+            "price": "0",
+        }
+    )
+    await _tick(manager)
+    _, result = manager.dispatcher._place_risk_management_orders.await_args.args
+    assert result["amount"] == pytest.approx(0.002)
+    assert pending_entry_store.rows[CID]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_filled_entry_with_no_quantity_is_held_never_dropped(pending_entry_store):
+    pending_entry_store.rows[CID] = _row()
+    manager = _manager(status={"status": "FILLED", "executed_qty": "0"}, place=False)
+    await _tick(manager)
+    assert pending_entry_store.rows[CID]["status"] == "needs_protection"
+    assert pending_entry_store.rows[CID]["data"]["reason"] == "fill_quantity_unknown"
+
+
+@pytest.mark.asyncio
+async def test_unknown_order_with_an_open_position_is_held_not_dropped(
+    pending_entry_store,
+):
+    pending_entry_store.rows[CID] = _row(
+        status="submitting", entry_order_id="", registered_at=time.time() - 3600
+    )
+    manager = _manager(place=False)  # position 0.002 LONG stands, no legs
+    await _tick(manager)
+    row = pending_entry_store.rows[CID]
+    assert row["status"] == "needs_protection"
+    assert row["data"]["reason"] == "unknown_order_with_open_position"
+
+
+@pytest.mark.asyncio
+async def test_unknown_order_with_an_unreadable_position_is_kept(pending_entry_store):
+    pending_entry_store.rows[CID] = _row(
+        status="submitting", entry_order_id="", registered_at=time.time() - 3600
+    )
+    manager = _manager()
+    manager.exchange.get_position_info = AsyncMock(side_effect=OSError("down"))
+    await _tick(manager)
+    assert pending_entry_store.rows[CID]["status"] == "submitting"
+
+
+@pytest.mark.asyncio
+async def test_expired_owner_cannot_release_a_newer_lease(pending_entry_store):
+    pending_entry_store.rows[CID] = _row()
+    manager = _manager()
+    processor = pe.PendingEntryProcessor(manager)
+    info = {
+        "client_order_id": CID,
+        "claimed": True,
+        "version": 2,
+        "attempts": 1,
+    }
+    manager.pending_entries["77"] = info
+    # a newer owner re-claimed the row: version 5, still placing
+    pending_entry_store.rows[CID].update(status="placing", version=5)
+    await processor._release(CID, info)
+    assert pending_entry_store.rows[CID]["status"] == "placing"
+    assert pending_entry_store.rows[CID]["version"] == 5
+    assert manager.pending_entries == {}  # this process stops handling it
+
+
+def test_leg_ids_are_collision_safe_and_valid():
+    base = "x" * 40
+    a, b = base + "1", base + "2"  # equal for their first 32 characters
+    assert pe.leg_client_id(a, "sl") != pe.leg_client_id(b, "sl")
+    for leg in ("sl", "tp", "fsl", "ftp"):
+        assert len(pe.leg_client_id(a, leg)) <= 36
+    assert pe.leg_client_id(a, "fsl") in pe.leg_client_ids(a, "sl")
+
+
+@pytest.mark.asyncio
+async def test_fallback_legs_are_found_by_recovery(pending_entry_store):
+    row = _row(
+        status="placing",
+        version=3,
+        claimed_by="dead",
+        claim_expires_at=time.time() - 5,
+        qty=0.002,
+        avg_price=50000.0,
+    )
+    pending_entry_store.rows[CID] = row
+    manager = _manager(
+        algo=_legs(pe.leg_client_id(CID, "fsl"), pe.leg_client_id(CID, "ftp"))
+    )
+    await _tick(manager)
+    manager.dispatcher._place_risk_management_orders.assert_not_awaited()
+    assert pending_entry_store.rows[CID]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_every_placement_path_uses_the_hashed_leg_ids():
+    dispatcher = Dispatcher(exchange=AsyncMock())
+    dispatcher.logger = MagicMock()
+    sent = []
+
+    async def execute(order):
+        sent.append(order.client_order_id)
+        return {"order_id": f"id{len(sent)}", "status": "NEW"}
+
+    dispatcher.exchange.execute = execute
+    dispatcher.exchange._get_current_price = AsyncMock(return_value=50000.0)
+    order = _order(client_order_id=CID)
+    result = {
+        "order_id": "9",
+        "status": "filled",
+        "amount": 0.002,
+        "fill_price": 50000.0,
+    }
+    with (
+        patch.object(dispatcher.order_manager, "track_order", AsyncMock()),
+        patch.object(
+            dispatcher.position_manager, "update_position_risk_orders", AsyncMock()
+        ),
+    ):
+        await dispatcher._place_stop_loss_order(order, result)
+        await dispatcher._place_take_profit_order(order, result)
+        await dispatcher._place_individual_risk_orders(order, result)
+    assert sent[:2] == [pe.leg_client_id(CID, "sl"), pe.leg_client_id(CID, "tp")]
+    assert sent[2:] == [pe.leg_client_id(CID, "fsl"), pe.leg_client_id(CID, "ftp")]
+
+
+# -- the data-manager client -------------------------------------------------------------------------------------
+from shared.pending_entry_client import (  # noqa: E402
+    PendingEntryClient,
+    PendingEntryConflict,
+)
+from tradeengine.services.data_manager_client import APIError  # noqa: E402
+
+
+class _Recorder:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def __call__(self, method, path, **kwargs):
+        self.calls.append((method, path, kwargs))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _client(replies):
+    client = PendingEntryClient.__new__(PendingEntryClient)
+    client._request = _Recorder(replies)
+    return client
+
+
+@pytest.mark.asyncio
+async def test_client_sends_the_version_on_every_patch():
+    client = _client(
+        [
+            {"entry": {"status": "pending", "version": 4}},
+            {"entry": {"status": "placing", "version": 5}},
+        ]
+    )
+    await client.transition(CID, "pending", "placing", {"a": 1})
+    method, _, kwargs = client._request.calls[1]
+    assert method == "PATCH"
+    assert kwargs["json"]["expected_version"] == 4
+
+
+@pytest.mark.asyncio
+async def test_client_never_ignores_a_422_and_maps_only_409_to_conflict():
+    client = _client(
+        [APIError("unprocessable", status_code=422, body="expected_version")]
+    )
+    with pytest.raises(APIError) as unprocessable:
+        await client.transition(CID, "pending", "placing", expected_version=3)
+    assert unprocessable.value.status_code == 422
+    client = _client([APIError("conflict", status_code=409, body="")])
+    with pytest.raises(PendingEntryConflict):
+        await client.transition(CID, "pending", "placing", expected_version=3)
+
+
+@pytest.mark.asyncio
+async def test_a_422_on_the_submit_record_is_logged_as_an_error_not_swallowed(
+    pending_entry_store, caplog
+):
+    order = _order(client_order_id=CID)
+
+    async def unprocessable(*args, **kwargs):
+        raise APIError("unprocessable", status_code=422, body="")
+
+    pending_entry_store.transition = unprocessable
+    with caplog.at_level(logging.ERROR):
+        await pe.mark_entry_submitted(order, {"order_id": 5, "status": "NEW"})
+    assert "could not record the submit" in caplog.text

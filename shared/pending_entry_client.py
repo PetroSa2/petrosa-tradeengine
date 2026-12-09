@@ -11,7 +11,7 @@ from tradeengine.services.data_manager_client import APIError, DataManagerClient
 
 logger = logging.getLogger(__name__)
 BASE_PATH = "/api/v1/trading/pending-entries"
-OPEN_STATUSES = ("submitting", "pending", "placing")
+OPEN_STATUSES = ("submitting", "pending", "placing", "needs_protection")
 
 
 class PendingEntryConflict(Exception):
@@ -36,6 +36,10 @@ class PendingEntryClient:
         )
         return dict(response["entry"])
 
+    async def get(self, client_order_id: str) -> dict[str, Any]:
+        response = await self._request("GET", f"{BASE_PATH}/{client_order_id}")
+        return dict(response["entry"])
+
     async def transition(
         self,
         client_order_id: str,
@@ -44,13 +48,21 @@ class PendingEntryClient:
         fields: dict[str, Any] | None = None,
         expected_version: int | None = None,
     ) -> dict[str, Any]:
+        if expected_version is None:
+            # data-manager requires a version on every PATCH. Read it, then compare-and-set on it: if anyone
+            # moves the row in between, the PATCH is a 409. Callers that hold a lease pass their own version.
+            current = await self.get(client_order_id)
+            if current.get("status") != expected_status:
+                raise PendingEntryConflict(
+                    f"status={current.get('status')} expected={expected_status}"
+                )
+            expected_version = int(current["version"])
         body: dict[str, Any] = {
             "expected_status": expected_status,
             "status": status,
+            "expected_version": expected_version,
             "fields": fields or {},
         }
-        if expected_version is not None:
-            body["expected_version"] = expected_version
         try:
             response = await self._request(
                 "PATCH", f"{BASE_PATH}/{client_order_id}", json=body

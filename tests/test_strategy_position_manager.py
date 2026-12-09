@@ -330,6 +330,67 @@ class TestStrategyPositionManagerBasic:
             assert result["realized_pnl"] > 0  # Profit for LONG
 
     @pytest.mark.asyncio
+    async def test_close_strategy_position_positive_exit_fee_is_cost(
+        self,
+        strategy_position_manager,
+        sample_signal,
+        sample_order,
+        sample_execution_result,
+    ):
+        """Binance-style positive fees lower net P&L (issue 908)"""
+        with patch("shared.mysql_client.position_client") as mock_client:
+            mock_client.create_position = AsyncMock()
+            mock_client.update_position = AsyncMock()
+
+            position_id = await strategy_position_manager.create_strategy_position(
+                signal=sample_signal,
+                order=sample_order,
+                execution_result=sample_execution_result,
+            )
+            result = await strategy_position_manager.close_strategy_position(
+                strategy_position_id=position_id,
+                exit_price=51000.0,
+                close_reason="take_profit",
+                exit_fee=0.25,
+            )
+
+            assert float(result["gross_realized_pnl"]) == pytest.approx(1.0)
+            assert float(result["closed_pnl"]) == pytest.approx(0.75)
+            assert float(result["realized_pnl"]) == pytest.approx(0.75)
+
+    @pytest.mark.asyncio
+    async def test_close_strategy_position_skips_non_usdt_fees(
+        self,
+        strategy_position_manager,
+        sample_signal,
+        sample_order,
+        sample_execution_result,
+    ):
+        """BNB fees are not subtracted as USDT; USDT entry fee still is"""
+        with patch("shared.mysql_client.position_client") as mock_client:
+            mock_client.create_position = AsyncMock()
+            mock_client.update_position = AsyncMock()
+
+            position_id = await strategy_position_manager.create_strategy_position(
+                signal=sample_signal,
+                order=sample_order,
+                execution_result={
+                    **sample_execution_result,
+                    "commission": 0.1,
+                    "commission_asset": "USDT",
+                },
+            )
+            result = await strategy_position_manager.close_strategy_position(
+                strategy_position_id=position_id,
+                exit_price=51000.0,
+                close_reason="take_profit",
+                exit_fee=0.25,
+                exit_fee_asset="BNB",
+            )
+
+            assert float(result["closed_pnl"]) == pytest.approx(0.9)
+
+    @pytest.mark.asyncio
     async def test_close_strategy_position_short_pnl(self, strategy_position_manager):
         """Test closing SHORT position PnL calculation"""
         from petrosa_contracts import Signal, TimeInForce

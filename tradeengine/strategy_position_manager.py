@@ -27,6 +27,7 @@ from petrosa_contracts import Signal
 
 from contracts.order import TradeOrder
 from shared.constants import TE_EXCHANGE_TRUTH_STORE_ENABLED, UTC
+from shared.fees import fee_cost_usdt
 
 # Import Data Manager position client
 from shared.mysql_client import position_client
@@ -296,6 +297,9 @@ class StrategyPositionManager:
                 "entry_time": datetime.now(UTC),
                 "entry_order_id": entry_order_id,
                 "entry_fee": entry_fee,
+                "entry_fee_asset": execution_result.get(
+                    "commission_asset", execution_result.get("fee_asset")
+                ),
                 "trade_id": entry_trade_id,
                 "position_id": order.position_id,
                 "take_profit_price": take_profit_price,
@@ -431,6 +435,7 @@ class StrategyPositionManager:
         trade_id: str | None = None,
         exit_time: datetime | None = None,
         exit_algo_id: str | None = None,
+        exit_fee_asset: str | None = None,
     ) -> dict[str, Any]:
         """Close a strategy position when TP/SL triggers
 
@@ -497,12 +502,17 @@ class StrategyPositionManager:
             gross_pnl = None if pnl is None else _money(pnl)
             entry_fee_total = _money(position.get("entry_fee"))
             exit_fee_value = _money(exit_fee)
+            # Fees in a non-USDT asset (e.g. BNB) are skipped with a warning.
+            entry_fee_cost = fee_cost_usdt(
+                entry_fee_total, position.get("entry_fee_asset"), "entry"
+            )
+            exit_fee_cost = fee_cost_usdt(exit_fee_value, exit_fee_asset, "exit")
             fee_for_close = (
-                (entry_fee_total * exit_quantity / entry_quantity) + exit_fee_value
+                (entry_fee_cost * exit_quantity / entry_quantity) + exit_fee_cost
                 if entry_quantity and not pnl_unknown
                 else None
             )
-            net_pnl = None if gross_pnl is None else _money(gross_pnl + fee_for_close)
+            net_pnl = None if gross_pnl is None else _money(gross_pnl - fee_for_close)
             closed_quantity = _decimal(position.get("exit_quantity", 0)) + exit_quantity
 
             pnl_pct = (
@@ -989,6 +999,7 @@ class StrategyPositionManager:
         trade_id: str | None = None,
         close_reason: str = "manual",
         exit_fee: Any = None,
+        exit_fee_asset: str | None = None,
     ) -> dict[str, Any]:
         """Allocate one exchange fill across open strategy positions FIFO."""
         fill_key = (str(exit_order_id or ""), str(trade_id or ""))
@@ -1047,6 +1058,7 @@ class StrategyPositionManager:
                 exit_order_id=exit_order_id,
                 trade_id=trade_id,
                 exit_fee=fee,
+                exit_fee_asset=exit_fee_asset,
             )
             allocations.append(allocation)
             remaining -= quantity

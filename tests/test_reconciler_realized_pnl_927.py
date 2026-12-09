@@ -422,3 +422,15 @@ def test_backfill_daily_total_needs_every_symbol(tmp_path, capsys) -> None:
     daily.write_text(json.dumps([_fill("1", "110", "7.25"), other]))
     assert main([*base, "--daily-trades", str(daily)]) == 0
     assert '"daily_pnl_after": 5.23' in capsys.readouterr().out
+
+
+def test_backfill_refuses_a_group_with_earlier_partial_exits() -> None:
+    """A +10 and B -10 exited earlier (orders 5, 6), then both closed flat together: the
+    quantities add up and lifetime P&L is 0, but it is not the final close's P&L."""
+    trades = [
+        _fill("1", "110", "10", trade_id=1, order_id=5),
+        _fill("1", "90", "-10", trade_id=2, order_id=6),
+    ]
+    manifest = plan_backfill([_stamped("a", 111, 1.0), _stamped("b", 111, 1.0)], trades)
+    assert [m["status"] for m in manifest] == ["skipped", "skipped"]
+    assert {m["reason"] for m in manifest} == {"multiple_closing_orders"}

@@ -33,6 +33,7 @@ from tradeengine.external_close_fills import (  # noqa: E402
     _dec,
     _to_ms,
     attribute_closing_fills,
+    closing_fill_candidates,
     net_realized_pnl,
 )
 
@@ -131,6 +132,26 @@ def _patch(closure: dict[str, Any], spid: str) -> dict[str, Any]:
     return patch
 
 
+def _closing_orders(
+    positions: list[dict[str, Any]], trades: list[dict[str, Any]]
+) -> int:
+    """Number of distinct exit orders among the group's closing fills since its first entry."""
+    first = positions[0]
+    earliest = {
+        "symbol": first["symbol"],
+        "side": first["side"],
+        "entry_time": min(_to_ms(p.get("entry_time")) or 0 for p in positions),
+    }
+    entry_orders = {str(p.get("entry_order_id")) for p in positions}
+    return len(
+        {
+            str(t.get("orderId"))
+            for t in closing_fill_candidates(earliest, trades)
+            if str(t.get("orderId")) not in entry_orders
+        }
+    )
+
+
 def plan_backfill(
     rows: list[dict[str, Any]], trades: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
@@ -149,6 +170,19 @@ def plan_backfill(
     for cluster in _clusters(candidates):
         positions = [_as_position(r) for r in cluster]
         others = [_as_position(r) for r in _concurrent_others(cluster, rows)]
+        if len(positions) > 1 and _closing_orders(positions, trades) > 1:
+            # The fills since entry would mix earlier partial exits with the final shared
+            # close, and spreading that lifetime P&L by quantity is wrong. Only a group closed
+            # by one exit order is provably the final close (#927).
+            manifest.extend(
+                {
+                    "position_id": str(r.get("position_id")),
+                    "status": "skipped",
+                    "reason": "multiple_closing_orders",
+                }
+                for r in cluster
+            )
+            continue
         for row, position in zip(cluster, positions, strict=True):
             # Another position open on the same symbol and side shares the fills unless it
             # closed in this same event, in which case the group is split under the guards.

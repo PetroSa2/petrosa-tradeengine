@@ -96,6 +96,24 @@ class TradingStoreClient:
             if cursor is None:
                 return rows
 
+    async def get_closed_positions(self) -> list[dict[str, object]]:
+        """Read one page (the API caps it at 500) of closed positions.
+
+        shortcut: no cursor on this route, so only the first 500 rows; enough
+        to seed same-day fill dedupe, upgrade when the route pages.
+        """
+        response = await self.data_manager_client._client.request(
+            "GET",
+            "/api/v1/trading/positions",
+            params={"status": "closed", "limit": 500},
+        )
+        page = response.get("data", [])
+        return (
+            [row for row in page if isinstance(row, dict)]
+            if isinstance(page, list)
+            else []
+        )
+
     async def get_position(self, position_id: str) -> dict[str, object] | None:
         """Return one position, treating a missing id as an empty result."""
         legacy = self._legacy_override("get_position")

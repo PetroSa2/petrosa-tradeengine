@@ -10,6 +10,7 @@ Tests cover:
 """
 
 from datetime import date, datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -694,6 +695,7 @@ async def test_daily_pnl_rollover_closes_previous_day_before_zero_baseline(
     position_manager,
 ):
     position_manager._daily_pnl_date = date(2026, 9, 25)
+    position_manager._fill_ledger["2026-09-25"] = Decimal("-250")
     position_manager.daily_pnl = -250.0
     current_day = datetime(2026, 9, 26, tzinfo=UTC)
 
@@ -720,6 +722,7 @@ async def test_daily_pnl_rollover_sync_does_not_carry_previous_value(
     position_manager,
 ):
     position_manager._daily_pnl_date = date(2026, 9, 25)
+    position_manager._fill_ledger["2026-09-25"] = Decimal("-250")
     position_manager.daily_pnl = -250.0
     current_day = datetime(2026, 9, 26, tzinfo=UTC)
 
@@ -795,6 +798,7 @@ async def test_daily_pnl_rollover_fill_counts_against_new_day(
 @pytest.mark.asyncio
 async def test_daily_pnl_rollover_is_idempotent(position_manager):
     position_manager._daily_pnl_date = date(2026, 9, 25)
+    position_manager._fill_ledger["2026-09-25"] = Decimal("-250")
     position_manager.daily_pnl = -250.0
     current_day = datetime(2026, 9, 26, tzinfo=UTC)
 

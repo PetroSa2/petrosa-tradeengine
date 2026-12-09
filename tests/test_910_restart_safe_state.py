@@ -150,3 +150,29 @@ async def test_fill_during_catch_up_read_keeps_both(pm):
         await pm._catch_up_held_days()
 
     assert pm._fill_ledger[yesterday] == Decimal("-58")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_write", ["raises", "not_ok"])
+async def test_failed_rollover_write_of_closing_day_is_retried(pm, first_write):
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    day = yesterday.isoformat()
+    pm._daily_pnl_date = yesterday
+    pm._fill_ledger[day] = Decimal("-50")
+    pm.daily_pnl = -50.0
+    pm._pending_fills[day] = Decimal("-7")
+    bad = RuntimeError("down") if first_write == "raises" else MagicMock(ok=False)
+    ok = MagicMock(ok=True)
+    update = AsyncMock(side_effect=[bad, ok, ok, ok, ok])
+    get = AsyncMock(return_value=0.0)
+    with (
+        patch("tradeengine.position_manager.position_client.get_daily_pnl", get),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", update),
+    ):
+        await pm._roll_daily_pnl_if_new_day()
+        assert day in pm._unpersisted_days
+        await pm._refresh_daily_pnl_from_store()
+
+    assert day not in pm._unpersisted_days
+    written = [c.args for c in update.await_args_list if c.args[0] == day]
+    assert written == [(day, -57.0), (day, -57.0)]

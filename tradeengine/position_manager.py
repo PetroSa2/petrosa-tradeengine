@@ -470,6 +470,12 @@ class PositionManager:
                         exc,
                     )
 
+            if not previous_write_ok:
+                # Keep the full closing total for the refresh retry.
+                closing_day = previous_date.isoformat()
+                self._fill_ledger[closing_day] = _decimal(previous_pnl)
+                self._unpersisted_days.add(closing_day)
+
             self._daily_pnl_date = today
             self.daily_pnl = 0.0
             # Opening baseline: zero plus any fills already held for today.

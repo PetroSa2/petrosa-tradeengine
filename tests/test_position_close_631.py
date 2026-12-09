@@ -196,3 +196,46 @@ async def test_unknown_close_publishes_position_closed_without_pnl():
     assert event["client_order_id"] == "cio-position"
     assert event["extra"]["pnl_basis"] == "unknown"
     assert event["extra"]["pnl"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "queued"), [(404, 0), (500, 1), (None, 1)])
+async def test_close_patch_404_is_terminal_others_retry(status_code, queued):
+    from shared.retry import PersistResult
+
+    manager = _manager()
+    failure = PersistResult(ok=False, error="x", status_code=status_code)
+    with (
+        patch(
+            "shared.mysql_client.position_client.update_position",
+            new_callable=AsyncMock,
+            return_value=failure,
+        ),
+        patch(
+            "tradeengine.position_manager.trading_store.update_daily_pnl",
+            new_callable=AsyncMock,
+        ),
+        patch.object(manager, "_queue_close_retry") as queue,
+    ):
+        await manager.record_position_close(
+            "P", 110.0, 2.0, "exit-404", datetime.now(UTC), "take_profit"
+        )
+
+    assert queue.call_count == queued
+
+
+@pytest.mark.asyncio
+async def test_risk_order_patch_404_logs_warning(caplog):
+    from shared.retry import PersistResult
+
+    manager = _manager()
+    with patch(
+        "shared.mysql_client.position_client.update_position_risk_orders",
+        new_callable=AsyncMock,
+        return_value=PersistResult(ok=False, status_code=404),
+    ):
+        await manager.update_position_risk_orders("P", stop_loss_order_id="sl")
+
+    assert any(
+        r.levelname == "WARNING" and "404" in r.getMessage() for r in caplog.records
+    )

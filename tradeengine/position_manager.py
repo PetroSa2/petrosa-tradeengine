@@ -61,6 +61,7 @@ from tradeengine.metrics import (
     otel_risk_at_stop_usd,
     portfolio_exposure_cap_ratio,
     portfolio_exposure_ratio,
+    position_close_patch_404_total,
     position_close_persist_failures_total,
     position_commission_usd,
     position_duration_seconds,
@@ -1360,9 +1361,15 @@ class PositionManager:
 
             # Update Data Manager
             try:
-                await position_client.update_position_risk_orders(
+                risk_result = await position_client.update_position_risk_orders(
                     position_id, update_data
                 )
+                if getattr(risk_result, "status_code", None) == 404:
+                    logger.warning(
+                        "Risk-order PATCH got 404 for position %s; row not found",
+                        position_id,
+                    )
+                    return
                 logger.info(
                     f"Updated position {position_id} risk orders via Data Manager: {update_data}"
                 )
@@ -1601,7 +1608,18 @@ class PositionManager:
             except Exception as persist_error:
                 result = SimpleNamespace(ok=False, error=str(persist_error))
             if getattr(result, "ok", True) is False:
-                self._queue_close_retry(position_id, record, update_data, result)
+                if getattr(result, "status_code", None) == 404:
+                    # 404 is terminal: the row is gone, retrying cannot succeed.
+                    position_close_patch_404_total.labels(
+                        symbol=str(record.get("symbol", "unknown")),
+                        position_side=str(record.get("position_side", "unknown")),
+                    ).inc()
+                    logger.warning(
+                        "Close PATCH got 404 for position %s; not retrying",
+                        position_id,
+                    )
+                else:
+                    self._queue_close_retry(position_id, record, update_data, result)
 
             await self._roll_daily_pnl_if_new_day()
             booking_day = effective_exit_time.astimezone(UTC).date().isoformat()

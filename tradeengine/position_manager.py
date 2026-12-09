@@ -24,6 +24,7 @@ from shared.constants import (
     TE_EXCHANGE_TRUTH_STORE_ENABLED,
     UTC,
 )
+from shared.fees import fee_cost_usdt
 from shared.trading_store_client import trading_store
 from tradeengine.entry_fills import EntryFillAggregator
 from tradeengine.exchange_truth_store import ExchangeTruthStore
@@ -1220,7 +1221,12 @@ class PositionManager:
             fill_time = datetime.now(UTC)
         if fill_key not in self._recorded_fill_keys:
             self._recorded_fill_keys.add(fill_key)
-            await self._book_fill(fill_time, Decimal("0"), _decimal(commission))
+            await self._book_fill(
+                fill_time,
+                Decimal("0"),
+                _decimal(commission),
+                data.get("fee_asset") or data.get("commission_asset"),
+            )
 
         try:
             result = await position_client.upsert_position(data)
@@ -1261,12 +1267,30 @@ class PositionManager:
         return False
 
     async def _book_fill(
-        self, fill_time: datetime, realized_pnl: Decimal, commission: Decimal
+        self,
+        fill_time: datetime,
+        realized_pnl: Decimal,
+        commission: Decimal,
+        fee_asset: str | None = None,
     ) -> None:
         """Book one fill exactly once on its exchange UTC day."""
         day = fill_time.astimezone(UTC).date().isoformat()
+        if day not in self._fill_ledger and day != self._daily_pnl_date.isoformat():
+            # A late fill for a past day: seed from the stored value so the
+            # persisted total is not replaced. Skip the fill if it is unknown.
+            try:
+                stored = await position_client.get_daily_pnl(day)
+            except Exception as exc:
+                stored = None
+                logger.error("Failed to read daily P&L for %s: %s", day, exc)
+            if stored is None:
+                logger.error("Skipping late fill for %s: no stored daily P&L", day)
+                return
+            self._fill_ledger[day] = _decimal(stored)
         self._fill_ledger[day] = (
-            self._fill_ledger.get(day, Decimal("0")) + realized_pnl - abs(commission)
+            self._fill_ledger.get(day, Decimal("0"))
+            + realized_pnl
+            - fee_cost_usdt(commission, fee_asset, f"day={day}")
         )
         if day == self._daily_pnl_date.isoformat():
             self.daily_pnl = float(self._fill_ledger[day])
@@ -1534,7 +1558,9 @@ class PositionManager:
             await self._roll_daily_pnl_if_new_day()
             booking_day = effective_exit_time.astimezone(UTC).date().isoformat()
             fill_value = (gross_pnl or Decimal("0")) - (
-                abs(commission_decimal) if fee_known else Decimal("0")
+                fee_cost_usdt(commission_decimal, fee_asset, f"day={booking_day}")
+                if fee_known
+                else Decimal("0")
             )
             self._fill_ledger[booking_day] = (
                 self._fill_ledger.get(booking_day, Decimal("0")) + fill_value
@@ -2247,6 +2273,8 @@ class PositionManager:
             daily_pnl = await position_client.get_daily_pnl(today)
             if daily_pnl is not None:
                 self.daily_pnl = float(daily_pnl)
+                # The startup load may have failed; seed so later fills add.
+                self._fill_ledger.setdefault(today, _decimal(daily_pnl))
                 self._daily_pnl_refresh_stale = False
             else:
                 self._daily_pnl_refresh_stale = True

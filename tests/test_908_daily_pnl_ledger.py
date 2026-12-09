@@ -1,6 +1,6 @@
 """Daily P&L ledger: restart seeding and fee sign (issue 908)."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -60,3 +60,75 @@ async def test_day_roll_resets_ledger_for_new_day(pm):
         await pm._book_fill(datetime.now(UTC), Decimal("5"), Decimal("1"))
 
     assert pm.daily_pnl == pytest.approx(4.0)
+
+
+@pytest.mark.asyncio
+async def test_refresh_seeds_ledger_when_startup_load_failed(pm):
+    with patch(
+        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("data-manager down"),
+    ):
+        await pm._load_daily_pnl_from_store()
+    assert pm._fill_ledger == {}
+
+    with patch(
+        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        new_callable=AsyncMock,
+        return_value=-50.0,
+    ):
+        await pm._refresh_daily_pnl_from_store()
+    with patch(
+        "tradeengine.position_manager.position_client.update_daily_pnl", AsyncMock()
+    ):
+        await pm._book_fill(datetime.now(UTC), Decimal("-10"), Decimal("0.5"))
+
+    assert pm.daily_pnl == pytest.approx(-60.5)
+
+
+@pytest.mark.asyncio
+async def test_late_fill_for_past_day_adds_to_stored_value(pm):
+    await _load(pm, -50.0)
+    persist = AsyncMock()
+    yesterday = datetime.now(UTC) - timedelta(days=1)
+    with (
+        patch(
+            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            new_callable=AsyncMock,
+            return_value=-20.0,
+        ),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", persist),
+    ):
+        await pm._book_fill(yesterday, Decimal("-5"), Decimal("1"))
+
+    assert persist.await_args.args[1] == pytest.approx(-26.0)
+    assert pm.daily_pnl == pytest.approx(-50.0)
+
+
+@pytest.mark.asyncio
+async def test_late_fill_skipped_when_past_day_unknown(pm):
+    await _load(pm, -50.0)
+    persist = AsyncMock()
+    yesterday = datetime.now(UTC) - timedelta(days=1)
+    with (
+        patch(
+            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", persist),
+    ):
+        await pm._book_fill(yesterday, Decimal("-5"), Decimal("1"))
+
+    persist.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_non_usdt_fee_is_not_subtracted(pm):
+    await _load(pm, -50.0)
+    with patch(
+        "tradeengine.position_manager.position_client.update_daily_pnl", AsyncMock()
+    ):
+        await pm._book_fill(datetime.now(UTC), Decimal("-10"), Decimal("0.5"), "BNB")
+
+    assert pm.daily_pnl == pytest.approx(-60.0)

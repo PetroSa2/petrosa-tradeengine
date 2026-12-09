@@ -2645,6 +2645,7 @@ class OCOManager:
                         exit_algo_id=exit_algo_id,
                         pnl_unknown=pnl_unknown,
                         exit_fee=order_details.get("commission"),
+                        exit_fee_asset=order_details.get("commission_asset"),
                         trade_id=str(order_details.get("trade_id", "")) or None,
                     )
 

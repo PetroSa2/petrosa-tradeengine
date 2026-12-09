@@ -640,9 +640,9 @@ async def test_empty_daily_pnl_refresh_stays_stale(position_manager):
 @pytest.mark.asyncio
 async def test_populated_daily_pnl_restores_after_restart(position_manager):
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=-321.5,
+        return_value={"daily_pnl": -321.5},
     ):
         await position_manager._load_daily_pnl_from_store()
 

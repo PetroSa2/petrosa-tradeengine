@@ -36,8 +36,8 @@ class TradingStoreClient:
             logger.error("Data Manager health check failed: %s", exc)
             return {"status": "unhealthy", "service": "data-manager", "error": str(exc)}
 
-    async def get_daily_pnl(self, date: str) -> float | None:
-        """Return the MongoDB daily-P&L row, treating a missing row as empty."""
+    async def get_daily_pnl_record(self, date: str) -> dict[str, float | None] | None:
+        """Return the daily-P&L row with its loss base; a missing row is None."""
         try:
             response = await self.data_manager_client._client.request(
                 "GET", f"/api/v1/trading/daily-pnl/{date}"
@@ -46,18 +46,34 @@ class TradingStoreClient:
             if exc.status_code == 404:
                 return None
             raise
-        return float(response["daily_pnl"])
+        base = response.get("daily_loss_base")
+        return {
+            "daily_pnl": float(response["daily_pnl"]),
+            "daily_loss_base": None if base is None else float(base),
+        }
 
-    async def update_daily_pnl(self, date: str, value: float) -> PersistResult:
-        """Idempotently store an absolute daily-P&L value."""
+    async def get_daily_pnl(self, date: str) -> float | None:
+        """Return the MongoDB daily-P&L row, treating a missing row as empty."""
+        record = await self.get_daily_pnl_record(date)
+        return None if record is None else record["daily_pnl"]
+
+    async def update_daily_pnl(
+        self, date: str, value: float, daily_loss_base: float | None = None
+    ) -> PersistResult:
+        """Idempotently store an absolute daily-P&L value.
+
+        The loss base is sent only when given, so a write without it keeps
+        the stored one.
+        """
+        body: dict[str, object] = {
+            "daily_pnl": value,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        if daily_loss_base is not None:
+            body["daily_loss_base"] = daily_loss_base
         try:
             await self.data_manager_client._client.request(
-                "PUT",
-                f"/api/v1/trading/daily-pnl/{date}",
-                json={
-                    "daily_pnl": value,
-                    "updated_at": datetime.now(UTC).isoformat(),
-                },
+                "PUT", f"/api/v1/trading/daily-pnl/{date}", json=body
             )
             logger.info(
                 "Updated daily P&L for %s: %s via MongoDB trading store", date, value

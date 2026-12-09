@@ -953,23 +953,10 @@ class StrategyPositionManager:
             "exit_fee": exit_fee,
             "close_reason": close_reason,
         }
-        contribution_id = next(
-            (
-                item.get("contribution_id")
-                for item in self.contributions.get(
-                    self.strategy_positions.get(strategy_position_id, {}).get(
-                        "exchange_position_key", ""
-                    ),
-                    [],
-                )
-                if item.get("strategy_position_id") == strategy_position_id
-            ),
-            strategy_position_id,
-        )
         result = await self._persist_call(
             "update_position_contribution",
             "update_position",
-            str(contribution_id),
+            str(strategy_position_id),
             update_data,
         )
         if result.failed:

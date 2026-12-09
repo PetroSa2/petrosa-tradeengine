@@ -303,3 +303,58 @@ class TestPositionContractRequests:
             "exchange_positions",
             "position_contributions",
         ]
+
+
+class TestRestartSafeClose921:
+    """#921: decision_id persisted; contribution closed by strategy_position_id."""
+
+    @pytest.mark.asyncio
+    async def test_strategy_position_payload_carries_decision_id(self, position_client):
+        position_client.data_manager_client._client.insert_one = AsyncMock(
+            return_value={"inserted_id": "row-1"}
+        )
+
+        await position_client.create_strategy_position(
+            {
+                "strategy_position_id": "sp-1",
+                "symbol": "BTCUSDT",
+                "decision_id": "dec-1",
+            }
+        )
+
+        record = (
+            position_client.data_manager_client._client.insert_one.call_args.kwargs[
+                "record"
+            ]
+        )
+        assert record["decision_id"] == "dec-1"
+
+    @pytest.mark.asyncio
+    async def test_restart_close_matches_active_contribution(self, position_client):
+        """A fresh manager has no in-memory contributions; close must still match."""
+        from decimal import Decimal
+
+        from tradeengine.strategy_position_manager import StrategyPositionManager
+
+        position_client.data_manager_client._client.update_one = AsyncMock(
+            return_value={"updated_count": 1}
+        )
+        manager = StrategyPositionManager()
+        manager.strategy_positions["sp-1"] = {
+            "strategy_position_id": "sp-1",
+            "decision_id": "dec-1",
+            "exchange_position_key": "BTCUSDT_LONG",
+        }
+
+        with patch(
+            "tradeengine.strategy_position_manager.position_client", position_client
+        ):
+            await manager._close_contribution(
+                "sp-1", Decimal("51000"), 10.0, 2.0, "take_profit"
+            )
+
+        call = position_client.data_manager_client._client.update_one.call_args.kwargs
+        assert call["collection"] == "position_contributions"
+        assert call["filter"] == {"strategy_position_id": "sp-1", "status": "active"}
+        assert call["update"]["status"] == "closed"
+        assert manager.strategy_positions["sp-1"]["decision_id"] == "dec-1"

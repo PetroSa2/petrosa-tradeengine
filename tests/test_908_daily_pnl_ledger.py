@@ -168,14 +168,38 @@ async def test_fill_with_store_down_is_held_then_added_on_refresh(pm):
         await pm._book_fill(datetime.now(UTC), Decimal("-10"), Decimal("0.5"))
     persist.assert_not_awaited()
 
-    with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
-        new_callable=AsyncMock,
-        return_value=-50.0,
+    with (
+        patch(
+            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            new_callable=AsyncMock,
+            return_value=-50.0,
+        ),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", persist),
     ):
         await pm._refresh_daily_pnl_from_store()
 
     assert pm._fill_ledger[datetime.now(UTC).date().isoformat()] == Decimal("-60.5")
+    assert pm.daily_pnl == pytest.approx(-60.5)
+    assert persist.await_args.args[1] == pytest.approx(-60.5)
+
+
+@pytest.mark.asyncio
+async def test_held_fill_survives_day_roll(pm):
+    persist = AsyncMock()
+    with (
+        patch(
+            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("down"),
+        ),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", persist),
+    ):
+        await pm._load_daily_pnl_from_store()
+        await pm._book_fill(datetime.now(UTC), Decimal("-10"), Decimal("0.5"))
+        await pm._roll_daily_pnl_if_new_day(force=True)
+
+    assert pm.daily_pnl == pytest.approx(-10.5)
+    assert persist.await_args.args[1] == pytest.approx(-10.5)
 
 
 @pytest.mark.asyncio

@@ -408,7 +408,9 @@ class PositionManager:
                 self.daily_pnl = float(daily_pnl)
                 # Seed the ledger so fills booked after a restart add to the
                 # day's persisted P&L instead of replacing it.
-                self._seed_ledger(today.isoformat(), daily_pnl)
+                await self._persist_merged(
+                    today.isoformat(), self._seed_ledger(today.isoformat(), daily_pnl)
+                )
                 self._daily_pnl_refresh_stale = False
                 logger.info(
                     "Loaded daily P&L from MongoDB trading store: %s", self.daily_pnl
@@ -437,6 +439,11 @@ class PositionManager:
 
             previous_date = self._daily_pnl_date
             previous_pnl = self.daily_pnl
+            if previous_date is not None and previous_date != today:
+                # Fills held for the closing day must not be dropped.
+                previous_pnl += float(
+                    self._pending_fills.pop(previous_date.isoformat(), Decimal("0"))
+                )
             previous_write_ok = True
             current_write_ok = True
 
@@ -454,16 +461,19 @@ class PositionManager:
                         exc,
                     )
 
-            self.daily_pnl = 0.0
-            self._seed_ledger(today.isoformat(), 0)
             self._daily_pnl_date = today
+            self.daily_pnl = 0.0
+            # Opening baseline: zero plus any fills already held for today.
+            self._seed_ledger(today.isoformat(), 0)
             # The next account refresh captures the new day's base. Keeping
             # this unset prevents yesterday's intraday balance from becoming
             # today's loss-limit denominator.
             self._daily_loss_base = None
 
             try:
-                result = await position_client.update_daily_pnl(today.isoformat(), 0.0)
+                result = await position_client.update_daily_pnl(
+                    today.isoformat(), self.daily_pnl
+                )
                 current_write_ok = getattr(result, "ok", True) is not False
             except Exception as exc:
                 current_write_ok = False
@@ -1286,11 +1296,26 @@ class PositionManager:
         except Exception as exc:
             logger.error("Failed to persist fill ledger for %s: %s", day, exc)
 
-    def _seed_ledger(self, day: str, stored: Any) -> None:
-        """Seed a day's ledger from the stored value plus fills seen before it."""
-        self._fill_ledger[day] = _decimal(stored) + self._pending_fills.pop(
-            day, Decimal("0")
-        )
+    def _seed_ledger(self, day: str, stored: Any) -> Decimal:
+        """Seed a day's ledger from the stored value plus fills held before it.
+
+        Returns the held amount that was merged, so the caller can persist the
+        merged total. ``daily_pnl`` follows the ledger for today.
+        """
+        pending = self._pending_fills.pop(day, Decimal("0"))
+        self._fill_ledger[day] = _decimal(stored) + pending
+        if day == self._daily_pnl_date.isoformat():
+            self.daily_pnl = float(self._fill_ledger[day])
+        return pending
+
+    async def _persist_merged(self, day: str, pending: Decimal) -> None:
+        """Persist the day's total when held fills were merged into it."""
+        if pending == 0:
+            return
+        try:
+            await position_client.update_daily_pnl(day, float(self._fill_ledger[day]))
+        except Exception as exc:
+            logger.error("Failed to persist merged ledger for %s: %s", day, exc)
 
     async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
         """Add a fill to the day's ledger, seeding it from the store first.
@@ -1586,11 +1611,14 @@ class PositionManager:
                 else Decimal("0")
             )
             seeded = await self._apply_to_ledger(booking_day, fill_value)
-            if seeded and booking_day == self._daily_pnl_date.isoformat():
-                await position_client.update_daily_pnl(booking_day, self.daily_pnl)
-                total_daily_pnl_usd.labels(
-                    exchange=record.get("exchange", "binance")
-                ).set(self.daily_pnl)
+            if seeded:
+                await position_client.update_daily_pnl(
+                    booking_day, float(self._fill_ledger[booking_day])
+                )
+                if booking_day == self._daily_pnl_date.isoformat():
+                    total_daily_pnl_usd.labels(
+                        exchange=record.get("exchange", "binance")
+                    ).set(self.daily_pnl)
 
             position_data = {
                 **record,
@@ -2295,7 +2323,9 @@ class PositionManager:
                 self.daily_pnl = float(daily_pnl)
                 # The startup load may have failed; seed so later fills add.
                 if today not in self._fill_ledger:
-                    self._seed_ledger(today, daily_pnl)
+                    await self._persist_merged(
+                        today, self._seed_ledger(today, daily_pnl)
+                    )
                 self._daily_pnl_refresh_stale = False
             else:
                 self._daily_pnl_refresh_stale = True

@@ -198,6 +198,8 @@ class PositionManager:
         self._fill_ledger: dict[str, Decimal] = {}
         # Fills booked while a day's stored value was unknown (see _apply_to_ledger).
         self._pending_fills: dict[str, Decimal] = {}
+        # Days whose merged held fills have no confirmed write yet; retried on refresh.
+        self._unpersisted_days: set[str] = set()
         self._store_reachable = False
         self._store_health_task: asyncio.Task[None] | None = None
         self._entry_persist_failures_consecutive = 0
@@ -1316,13 +1318,26 @@ class PositionManager:
         return pending
 
     async def _persist_merged(self, day: str, pending: Decimal) -> None:
-        """Persist the day's total when held fills were merged into it."""
-        if pending == 0:
+        """Persist the day's total after held fills were merged into it.
+
+        The day stays marked until the write is confirmed (ok), so the next
+        refresh retries it after an exception or an ok=false result.
+        """
+        if pending != 0:
+            self._unpersisted_days.add(day)
+        if day not in self._unpersisted_days:
             return
         try:
-            await position_client.update_daily_pnl(day, float(self._fill_ledger[day]))
+            result = await position_client.update_daily_pnl(
+                day, float(self._fill_ledger[day])
+            )
         except Exception as exc:
             logger.error("Failed to persist merged ledger for %s: %s", day, exc)
+            return
+        if getattr(result, "ok", True) is False:
+            logger.error("Merged ledger write for %s not confirmed; will retry", day)
+            return
+        self._unpersisted_days.discard(day)
 
     async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
         """Add a fill to the day's ledger, seeding it from the store first.
@@ -2323,6 +2338,8 @@ class PositionManager:
         is lost on restart if none arrives.
         """
         today = datetime.now(UTC).date().isoformat()
+        for day in sorted(self._unpersisted_days):
+            await self._persist_merged(day, Decimal("0"))
         for day in [d for d in self._pending_fills if d != today]:
             if day in self._fill_ledger:
                 continue

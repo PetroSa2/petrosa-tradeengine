@@ -86,3 +86,25 @@ async def test_refresh_catches_up_held_closing_day_without_later_fill(pm):
 
     assert (yesterday.isoformat(), -57.0) in [c.args for c in update.await_args_list]
     assert yesterday.isoformat() not in pm._pending_fills
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_write", ["raises", "not_ok"])
+async def test_failed_catch_up_write_is_retried_next_refresh(pm, first_write):
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    pm._daily_pnl_date = datetime.now(UTC).date()
+    pm._pending_fills[yesterday] = Decimal("-7")
+    bad = RuntimeError("down") if first_write == "raises" else MagicMock(ok=False)
+    update = AsyncMock(side_effect=[bad, MagicMock(ok=True), MagicMock(ok=True)])
+    get = AsyncMock(side_effect=lambda day: -50.0 if day == yesterday else 0.0)
+    with (
+        patch("tradeengine.position_manager.position_client.get_daily_pnl", get),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", update),
+    ):
+        await pm._refresh_daily_pnl_from_store()
+        assert yesterday in pm._unpersisted_days
+        await pm._refresh_daily_pnl_from_store()
+
+    assert yesterday not in pm._unpersisted_days
+    written = [c.args for c in update.await_args_list if c.args[0] == yesterday]
+    assert written == [(yesterday, -57.0), (yesterday, -57.0)]

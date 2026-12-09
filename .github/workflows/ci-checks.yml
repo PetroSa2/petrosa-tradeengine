@@ -66,6 +66,7 @@ jobs:
       # (petrosa-socket-client#136 / PR #140), pin the canonical Golden
       # Standard floor of 40 explicitly instead of a narrower ratchet.
       coverage-threshold: '40'
+      mypy-ratchet: true
       pytest-extra-args: >-  # yamllint disable-line rule:line-length
         --ignore=tests/test_api.py
         --ignore=tests/test_api_config_routes_comprehensive.py

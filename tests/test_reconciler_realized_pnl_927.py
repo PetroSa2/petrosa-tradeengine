@@ -291,7 +291,14 @@ def _closed_row(pid: str, qty: float, **extra) -> dict:
 def test_backfill_dry_run_matches_and_is_idempotent(tmp_path, capsys) -> None:
     rows = [
         _closed_row("a", 1.0),
-        _closed_row("z", 1.0, exit_price=5, pnl_unknown=False, pnl=1.0),
+        _closed_row(
+            "z",
+            1.0,
+            exit_price=5,
+            pnl_unknown=False,
+            pnl=1.0,
+            exit_time=ENTRY + timedelta(minutes=10),
+        ),
     ]
     trades = [_fill("1", "110", "7.25")]
     manifest = plan_backfill(rows, trades)
@@ -375,3 +382,43 @@ async def test_reconciler_passes_prior_partial_close_to_the_shared_split() -> No
     closes = [c.kwargs for c in pm.record_position_close.await_args_list]
     assert closes and all(c["pnl_unknown"] is True for c in closes)
     assert all(c["realized_pnl"] is None for c in closes)
+
+
+def _stamped(pid: str, stamp: int, qty: float = 0.05) -> dict:
+    return _closed_row(pid, qty, exit_order_id=f"reconcile-BTCUSDT-LONG-{pid}-{stamp}")
+
+
+def test_backfill_pools_only_rows_of_one_proven_close_event() -> None:
+    trades = [_fill("0.10", "100.5", "0.05")]
+    same = plan_backfill([_stamped("a", 111), _stamped("b", 111)], trades)
+    assert [m["status"] for m in same] == ["matched", "matched"]
+    assert sum(m["patch"]["pnl"] for m in same) == pytest.approx(0.05)
+    # two independent closes inside one minute: never pooled on timing alone
+    apart = plan_backfill([_stamped("a", 111), _stamped("b", 112)], trades)
+    assert [m["status"] for m in apart] == ["skipped", "skipped"]
+    assert {m["reason"] for m in apart} == {"symbol_side_shared"}
+
+
+def test_backfill_unstamped_rows_are_never_pooled() -> None:
+    manifest = plan_backfill(
+        [_closed_row("a", 0.05), _closed_row("b", 0.05)],
+        [_fill("0.10", "100.5", "0.05")],
+    )
+    assert all(m["status"] == "skipped" for m in manifest)
+
+
+def test_backfill_daily_total_needs_every_symbol(tmp_path, capsys) -> None:
+    rows = tmp_path / "rows.json"
+    trades = tmp_path / "trades.json"
+    daily = tmp_path / "daily.json"
+    rows.write_text(json.dumps([_closed_row("a", 1.0)], default=str))
+    trades.write_text(json.dumps([_fill("1", "110", "7.25")]))
+    other = {**_fill("1", "5", "-2"), "symbol": "ETHUSDT"}
+    base = ["--date", "2026-12-09", "--rows", str(rows), "--trades", str(trades)]
+    assert main(base) == 0
+    assert '"daily_pnl_after": null' in capsys.readouterr().out
+    daily.write_text(json.dumps([other]))  # row symbol BTCUSDT absent
+    assert main([*base, "--daily-trades", str(daily)]) == 2
+    daily.write_text(json.dumps([_fill("1", "110", "7.25"), other]))
+    assert main([*base, "--daily-trades", str(daily)]) == 0
+    assert '"daily_pnl_after": 5.23' in capsys.readouterr().out

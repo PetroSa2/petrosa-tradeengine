@@ -1,0 +1,71 @@
+"""Typed client for data-manager's pending-entries API (tradeengine#915).
+
+A pending entry is an entry order whose protective stop-loss/take-profit legs are not placed yet. It is kept in
+data-manager, keyed by the entry's client order id, so a restart cannot lose the legs it owes.
+"""
+
+import logging
+from typing import Any
+
+from tradeengine.services.data_manager_client import APIError, DataManagerClient
+
+logger = logging.getLogger(__name__)
+BASE_PATH = "/api/v1/trading/pending-entries"
+OPEN_STATUSES = ("submitting", "pending", "placing")
+
+
+class PendingEntryConflict(Exception):
+    """The expected status (or version) no longer matches: someone else moved the entry."""
+
+
+class PendingEntryClient:
+    def __init__(self) -> None:
+        self.data_manager_client = DataManagerClient()
+
+    async def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        return await self.data_manager_client._client.request(method, path, **kwargs)
+
+    async def create(
+        self, client_order_id: str, status: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Idempotent create. Raises when data-manager is unreachable, so the caller does not submit."""
+        response = await self._request(
+            "PUT",
+            f"{BASE_PATH}/{client_order_id}",
+            json={"status": status, "data": data},
+        )
+        return dict(response["entry"])
+
+    async def transition(
+        self,
+        client_order_id: str,
+        expected_status: str,
+        status: str,
+        fields: dict[str, Any] | None = None,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "expected_status": expected_status,
+            "status": status,
+            "fields": fields or {},
+        }
+        if expected_version is not None:
+            body["expected_version"] = expected_version
+        try:
+            response = await self._request(
+                "PATCH", f"{BASE_PATH}/{client_order_id}", json=body
+            )
+        except APIError as exc:
+            if exc.status_code == 409:
+                raise PendingEntryConflict(str(exc)) from exc
+            raise
+        return dict(response["entry"])
+
+    async def list_open(self) -> list[dict[str, Any]]:
+        response = await self._request(
+            "GET", BASE_PATH, params={"status": "open", "limit": 1000}
+        )
+        return [dict(entry) for entry in response.get("entries", [])]
+
+
+pending_entry_store = PendingEntryClient()

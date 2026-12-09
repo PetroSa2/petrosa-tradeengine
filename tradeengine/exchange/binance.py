@@ -552,6 +552,7 @@ class BinanceFuturesExchange:
                 trigger_price=trigger_price,
             )
 
+        self._stamp_client_algo_id(params, order)
         result = await self._execute_with_retry(self._call_algo_order_api, **params)
         if not isinstance(result, dict):
             raise RuntimeError(
@@ -608,6 +609,7 @@ class BinanceFuturesExchange:
                 limit_price=order.target_price,
             )
 
+        self._stamp_client_algo_id(params, order)
         result = await self._execute_with_retry(self._call_algo_order_api, **params)
         if not isinstance(result, dict):
             raise RuntimeError(
@@ -652,6 +654,7 @@ class BinanceFuturesExchange:
                 trigger_price=order.take_profit,
             )
 
+        self._stamp_client_algo_id(params, order)
         result = await self._execute_with_retry(self._call_algo_order_api, **params)
         if not isinstance(result, dict):
             raise RuntimeError(
@@ -710,12 +713,20 @@ class BinanceFuturesExchange:
                 limit_price=order.target_price,
             )
 
+        self._stamp_client_algo_id(params, order)
         result = await self._execute_with_retry(self._call_algo_order_api, **params)
         if not isinstance(result, dict):
             raise RuntimeError(
                 "Binance Futures API did not return a dict for take profit limit order"
             )
         return result
+
+    @staticmethod
+    def _stamp_client_algo_id(params: dict[str, Any], order: TradeOrder) -> None:
+        """tradeengine#915: a leg that carries a stable client id is idempotent: Binance refuses a second open
+        algo order with the same id, so a retry or a recovery after a crash cannot place a second pair."""
+        if order.client_order_id:
+            params["clientAlgoId"] = order.client_order_id
 
     def _call_algo_order_api(self, **p: Any) -> dict[str, Any]:
         """Call the Binance Algo Order API endpoint.
@@ -2565,6 +2576,40 @@ class BinanceFuturesExchange:
         except Exception as e:
             logger.error(f"Failed to get order status for {order_id}: {e}")
             raise
+
+    async def get_order_by_client_id(
+        self, symbol: str, client_order_id: str
+    ) -> dict[str, Any] | None:
+        """Look an order up by the client id it was submitted with (tradeengine#915).
+
+        Returns ``None`` only when the exchange answers -2013 (no such order); any other failure raises, so
+        a caller never mistakes an outage for "never submitted".
+        """
+        if not self.initialized:
+            await self.initialize()
+        if self.client is None:
+            raise RuntimeError("Binance Futures client not initialized")
+        try:
+            order = await asyncio.to_thread(
+                self.client.futures_get_order,
+                symbol=symbol,
+                origClientOrderId=client_order_id,
+            )
+        except BinanceAPIException as exc:
+            if exc.code == -2013:
+                return None
+            raise
+        return {
+            "order_id": order.get("orderId"),
+            "status": order.get("status"),
+            "side": order.get("side"),
+            "type": order.get("type"),
+            "quantity": order.get("origQty"),
+            "price": order.get("price"),
+            "executed_qty": order.get("executedQty", 0),
+            "cummulative_quote_qty": order.get("cummulativeQuoteQty", 0),
+            "update_time": order.get("updateTime"),
+        }
 
     async def get_position_info(self) -> list[dict[str, Any]]:
         """Get position information"""

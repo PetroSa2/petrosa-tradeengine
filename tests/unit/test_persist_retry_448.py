@@ -10,7 +10,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
@@ -524,6 +524,54 @@ class TestRegisterDefaultHandlers:
         mock_client.update_position.assert_awaited_once_with(
             "strategy-pos-42", {"status": "closed"}
         )
+
+    @pytest.mark.asyncio
+    async def test_strategy_and_contribution_retries_use_dedicated_client_921(
+        self,
+    ):
+        """Production passes the trading-store client, which has none of the
+        strategy/contribution methods; those retries must go to the dedicated
+        shared.mysql_client.position_client instead."""
+        from shared.mysql_client import DataManagerPositionClient
+        from shared.trading_store_client import TradingStoreClient
+
+        q = PersistRetryQueue()
+        store = create_autospec(TradingStoreClient, instance=True)
+        strategy = create_autospec(DataManagerPositionClient, instance=True)
+        for name in (
+            "create_strategy_position",
+            "create_position_contribution",
+            "update_strategy_position",
+            "update_position_contribution",
+        ):
+            getattr(strategy, name).return_value = PersistResult(ok=True)
+            assert not hasattr(TradingStoreClient, name)
+        with patch("shared.mysql_client.position_client", strategy):
+            register_default_handlers(q, store)
+
+        def pw(op: str) -> PendingWrite:
+            return PendingWrite(
+                operation=op,
+                data={"status": "closed", "_retry_position_id": "sp-1"},
+                symbol="BTCUSDT",
+                position_id="sp-1",
+            )
+
+        assert await q._try_one(pw("update_position_contribution")) is True
+        strategy.update_position_contribution.assert_awaited_once_with(
+            "sp-1", {"status": "closed"}
+        )
+        assert await q._try_one(pw("update_strategy_position")) is True
+        strategy.update_strategy_position.assert_awaited_once_with(
+            "sp-1", {"status": "closed"}
+        )
+        assert await q._try_one(pw("create_strategy_position")) is True
+        strategy.create_strategy_position.assert_awaited_once_with({"status": "closed"})
+        assert await q._try_one(pw("create_position_contribution")) is True
+        strategy.create_position_contribution.assert_awaited_once_with(
+            {"status": "closed"}
+        )
+        store.update_position.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_position_risk_orders_retry_extracts_position_id(self):

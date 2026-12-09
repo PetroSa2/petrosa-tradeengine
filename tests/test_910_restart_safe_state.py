@@ -207,3 +207,26 @@ async def test_late_fill_during_failing_rollover_write_is_kept(pm):
     assert pm._fill_ledger[day] == Decimal("-51")
     assert (day, -51.0) in calls
     assert day not in pm._unpersisted_days
+
+
+@pytest.mark.asyncio
+async def test_fill_during_successful_merged_write_is_persisted_later(pm):
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    pm._daily_pnl_date = datetime.now(UTC).date()
+    pm._fill_ledger[yesterday] = Decimal("-50")
+    pm._unpersisted_days.add(yesterday)
+    calls = []
+
+    async def update(d, value):
+        calls.append((d, value))
+        if len(calls) == 1:
+            pm._fill_ledger[yesterday] += Decimal("-1")
+        return MagicMock(ok=True)
+
+    with patch("tradeengine.position_manager.position_client.update_daily_pnl", update):
+        await pm._persist_merged(yesterday, Decimal("0"))
+        assert yesterday in pm._unpersisted_days
+        await pm._persist_merged(yesterday, Decimal("0"))
+
+    assert calls == [(yesterday, -50.0), (yesterday, -51.0)]
+    assert yesterday not in pm._unpersisted_days

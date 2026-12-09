@@ -1323,17 +1323,18 @@ class PositionManager:
             self._unpersisted_days.add(day)
         if day not in self._unpersisted_days:
             return
+        snapshot = self._fill_ledger[day]
         try:
-            result = await position_client.update_daily_pnl(
-                day, float(self._fill_ledger[day])
-            )
+            result = await position_client.update_daily_pnl(day, float(snapshot))
         except Exception as exc:
             logger.error("Failed to persist merged ledger for %s: %s", day, exc)
             return
         if getattr(result, "ok", True) is False:
             logger.error("Merged ledger write for %s not confirmed; will retry", day)
             return
-        self._unpersisted_days.discard(day)
+        # A fill booked during the write is not in the stored value: stay marked.
+        if self._fill_ledger[day] == snapshot:
+            self._unpersisted_days.discard(day)
 
     async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
         """Add a fill to the day's ledger, seeding it from the store first.

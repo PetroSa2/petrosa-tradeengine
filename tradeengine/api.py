@@ -1860,6 +1860,14 @@ async def rebase_strategy_positions(
         )
         return bool(result.ok)
 
+    async def update_contribution(
+        strategy_position_id: str, update: dict[str, Any]
+    ) -> bool:
+        result = await strategy_store.update_position_contribution(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
     return await run_rebase(
         rows=rows,
         exchange_quantities=exchange_quantities,
@@ -1869,6 +1877,8 @@ async def rebase_strategy_positions(
         run_id=run_id or f"rebase-{datetime.now(UTC):%Y%m%dT%H%M%SZ}",
         dry_run=dry_run,
         max_closures=max_closures,
+        list_contributions=strategy_store.list_position_contributions,
+        update_contribution=update_contribution,
     )
 
 
@@ -1905,6 +1915,36 @@ async def repair_strategy_positions_rebase_pnl(
     )
 
 
+@app.post("/admin/strategy-positions/rebase/repair-contributions")
+async def repair_strategy_positions_rebase_contributions(
+    run_id: str = Query(..., min_length=1),
+    dry_run: bool = Query(True, description="Plan only (default); false writes"),
+) -> dict[str, Any]:
+    """#924: close the active contributions of rows a re-base run closed, when the run's own write missed them."""
+    from shared.mysql_client import position_client as strategy_store
+    from tradeengine.strategy_position_rebase import run_contribution_repair
+
+    rows = await strategy_store.list_strategy_positions(
+        {"strategy_metadata.reconcile_rebase.run_id": run_id}
+    )
+
+    async def update_contribution(
+        strategy_position_id: str, update: dict[str, Any]
+    ) -> bool:
+        result = await strategy_store.update_position_contribution(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
+    return await run_contribution_repair(
+        rows=rows,
+        list_contributions=strategy_store.list_position_contributions,
+        update_contribution=update_contribution,
+        run_id=run_id,
+        dry_run=dry_run,
+    )
+
+
 @app.post("/admin/strategy-positions/rebase/rollback")
 async def rollback_strategy_positions_rebase(
     run_id: str = Query(..., min_length=1),
@@ -1924,8 +1964,21 @@ async def rollback_strategy_positions_rebase(
         )
         return bool(result.ok)
 
+    async def update_contribution(
+        strategy_position_id: str, update: dict[str, Any]
+    ) -> bool:
+        result = await strategy_store.update_position_contribution(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
     return await run_rollback(
-        rows=rows, update_row=update_row, run_id=run_id, dry_run=dry_run
+        rows=rows,
+        update_row=update_row,
+        run_id=run_id,
+        dry_run=dry_run,
+        list_contributions=strategy_store.list_position_contributions,
+        update_contribution=update_contribution,
     )
 
 

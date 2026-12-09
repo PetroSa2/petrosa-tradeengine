@@ -242,6 +242,36 @@ def attribute_closing_fills(
     }
 
 
+def _entry_fill_quantity(
+    member: dict[str, Any], trades: list[dict[str, Any]]
+) -> Decimal | None:
+    """Quantity the exchange filled for the member's own entry order, or None if not provable.
+
+    Only the opening-side fills of that exact order id count. No order id, or no fill found, gives
+    None, so the caller keeps the recorded quantity (#927).
+    """
+    order_id = str(member.get("entry_order_id") or "")
+    side = str(member.get("side", "")).upper()
+    opening_side = "BUY" if side == "LONG" else "SELL"
+    if not order_id or side not in _CLOSING_SIDE:
+        return None
+    total = Decimal("0")
+    found = False
+    for trade in trades:
+        if not isinstance(trade, dict) or str(trade.get("orderId")) != order_id:
+            continue
+        if str(trade.get("side", "")).upper() != opening_side:
+            continue
+        if str(trade.get("positionSide") or "BOTH").upper() not in ("BOTH", side):
+            continue
+        qty = _dec(trade.get("qty"))
+        if qty is None or qty <= 0:
+            return None
+        total += qty
+        found = True
+    return total if found else None
+
+
 # Σ own-entry gross of a shared close may differ from the exchange's realizedPnl by rounding only.
 SHARED_PNL_TOLERANCE_ABS = Decimal("0.0001")
 SHARED_PNL_TOLERANCE_REL = Decimal("0.001")
@@ -310,8 +340,27 @@ def attribute_shared_closing_fills(
             "candidate_fills": summaries,
         }
 
-    group_remaining = sum((remaining_quantity(m) for m in group), Decimal("0"))
+    remaining_by_member = {
+        str(m.get("strategy_position_id")): remaining_quantity(m) for m in group
+    }
+    group_remaining = sum(remaining_by_member.values(), Decimal("0"))
     total_qty = sum((_dec(t["qty"]) or Decimal("0")) for t in candidates)
+    if total_qty != group_remaining and group_remaining > 0:
+        # The stream can book one partial fill's quantity for an order that filled in several
+        # trades (#927). A never-reduced member's own entry order, read back from the exchange's
+        # fills, proves its real quantity; the group is then re-checked against the closing fills.
+        for m in group:
+            mid = str(m.get("strategy_position_id"))
+            filled = _entry_fill_quantity(m, trades)
+            if (
+                filled is not None
+                # Explicit zero only: an unknown or non-zero exit quantity may be a partial close,
+                # whose remainder the entry fills would wrongly inflate (#927).
+                and _dec(m.get("exit_quantity")) == 0
+                and filled > remaining_by_member[mid]
+            ):
+                remaining_by_member[mid] = filled
+        group_remaining = sum(remaining_by_member.values(), Decimal("0"))
     if total_qty != group_remaining or group_remaining <= 0:
         return {
             **refused,
@@ -321,7 +370,7 @@ def attribute_shared_closing_fills(
             "candidate_fills": summaries,
         }
     entries = [_dec(m.get("entry_price")) for m in group]
-    own_remaining = remaining_quantity(position)
+    own_remaining = remaining_by_member.get(spid, remaining_quantity(position))
     if any(e is None or e <= 0 for e in entries) or own_remaining <= 0:
         return {
             **refused,
@@ -343,7 +392,7 @@ def attribute_shared_closing_fills(
     group_gross = sum(
         (
             (exit_price - (_dec(m.get("entry_price")) or Decimal("0")))
-            * remaining_quantity(m)
+            * remaining_by_member[str(m.get("strategy_position_id"))]
             * direction
             for m in group
         ),
@@ -359,7 +408,8 @@ def attribute_shared_closing_fills(
     exchange_gross = sum((v for v in exchange_values if v is not None), Decimal("0"))
     group_notional = sum(
         (
-            (_dec(m.get("entry_price")) or Decimal("0")) * remaining_quantity(m)
+            (_dec(m.get("entry_price")) or Decimal("0"))
+            * remaining_by_member[str(m.get("strategy_position_id"))]
             for m in group
         ),
         Decimal("0"),

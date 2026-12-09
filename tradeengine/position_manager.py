@@ -1556,8 +1556,14 @@ class PositionManager:
         fee_asset: str | None = None,
         closed_by_strategy_id: str | None = None,
         close_actor: str | None = None,
+        realized_pnl: Decimal | float | str | None = None,
+        closure_reason: str | None = None,
+        candidate_fills: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         """Record a full or partial exchange fill against a position row.
+
+        ``realized_pnl`` is the exchange's own gross realized P&L for this close (#927). When
+        it parses to a finite value and the P&L is known, it replaces the price recomputation.
 
         The operation is keyed by ``position_id`` and is idempotent on the
         exchange fill order id. Persistence failures remain best-effort: the
@@ -1599,16 +1605,27 @@ class PositionManager:
                 close_fill_unknown_fee_total.labels(
                     symbol=str(record.get("symbol", "unknown"))
                 ).inc()
-            pnl_unknown = pnl_unknown or exit_price_decimal is None
-            gross_pnl = (
-                None
-                if pnl_unknown
-                else (
+            exchange_gross: Decimal | None = None
+            if realized_pnl is not None:
+                try:
+                    parsed = Decimal(str(realized_pnl))
+                    exchange_gross = parsed if parsed.is_finite() else None
+                except (InvalidOperation, ValueError):
+                    exchange_gross = None
+            pnl_unknown = pnl_unknown or (
+                exit_price_decimal is None and exchange_gross is None
+            )
+            if pnl_unknown:
+                gross_pnl = None
+            elif exchange_gross is not None:
+                gross_pnl = exchange_gross
+            else:
+                assert exit_price_decimal is not None
+                gross_pnl = (
                     (exit_price_decimal - entry_price) * close_qty
                     if position_side == "LONG"
                     else (entry_price - exit_price_decimal) * close_qty
                 )
-            )
             previous_pnl = _decimal(record.get("pnl", record.get("realized_pnl", 0.0)))
             previous_commission = _decimal(record.get("final_commission", 0.0))
             cumulative_pnl = None if pnl_unknown else previous_pnl + gross_pnl
@@ -1770,6 +1787,9 @@ class PositionManager:
                     "actor": update_data["close_actor"],
                     "exit_order_id": exit_order_id,
                     "pnl_basis": "unknown" if pnl_unknown else "fifo_attributed",
+                    "pnl_from_exchange": exchange_gross is not None and not pnl_unknown,
+                    "closure_reason": closure_reason,
+                    "candidate_fills": candidate_fills or [],
                     "pnl": update_data["pnl"],
                     "fee": float(commission_decimal) if fee_known else None,
                 },
@@ -1803,6 +1823,8 @@ class PositionManager:
         exit_price: float | None,
         exit_order_id: str,
         exit_time: datetime,
+        closure_reason: str | None = None,
+        candidate_fills: list[dict[str, Any]] | None = None,
     ) -> None:
         await execution_event_publisher.publish(
             event_type="unattributed_exchange_close",
@@ -1820,6 +1842,8 @@ class PositionManager:
                 "exit_price": exit_price,
                 "exit_time": exit_time,
                 "actor": "unknown",
+                "closure_reason": closure_reason,
+                "candidate_fills": candidate_fills or [],
             },
         )
 

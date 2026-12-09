@@ -23,6 +23,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from prometheus_client import Counter, Gauge
@@ -66,6 +67,27 @@ def normalise_side(value: Any) -> str:
     """LONG or SHORT (BUY / SELL rows are the same sides)."""
     side = str(value or "").strip().upper()
     return {"BUY": "LONG", "SELL": "SHORT"}.get(side, side)
+
+
+def _valid_exchange_closure(closure: dict[str, Any]) -> tuple[Decimal, Decimal] | None:
+    """(exit_price, realized_pnl) of a trusted exchange_fills closure, else None (#927).
+
+    Trusted means: pnl_source is exchange_fills, the exit price and quantity are finite and
+    positive, and the realized P&L is finite. Anything else keeps the row's P&L unknown.
+    """
+    if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+        return None
+    try:
+        price = Decimal(str(closure["exit_price"]))
+        qty = Decimal(str(closure["exit_quantity"]))
+        pnl = Decimal(str(closure["realized_pnl"]))
+    except (KeyError, InvalidOperation, ValueError):
+        return None
+    if not (price.is_finite() and qty.is_finite() and pnl.is_finite()):
+        return None
+    if price <= 0 or qty <= 0:
+        return None
+    return price, pnl
 
 
 @dataclass
@@ -311,6 +333,7 @@ class OpenRowReconciler:
             commission: float | None = None
             fee_asset: str | None = None
             pnl_unknown = True
+            realized_pnl: Decimal | None = None
             closure = closures.get(action.position_id)
             if closure is not None:
                 strategy_position_external_close_total.labels(
@@ -318,8 +341,10 @@ class OpenRowReconciler:
                     pnl_source=str(closure.get("pnl_source")),
                     reason=str(closure.get("reason") or "-"),
                 ).inc()
-                if closure.get("pnl_source") == PNL_SOURCE_EXCHANGE_FILLS:
-                    exit_price = float(closure["exit_price"])
+                valid = _valid_exchange_closure(closure)
+                if valid is not None:
+                    exit_price = float(valid[0])
+                    realized_pnl = valid[1]
                     order_ids = closure.get("exit_order_ids") or []
                     if order_ids:
                         exit_order_id = str(order_ids[-1])
@@ -341,6 +366,8 @@ class OpenRowReconciler:
                         commission = float(by_asset["USDT"])
                     elif by_asset:
                         fee_asset = ",".join(sorted(by_asset))
+                    # Cleared only for a valid exchange closure (#927); the exchange's own
+                    # realizedPnl is booked, never a price recomputation.
                     pnl_unknown = False
             try:
                 if actor == "reconciler":
@@ -370,6 +397,9 @@ class OpenRowReconciler:
                     trade_id=trade_id,
                     fee_asset=fee_asset,
                     close_actor=actor,
+                    realized_pnl=realized_pnl,
+                    closure_reason=(closure or {}).get("reason"),
+                    candidate_fills=(closure or {}).get("candidate_fills"),
                 )
                 if result is None:
                     ok = False
@@ -391,6 +421,8 @@ class OpenRowReconciler:
                             exit_price=exit_price,
                             exit_order_id=result.get("exit_order_id") or exit_order_id,
                             exit_time=datetime.now(UTC),
+                            closure_reason=(closure or {}).get("reason"),
+                            candidate_fills=(closure or {}).get("candidate_fills"),
                         )
                         if inspect.isawaitable(published):
                             await published
@@ -432,14 +464,29 @@ class OpenRowReconciler:
         rows: list[dict[str, Any]] = []
         for action in plan.actions:
             record = records.get(action.position_id) or {}
+            raw_original = record.get("entry_quantity")
+            try:
+                original_quantity = (
+                    float(raw_original) if raw_original is not None else None
+                )
+            except (TypeError, ValueError):
+                original_quantity = None
             rows.append(
                 {
                     "strategy_position_id": action.position_id,
                     "symbol": plan.symbol,
                     "side": plan.side,
                     "entry_time": record.get("entry_time"),
-                    "entry_quantity": action.quantity,
-                    "exit_quantity": 0,
+                    "entry_quantity": original_quantity
+                    if original_quantity is not None
+                    else action.quantity,
+                    # What an earlier partial close already took off; None when the row's
+                    # original quantity is unknown, so nothing can be proven from entry fills.
+                    "exit_quantity": round(
+                        max(original_quantity - action.quantity, 0), 12
+                    )
+                    if original_quantity is not None
+                    else None,
                     # The same lookup record_position_close books from (key presence), so
                     # the price the split is checked on is the price it is booked from.
                     "entry_price": record.get("entry_price", record.get("avg_price")),

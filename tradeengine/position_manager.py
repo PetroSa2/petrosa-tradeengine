@@ -2316,6 +2316,24 @@ class PositionManager:
 
         return True
 
+    async def _catch_up_held_days(self) -> None:
+        """Merge and persist fills held for past days once the store answers.
+
+        Without this a held closing day waits for a later same-day fill and
+        is lost on restart if none arrives.
+        """
+        today = datetime.now(UTC).date().isoformat()
+        for day in [d for d in self._pending_fills if d != today]:
+            if day in self._fill_ledger:
+                continue
+            try:
+                stored = await position_client.get_daily_pnl(day)
+            except Exception as exc:
+                logger.error("Catch-up read of daily P&L for %s failed: %s", day, exc)
+                continue
+            if stored is not None:
+                await self._persist_merged(day, self._seed_ledger(day, stored))
+
     async def _refresh_daily_pnl_from_store(self) -> None:
         """Refresh daily P&L from the MongoDB-backed trading store.
 
@@ -2324,6 +2342,7 @@ class PositionManager:
         try:
             if await self._roll_daily_pnl_if_new_day():
                 return
+            await self._catch_up_held_days()
             today = datetime.now(UTC).date().isoformat()
             daily_pnl = await position_client.get_daily_pnl(today)
             if daily_pnl is not None:

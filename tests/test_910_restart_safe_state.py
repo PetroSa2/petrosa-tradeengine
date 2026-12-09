@@ -66,3 +66,23 @@ async def test_held_fill_for_previous_day_applies_after_late_seed(pm):
         await pm._apply_to_ledger(yesterday.isoformat(), Decimal("-1"))
 
     assert pm._fill_ledger[yesterday.isoformat()] == Decimal("-58")
+
+
+@pytest.mark.asyncio
+async def test_refresh_catches_up_held_closing_day_without_later_fill(pm):
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    today = datetime.now(UTC).date()
+    pm._daily_pnl_date = today
+    pm._pending_fills[yesterday.isoformat()] = Decimal("-7")
+    update = AsyncMock()
+    get = AsyncMock(
+        side_effect=lambda day: -50.0 if day == yesterday.isoformat() else 0.0
+    )
+    with (
+        patch("tradeengine.position_manager.position_client.get_daily_pnl", get),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", update),
+    ):
+        await pm._refresh_daily_pnl_from_store()
+
+    assert (yesterday.isoformat(), -57.0) in [c.args for c in update.await_args_list]
+    assert yesterday.isoformat() not in pm._pending_fills

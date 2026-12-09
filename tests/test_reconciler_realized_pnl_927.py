@@ -11,7 +11,6 @@ import pytest
 
 from scripts.backfill_external_close_pnl import (
     MARKER,
-    day_total,
     main,
     plan_backfill,
 )
@@ -334,7 +333,6 @@ def test_backfill_cli_dry_run_writes_nothing_and_apply_needs_approval(
         run.assert_not_called()
     out = capsys.readouterr().out
     assert '"mode": "dry-run"' in out
-    assert day_total([_fill("1", "110", "7.25")], "2026-12-09") == Decimal("7.24")
 
 
 def test_partially_closed_member_is_never_inflated_to_its_entry_fill() -> None:
@@ -407,21 +405,26 @@ def test_backfill_unstamped_rows_are_never_pooled() -> None:
     assert all(m["status"] == "skipped" for m in manifest)
 
 
-def test_backfill_daily_total_needs_every_symbol(tmp_path, capsys) -> None:
+def test_backfill_never_writes_the_global_daily_pnl(tmp_path, capsys) -> None:
     rows = tmp_path / "rows.json"
     trades = tmp_path / "trades.json"
-    daily = tmp_path / "daily.json"
     rows.write_text(json.dumps([_closed_row("a", 1.0)], default=str))
     trades.write_text(json.dumps([_fill("1", "110", "7.25")]))
-    other = {**_fill("1", "5", "-2"), "symbol": "ETHUSDT"}
     base = ["--date", "2026-12-09", "--rows", str(rows), "--trades", str(trades)]
-    assert main(base) == 0
-    assert '"daily_pnl_after": null' in capsys.readouterr().out
-    daily.write_text(json.dumps([other]))  # row symbol BTCUSDT absent
-    assert main([*base, "--daily-trades", str(daily)]) == 2
-    daily.write_text(json.dumps([_fill("1", "110", "7.25"), other]))
-    assert main([*base, "--daily-trades", str(daily)]) == 0
-    assert '"daily_pnl_after": 5.23' in capsys.readouterr().out
+    fake_store = MagicMock()
+    fake_store.connect = AsyncMock()
+    fake_store.disconnect = AsyncMock()
+    fake_store.update_position = AsyncMock(return_value=MagicMock(ok=True))
+    fake_store.update_daily_pnl = AsyncMock()
+    with patch(
+        "shared.trading_store_client.TradingStoreClient", return_value=fake_store
+    ):
+        assert main([*base, "--apply", "--owner-approved"]) == 0
+    fake_store.update_position.assert_awaited_once()
+    fake_store.update_daily_pnl.assert_not_awaited()
+    assert "daily_pnl" in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        main([*base, "--daily-trades", "x.json"])
 
 
 def test_backfill_refuses_a_group_with_earlier_partial_exits() -> None:

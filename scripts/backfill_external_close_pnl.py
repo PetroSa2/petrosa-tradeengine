@@ -2,8 +2,8 @@
 """One-shot backfill of exchange P&L for rows the reconciler closed without a price (#927).
 
 Input is two JSON files exported beforehand from read-only GETs: the closed position rows
-(``--rows``) and the symbols' Binance userTrades since the earliest entry (``--trades``). The global daily P&L is touched only when ``--daily-trades`` (every symbol's trades for the day) is given. The
-script itself never calls the exchange or data-manager in a dry run.
+(``--rows``) and the symbols' Binance userTrades since the earliest entry (``--trades``). This script never writes the global daily P&L: a total needs a proven
+complete account-wide trade set, which is a separate step. The script itself never calls the exchange or data-manager in a dry run.
 
 Dry run (the default) prints a manifest and the before/after totals and writes nothing.
 ``--apply`` writes through the trading store, and only together with
@@ -217,21 +217,6 @@ def plan_backfill(
     return manifest
 
 
-def day_total(trades: list[dict[str, Any]], day: str) -> Decimal:
-    """Σ realizedPnl minus USDT commission over the trades of one UTC day."""
-    total = Decimal("0")
-    for trade in trades:
-        ms = _to_ms(trade.get("time"))
-        if ms is None:
-            continue
-        if datetime.fromtimestamp(ms / 1000, tz=UTC).date().isoformat() != day:
-            continue
-        total += _dec(trade.get("realizedPnl")) or Decimal("0")
-        if str(trade.get("commissionAsset") or "USDT") == "USDT":
-            total -= _dec(trade.get("commission")) or Decimal("0")
-    return total
-
-
 def summarize(manifest: list[dict[str, Any]]) -> dict[str, Any]:
     matched = [m for m in manifest if m["status"] == "matched"]
     return {
@@ -243,9 +228,7 @@ def summarize(manifest: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def apply_manifest(
-    manifest: list[dict[str, Any]], day: str, daily_value: float | None
-) -> None:
+async def apply_manifest(manifest: list[dict[str, Any]]) -> None:
     from shared.trading_store_client import TradingStoreClient
 
     store = TradingStoreClient()
@@ -257,8 +240,6 @@ async def apply_manifest(
             result = await store.update_position(entry["position_id"], entry["patch"])
             if getattr(result, "ok", True) is False:
                 raise RuntimeError(f"patch failed for {entry['position_id']}")
-        if daily_value is not None:
-            await store.update_daily_pnl(day, daily_value)
     finally:
         await store.disconnect()
 
@@ -268,11 +249,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--date", required=True, help="UTC day, YYYY-MM-DD")
     parser.add_argument("--rows", required=True, help="JSON list of closed rows")
     parser.add_argument("--trades", required=True, help="JSON list of userTrades")
-    parser.add_argument(
-        "--daily-trades",
-        help="JSON list of every symbol's userTrades for the day; without it the global "
-        "daily P&L is neither computed nor written",
-    )
     parser.add_argument("--apply", action="store_true", help="write (default: dry run)")
     parser.add_argument("--owner-approved", action="store_true")
     args = parser.parse_args(argv)
@@ -282,23 +258,13 @@ def main(argv: list[str] | None = None) -> int:
     rows = json.loads(Path(args.rows).read_text())
     trades = json.loads(Path(args.trades).read_text())
     manifest = plan_backfill(rows, trades)
-    total: Decimal | None = None
-    if args.daily_trades:
-        daily = json.loads(Path(args.daily_trades).read_text())
-        missing = {str(r.get("symbol")) for r in rows} - {
-            str(t.get("symbol")) for t in daily
-        }
-        if missing:
-            print(f"daily trades lack symbols {sorted(missing)}", file=sys.stderr)
-            return 2
-        total = day_total(daily, args.date)
     print(
         json.dumps(
             {
                 "mode": "apply" if args.apply else "dry-run",
                 "date": args.date,
                 "summary": summarize(manifest),
-                "daily_pnl_after": None if total is None else float(total),
+                "daily_pnl": "not written by this script",
                 "manifest": manifest,
             },
             indent=2,
@@ -306,9 +272,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     )
     if args.apply:
-        asyncio.run(
-            apply_manifest(manifest, args.date, None if total is None else float(total))
-        )
+        asyncio.run(apply_manifest(manifest))
     return 0
 
 

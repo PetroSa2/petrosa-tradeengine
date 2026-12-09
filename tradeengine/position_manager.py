@@ -1365,10 +1365,27 @@ class PositionManager:
                     position_id, update_data
                 )
                 if getattr(risk_result, "status_code", None) == 404:
-                    logger.warning(
-                        "Risk-order PATCH got 404 for position %s; row not found",
-                        position_id,
-                    )
+                    if persist_retry_queue.has_pending(position_id):
+                        # The create is still queued: queue the risk ids behind
+                        # it (FIFO) so they are not lost when the row lands.
+                        persist_retry_queue.enqueue(
+                            PendingWrite(
+                                operation="update_position",
+                                data={**update_data, "_retry_position_id": position_id},
+                                symbol="",
+                                position_id=position_id,
+                                last_error="risk-order PATCH 404 before create",
+                            )
+                        )
+                        logger.warning(
+                            "Risk-order PATCH got 404 for position %s; queued behind pending create",
+                            position_id,
+                        )
+                    else:
+                        logger.warning(
+                            "Risk-order PATCH got 404 for position %s; row not found",
+                            position_id,
+                        )
                     return
                 logger.info(
                     f"Updated position {position_id} risk orders via Data Manager: {update_data}"

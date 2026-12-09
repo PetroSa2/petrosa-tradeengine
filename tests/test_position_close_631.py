@@ -293,3 +293,44 @@ async def test_close_404_still_queues_when_create_is_pending():
     first = queue._queue.get_nowait()
     second = queue._queue.get_nowait()
     assert (first.operation, second.operation) == ("upsert_position", "update_position")
+
+
+@pytest.mark.asyncio
+async def test_risk_order_404_queues_behind_pending_create():
+    from shared.retry import PersistResult
+    from tradeengine.services.persist_retry_queue import (
+        PendingWrite,
+        PersistRetryQueue,
+    )
+
+    manager = _manager()
+    queue = PersistRetryQueue()
+    queue.enqueue(
+        PendingWrite(
+            operation="upsert_position",
+            data={"position_id": "P"},
+            symbol="BTCUSDT",
+            position_id="P",
+        )
+    )
+    with (
+        patch("tradeengine.position_manager.persist_retry_queue", queue),
+        patch(
+            "shared.mysql_client.position_client.update_position_risk_orders",
+            new_callable=AsyncMock,
+            return_value=PersistResult(ok=False, status_code=404),
+        ),
+    ):
+        await manager.update_position_risk_orders(
+            "P", stop_loss_order_id="sl", take_profit_order_id="tp"
+        )
+        # nothing pending: dropped, not queued
+        await manager.update_position_risk_orders("Q", stop_loss_order_id="x")
+
+    first = queue._queue.get_nowait()
+    second = queue._queue.get_nowait()
+    assert queue._queue.empty()
+    assert (first.operation, second.operation) == ("upsert_position", "update_position")
+    assert second.data["stop_loss_order_id"] == "sl"
+    assert second.data["take_profit_order_id"] == "tp"
+    assert second.data["_retry_position_id"] == "P"

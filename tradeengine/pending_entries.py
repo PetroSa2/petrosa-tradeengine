@@ -189,6 +189,47 @@ async def mark_dropped(order: Any, reason: str) -> None:
     )
 
 
+async def read_position_qty(exchange: Any, order: Any, symbol: str) -> float | None:
+    """|positionAmt| on the order's side from the exchange; None when it cannot be read (never read as zero)."""
+    try:
+        raw = await exchange.get_position_info()
+    except Exception:
+        return None
+    side = _side_of(order)
+    total = 0.0
+    for pos in raw or []:
+        if pos.get("symbol") != symbol:
+            continue
+        amt = _number(pos.get("positionAmt"))
+        pos_side = str(pos.get("positionSide", "BOTH")).upper()
+        if pos_side == "BOTH":
+            pos_side = "LONG" if amt > 0 else "SHORT"
+        if pos_side == side:
+            total += abs(amt)
+    return total
+
+
+async def settle_after_rollback(order: Any, exchange: Any, close_status: Any) -> None:
+    """After a rollback close: drop the entry only for a confirmed FULL terminal close AND an authoritative flat
+    position read. An accepted (NEW) or partial close, a position still standing, or an unreadable position keeps
+    the row open as needs_protection."""
+    if not is_tracked(order):
+        return
+    status = str(close_status or "").upper()
+    if status != "FILLED":
+        await mark_needs_protection(
+            order, f"rollback_close_{status.lower() or 'unknown'}"
+        )
+        return
+    qty = await read_position_qty(exchange, order, order.symbol)
+    if qty is None:
+        await mark_needs_protection(order, "rollback_position_unreadable")
+    elif qty > 0:
+        await mark_needs_protection(order, "rollback_position_not_flat")
+    else:
+        await mark_dropped(order, "atomic_rollback_oco_failure")
+
+
 async def mark_needs_protection(order: Any, reason: str) -> None:
     """A rollback could not confirm the position flat: keep the entry open (recovery re-checks the exchange)."""
     if not is_tracked(order):
@@ -431,25 +472,10 @@ class PendingEntryProcessor:
     # -- unprotected entries ---------------------------------------------------------------------------------
     async def _position_qty(self, order: Any, symbol: str) -> float | None:
         """|positionAmt| on the entry's side; None when the exchange cannot be read (never read as zero)."""
-        try:
-            raw = await self.m.exchange.get_position_info()
-        except Exception as exc:
-            self.log.warning(
-                "pending entries: position read failed for %s: %s", symbol, exc
-            )
-            return None
-        side = _side_of(order)
-        total = 0.0
-        for pos in raw or []:
-            if pos.get("symbol") != symbol:
-                continue
-            amt = _number(pos.get("positionAmt"))
-            pos_side = str(pos.get("positionSide", "BOTH")).upper()
-            if pos_side == "BOTH":
-                pos_side = "LONG" if amt > 0 else "SHORT"
-            if pos_side == side:
-                total += abs(amt)
-        return total
+        qty = await read_position_qty(self.m.exchange, order, symbol)
+        if qty is None:
+            self.log.warning("pending entries: position read failed for %s", symbol)
+        return qty
 
     async def _hold(
         self, key: str, info: dict[str, Any], expected: str, reason: str

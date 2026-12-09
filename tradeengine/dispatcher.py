@@ -5142,9 +5142,14 @@ class Dispatcher:
                                 if rollback_position_id
                                 else "rolled_back_partial"
                             )
-                            # Confirmed closed: the entry no longer owes legs.
-                            await pending_entries_module.mark_dropped(
-                                order, "atomic_rollback_oco_failure"
+                            # #915: an accepted (NEW) or partial close does not prove the side is flat. The entry is
+                            # dropped only after a FILLED close and a flat position read, else it stays open.
+                            await pending_entries_module.settle_after_rollback(
+                                order,
+                                self.exchange,
+                                (rollback_result.get("close_result") or {}).get(
+                                    "status"
+                                ),
                             )
 
                         except Exception as rollback_error:

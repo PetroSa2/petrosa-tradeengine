@@ -441,13 +441,24 @@ from unittest.mock import MagicMock, patch  # noqa: E402
 from tradeengine.dispatcher import Dispatcher  # noqa: E402
 
 
-async def _run_entry(order, execute_order, place_legs=None, close_result=None):
+async def _run_entry(
+    order, execute_order, place_legs=None, close_result=None, positions=()
+):
     dispatcher = Dispatcher(exchange=AsyncMock())
     dispatcher.logger = MagicMock()
     dispatcher._place_risk_management_orders = place_legs or AsyncMock()
     dispatcher.close_position_with_cleanup = AsyncMock(
-        return_value=close_result or {"status": "success", "position_closed": True}
+        return_value=close_result
+        or {
+            "status": "success",
+            "position_closed": True,
+            "close_result": {"status": "FILLED"},
+        }
     )
+    if isinstance(positions, Exception):
+        dispatcher.exchange.get_position_info = AsyncMock(side_effect=positions)
+    else:
+        dispatcher.exchange.get_position_info = AsyncMock(return_value=list(positions))
     with (
         patch.object(
             dispatcher.position_manager,
@@ -511,6 +522,38 @@ async def test_failed_legs_roll_back_and_drop_the_record(pending_entry_store):
     send = AsyncMock(return_value={"status": "filled", "order_id": "42", "amount": 1.5})
     await _run_entry(order, send, place_legs=AsyncMock(side_effect=RuntimeError("oco")))
     assert pending_entry_store.rows[order.client_order_id]["status"] == "dropped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("close_status", "positions", "reason"),
+    [
+        ("NEW", [], "rollback_close_new"),
+        ("PARTIALLY_FILLED", [], "rollback_close_partially_filled"),
+        (None, [], "rollback_close_unknown"),
+        ("FILLED", OSError("down"), "rollback_position_unreadable"),
+        ("FILLED", LONG_POSITION, "rollback_position_not_flat"),
+    ],
+)
+async def test_an_accepted_or_partial_close_never_drops_the_entry(
+    pending_entry_store, close_status, positions, reason
+):
+    order = _live_order()
+    send = AsyncMock(return_value={"status": "filled", "order_id": "42", "amount": 1.5})
+    await _run_entry(
+        order,
+        send,
+        place_legs=AsyncMock(side_effect=RuntimeError("oco")),
+        close_result={
+            "status": "success",
+            "position_closed": True,
+            "close_result": {"status": close_status} if close_status else None,
+        },
+        positions=positions,
+    )
+    row = pending_entry_store.rows[order.client_order_id]
+    assert row["status"] == "needs_protection"
+    assert row["data"]["reason"] == reason
 
 
 @pytest.mark.asyncio

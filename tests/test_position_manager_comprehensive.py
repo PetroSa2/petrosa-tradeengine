@@ -554,9 +554,9 @@ async def test_check_daily_loss_limits_within_limit(position_manager):
     position_manager.daily_pnl = -400.0  # -4% loss (within 5% limit)
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=-400.0,
+        return_value={"daily_pnl": -400.0},
     ):
         result = await position_manager.check_daily_loss_limits()
         assert result is True
@@ -570,9 +570,9 @@ async def test_check_daily_loss_limits_exceeded(position_manager):
     position_manager.daily_pnl = -600.0  # -6% loss (exceeds 5% limit)
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=-600.0,
+        return_value={"daily_pnl": -600.0},
     ):
         result = await position_manager.check_daily_loss_limits()
         assert result is False
@@ -592,7 +592,7 @@ async def test_check_daily_loss_limits_fails_closed_on_refresh_error(
     position_manager.daily_pnl = 0.0  # stale/initial value
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
         side_effect=Exception("Data Manager unreachable"),
     ):
@@ -612,9 +612,9 @@ async def test_check_daily_loss_limits_recovers_after_refresh_error(
     position_manager._daily_pnl_refresh_stale = True
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=-100.0,
+        return_value={"daily_pnl": -100.0},
     ):
         result = await position_manager.check_daily_loss_limits()
         assert result is True
@@ -627,7 +627,7 @@ async def test_empty_daily_pnl_refresh_stays_stale(position_manager):
     position_manager._daily_pnl_refresh_stale = False
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
         return_value=None,
     ):
@@ -655,7 +655,7 @@ async def test_missing_daily_pnl_blocks_daily_loss_check(position_manager):
     position_manager._daily_pnl_refresh_stale = False
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
         return_value=None,
     ):

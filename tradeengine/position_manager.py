@@ -415,10 +415,7 @@ class PositionManager:
                 self.daily_pnl = float(daily_pnl)
                 # Keep the day's start-of-day base across a restart, so the
                 # loss limit is not re-sampled from the post-loss balance.
-                stored_base = record.get("daily_loss_base")
-                if stored_base is not None and float(stored_base) > 0:
-                    self._daily_loss_base = float(stored_base)
-                    self._loss_base_persisted = True
+                self._restore_loss_base(record)
                 # Seed the ledger so fills booked after a restart add to the
                 # day's persisted P&L instead of replacing it.
                 await self._persist_merged(
@@ -1309,6 +1306,17 @@ class PositionManager:
             await self._write_daily_pnl(day, float(self._fill_ledger[day]))
         except Exception as exc:
             logger.error("Failed to persist fill ledger for %s: %s", day, exc)
+
+    def _restore_loss_base(self, record: dict[str, float | None]) -> None:
+        """Adopt the stored start-of-day base unless a confirmed one is held."""
+        stored_base = record.get("daily_loss_base")
+        if (
+            stored_base is not None
+            and float(stored_base) > 0
+            and not self._loss_base_persisted
+        ):
+            self._daily_loss_base = float(stored_base)
+            self._loss_base_persisted = True
 
     async def _write_daily_pnl(self, day: str, value: float) -> Any:
         """Write a day's P&L, sending today's loss base along when it is known."""
@@ -2443,10 +2451,14 @@ class PositionManager:
                 return
             await self._catch_up_held_days()
             today = datetime.now(UTC).date().isoformat()
-            daily_pnl = await position_client.get_daily_pnl(today)
-            if daily_pnl is not None:
+            record = await position_client.get_daily_pnl_record(today)
+            daily_pnl = None if record is None else record["daily_pnl"]
+            if record is not None and daily_pnl is not None:
                 self.daily_pnl = float(daily_pnl)
-                # The startup load may have failed; seed so later fills add.
+                # The startup load may have failed: restore the stored base
+                # before unblocking, so a post-loss sample does not replace it.
+                self._restore_loss_base(record)
+                # Seed so later fills add.
                 if today not in self._fill_ledger:
                     await self._persist_merged(
                         today, self._seed_ledger(today, daily_pnl)

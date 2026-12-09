@@ -110,3 +110,18 @@ async def test_client_sends_base_only_when_given_and_reads_it():
     record = await client.get_daily_pnl_record("2026-12-09")
     assert record == {"daily_pnl": -3.0, "daily_loss_base": 900.0}
     assert await client.get_daily_pnl("2026-12-09") == -3.0
+
+
+@pytest.mark.asyncio
+async def test_store_down_at_start_then_back_restores_base_over_post_loss_sample(pm):
+    with patch(f"{STORE}.get_daily_pnl_record", AsyncMock(side_effect=RuntimeError)):
+        await pm._load_daily_pnl_from_store()
+    # A risk check captured the post-loss balance while the store was down.
+    pm._daily_loss_base = 900.0
+
+    record = {"daily_pnl": -100.0, "daily_loss_base": 1000.0}
+    with _load_patch(record):
+        await pm._refresh_daily_pnl_from_store()
+
+    assert pm._daily_loss_base == 1000.0
+    assert pm._daily_pnl_refresh_stale is False

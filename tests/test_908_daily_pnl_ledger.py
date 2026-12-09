@@ -73,9 +73,9 @@ async def test_refresh_seeds_ledger_when_startup_load_failed(pm):
     assert pm._fill_ledger == {}
 
     with patch(
-        "tradeengine.position_manager.trading_store.get_daily_pnl",
+        "tradeengine.position_manager.trading_store.get_daily_pnl_record",
         new_callable=AsyncMock,
-        return_value=-50.0,
+        return_value={"daily_pnl": -50.0},
     ):
         await pm._refresh_daily_pnl_from_store()
     with patch(
@@ -170,9 +170,9 @@ async def test_fill_with_store_down_is_held_then_added_on_refresh(pm):
 
     with (
         patch(
-            "tradeengine.position_manager.trading_store.get_daily_pnl",
+            "tradeengine.position_manager.trading_store.get_daily_pnl_record",
             new_callable=AsyncMock,
-            return_value=-50.0,
+            return_value={"daily_pnl": -50.0},
         ),
         patch("tradeengine.position_manager.position_client.update_daily_pnl", persist),
     ):

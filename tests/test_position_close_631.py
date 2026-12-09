@@ -196,3 +196,141 @@ async def test_unknown_close_publishes_position_closed_without_pnl():
     assert event["client_order_id"] == "cio-position"
     assert event["extra"]["pnl_basis"] == "unknown"
     assert event["extra"]["pnl"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status_code", "queued"), [(404, 0), (500, 1), (None, 1)])
+async def test_close_patch_404_is_terminal_others_retry(status_code, queued):
+    from shared.retry import PersistResult
+
+    manager = _manager()
+    failure = PersistResult(ok=False, error="x", status_code=status_code)
+    with (
+        patch(
+            "shared.mysql_client.position_client.update_position",
+            new_callable=AsyncMock,
+            return_value=failure,
+        ),
+        patch(
+            "tradeengine.position_manager.trading_store.update_daily_pnl",
+            new_callable=AsyncMock,
+        ),
+        patch.object(manager, "_queue_close_retry") as queue,
+    ):
+        await manager.record_position_close(
+            "P", 110.0, 2.0, "exit-404", datetime.now(UTC), "take_profit"
+        )
+
+    assert queue.call_count == queued
+
+
+@pytest.mark.asyncio
+async def test_risk_order_patch_404_logs_warning(caplog):
+    from shared.retry import PersistResult
+
+    manager = _manager()
+    with patch(
+        "shared.mysql_client.position_client.update_position_risk_orders",
+        new_callable=AsyncMock,
+        return_value=PersistResult(ok=False, status_code=404),
+    ):
+        await manager.update_position_risk_orders("P", stop_loss_order_id="sl")
+
+    assert any(
+        r.levelname == "WARNING" and "404" in r.getMessage() for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+async def test_close_404_still_queues_when_create_is_pending():
+    from shared.retry import PersistResult
+    from tradeengine.services.persist_retry_queue import (
+        PendingWrite,
+        PersistRetryQueue,
+    )
+
+    manager = _manager()
+    queue = PersistRetryQueue()
+    landed: list[dict] = []
+
+    async def upsert(**data):
+        landed.append(("upsert", data))
+        return PersistResult(ok=True)
+
+    async def update(**data):
+        landed.append(("update", data))
+        return PersistResult(ok=True)
+
+    queue.register("upsert_position", upsert)
+    queue.register("update_position", update)
+    queue.enqueue(
+        PendingWrite(
+            operation="upsert_position",
+            data={"position_id": "P"},
+            symbol="BTCUSDT",
+            position_id="P",
+        )
+    )
+    failure = PersistResult(ok=False, error="x", status_code=404)
+    with (
+        patch("tradeengine.position_manager.persist_retry_queue", queue),
+        patch(
+            "shared.mysql_client.position_client.update_position",
+            new_callable=AsyncMock,
+            return_value=failure,
+        ),
+        patch(
+            "tradeengine.position_manager.trading_store.update_daily_pnl",
+            new_callable=AsyncMock,
+        ),
+    ):
+        await manager.record_position_close(
+            "P", 110.0, 2.0, "exit-p", datetime.now(UTC), "take_profit"
+        )
+
+    assert queue.has_pending("P")
+    assert not queue.has_pending("other")
+    first = queue._queue.get_nowait()
+    second = queue._queue.get_nowait()
+    assert (first.operation, second.operation) == ("upsert_position", "update_position")
+
+
+@pytest.mark.asyncio
+async def test_risk_order_404_queues_behind_pending_create():
+    from shared.retry import PersistResult
+    from tradeengine.services.persist_retry_queue import (
+        PendingWrite,
+        PersistRetryQueue,
+    )
+
+    manager = _manager()
+    queue = PersistRetryQueue()
+    queue.enqueue(
+        PendingWrite(
+            operation="upsert_position",
+            data={"position_id": "P"},
+            symbol="BTCUSDT",
+            position_id="P",
+        )
+    )
+    with (
+        patch("tradeengine.position_manager.persist_retry_queue", queue),
+        patch(
+            "shared.mysql_client.position_client.update_position_risk_orders",
+            new_callable=AsyncMock,
+            return_value=PersistResult(ok=False, status_code=404),
+        ),
+    ):
+        await manager.update_position_risk_orders(
+            "P", stop_loss_order_id="sl", take_profit_order_id="tp"
+        )
+        # nothing pending: dropped, not queued
+        await manager.update_position_risk_orders("Q", stop_loss_order_id="x")
+
+    first = queue._queue.get_nowait()
+    second = queue._queue.get_nowait()
+    assert queue._queue.empty()
+    assert (first.operation, second.operation) == ("upsert_position", "update_position")
+    assert second.data["stop_loss_order_id"] == "sl"
+    assert second.data["take_profit_order_id"] == "tp"
+    assert second.data["_retry_position_id"] == "P"

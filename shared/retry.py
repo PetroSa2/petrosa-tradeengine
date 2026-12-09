@@ -30,6 +30,7 @@ class PersistResult:
     operation: str = ""
     symbol: str = ""
     position_id: str = ""
+    status_code: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property

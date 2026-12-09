@@ -97,3 +97,20 @@ async def test_supersede_position_reports_route_failure_without_retrying_elsewhe
     assert result.ok is False
     assert result.operation == "supersede"
     request.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_update_position_failure_carries_status_code():
+    client = TradingStoreClient()
+    client.data_manager_client._client.request = AsyncMock(
+        side_effect=APIError("gone", status_code=404)
+    )
+    result = await client.update_position("P", {"status": "closed"})
+    assert result.ok is False
+    assert result.status_code == 404
+
+    client.data_manager_client._client.request = AsyncMock(
+        side_effect=RuntimeError("boom")
+    )
+    result = await client.update_position("P", {"status": "closed"})
+    assert result.status_code is None

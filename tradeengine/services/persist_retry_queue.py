@@ -69,6 +69,16 @@ class PersistRetryQueue:
         self._write_fns: dict[str, _WriteFn] = {}
         # Position IDs that permanently failed — fed to the reconciler
         self.never_persisted: set[str] = set()
+        # Writes taken off the queue by a drain pass that is still running.
+        self._draining: list[PendingWrite] = []
+
+    def has_pending(self, position_id: str) -> bool:
+        """True if a write for *position_id* is queued, draining or dropped."""
+        return (
+            position_id in self.never_persisted
+            or any(pw.position_id == position_id for pw in self._queue._queue)  # type: ignore[attr-defined]
+            or any(pw.position_id == position_id for pw in self._draining)
+        )
 
     def register(self, operation: str, fn: _WriteFn) -> None:
         """Register the async callable that handles *operation* retries."""
@@ -132,6 +142,7 @@ class PersistRetryQueue:
                 except asyncio.QueueEmpty:
                     break
 
+            self._draining = retry_list
             for pw in retry_list:
                 pw.attempts += 1
                 backoff = min(
@@ -165,6 +176,7 @@ class PersistRetryQueue:
                         self._queue.put_nowait(pw)
                     except asyncio.QueueFull:
                         self.never_persisted.add(pw.position_id)
+            self._draining = []
 
     def start(self) -> None:
         """Start the background drain task (call from the app event loop)."""

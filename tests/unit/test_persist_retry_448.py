@@ -552,6 +552,47 @@ class TestRegisterDefaultHandlers:
         mock_client.update_position.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_stale_scale_out_retry_does_not_overwrite_final_close_921(self):
+        """Scale-out write fails and is queued; final close succeeds directly;
+        the later retry of the scale-out payload must be a no-op."""
+        q = PersistRetryQueue()
+        mock_client = MagicMock()
+        mock_client.update_position_contribution = AsyncMock(
+            return_value=PersistResult(ok=True)
+        )
+        register_default_handlers(q, mock_client)
+
+        scale_out_seq = q.next_close_seq("sp-1")
+        final_seq = q.next_close_seq("sp-1")
+        stale = PendingWrite(
+            operation="update_position_contribution",
+            data={
+                "exit_price": 51000.0,
+                "close_seq": scale_out_seq,
+                "_retry_position_id": "sp-1",
+            },
+            symbol="BTCUSDT",
+            position_id="sp-1",
+        )
+        newest = PendingWrite(
+            operation="update_position_contribution",
+            data={
+                "exit_price": 52000.0,
+                "close_seq": final_seq,
+                "_retry_position_id": "sp-1",
+            },
+            symbol="BTCUSDT",
+            position_id="sp-1",
+        )
+
+        assert await q._try_one(stale) is True
+        mock_client.update_position_contribution.assert_not_awaited()
+        assert await q._try_one(newest) is True
+        mock_client.update_position_contribution.assert_awaited_once_with(
+            "sp-1", {"exit_price": 52000.0}
+        )
+
+    @pytest.mark.asyncio
     async def test_update_position_risk_orders_retry_extracts_position_id(self):
         q = PersistRetryQueue()
         mock_client = MagicMock()

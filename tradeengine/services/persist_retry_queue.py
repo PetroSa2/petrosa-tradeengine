@@ -71,6 +71,21 @@ class PersistRetryQueue:
         self.never_persisted: set[str] = set()
         # Writes taken off the queue by a drain pass that is still running.
         self._draining: list[PendingWrite] = []
+        # #921: newest close sequence per strategy position. A queued contribution
+        # write older than this is stale and must not overwrite the newer close.
+        # shortcut: one int per position kept for the process lifetime, prune if
+        # position churn ever makes this large.
+        self._close_seq: dict[str, int] = {}
+        self._seq = 0
+
+    def next_close_seq(self, strategy_position_id: str) -> int:
+        """Issue and record a monotonic close sequence for a position."""
+        self._seq += 1
+        self._close_seq[strategy_position_id] = self._seq
+        return self._seq
+
+    def is_stale_close(self, strategy_position_id: str, seq: int) -> bool:
+        return seq < self._close_seq.get(strategy_position_id, 0)
 
     def has_pending(self, position_id: str) -> bool:
         """True if a write for *position_id* is queued, draining or dropped."""
@@ -226,6 +241,10 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
         # #921: contributions are keyed by strategy_position_id, not by the
         # positions-collection position_id that update_position writes.
         spid = str(kwargs.pop("_retry_position_id", ""))
+        seq = int(kwargs.pop("close_seq", 0) or 0)
+        if seq and queue.is_stale_close(spid, seq):
+            logger.info("Dropping stale contribution close retry for %s", spid)
+            return True
         return await client.update_position_contribution(spid, kwargs)
 
     async def _retry_update_position_risk_orders(**kwargs: Any) -> Any:

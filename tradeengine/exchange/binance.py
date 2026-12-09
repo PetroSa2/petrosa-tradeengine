@@ -416,6 +416,10 @@ class BinanceFuturesExchange:
         }
         if order.client_order_id:
             params["newClientOrderId"] = order.client_order_id
+        if order.reduce_only:
+            # tradeengine#915: the rollback decides from the fill of a closing order, so ask for it; the default
+            # futures reply (ACK) carries no executedQty or avgPrice.
+            params["newOrderRespType"] = "RESULT"
 
         # Add positionSide for hedge mode
         if order.position_side:

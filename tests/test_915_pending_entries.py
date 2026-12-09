@@ -921,3 +921,107 @@ async def test_metadata_keys_with_dots_or_dollars_never_refuse_the_entry(
     assert not [k for k in keys(stored) if "." in k or "$" in k]
     assert stored["strategy_metadata"]["ok"] == 3
     assert stored["stop_loss"] == 48000.0
+
+
+# -- review round: strict quantity, ACK read-back -----------------------------------------------------------------
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "abc",
+        "",
+        "nan",
+        "Infinity",
+        None,
+        True,
+        0,
+        "0",
+        -1,
+    ],
+)
+def test_strict_quantity_rejects_everything_but_a_finite_positive_number(value):
+    assert pe.strict_quantity(value) is None
+
+
+def test_strict_quantity_accepts_numbers_and_numeric_strings():
+    assert pe.strict_quantity("1.5") == pe.strict_quantity(1.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "executed", [float("nan"), float("inf"), "abc", None, "1.4999999", 1.4999999]
+)
+async def test_unusable_or_short_executed_quantity_keeps_the_entry(
+    pending_entry_store, executed
+):
+    order = _order(client_order_id=CID)
+    pending_entry_store.rows[CID] = _row()
+    await pe.settle_after_rollback(
+        order,
+        AsyncMock(),
+        {"status": "FILLED", "executed_qty": executed, "amount": 1.5},
+        1.5,
+    )
+    assert pending_entry_store.rows[CID]["status"] == "needs_protection"
+
+
+@pytest.mark.asyncio
+async def test_exact_full_fill_is_dropped(pending_entry_store):
+    order = _order(client_order_id=CID)
+    pending_entry_store.rows[CID] = _row()
+    exchange = Mock()
+    exchange.get_position_info = AsyncMock(return_value=[])
+    await pe.settle_after_rollback(
+        order, exchange, {"status": "FILLED", "executed_qty": "1.5"}, 1.5
+    )
+    assert pending_entry_store.rows[CID]["status"] == "dropped"
+
+
+@pytest.mark.asyncio
+async def test_ack_shaped_close_is_read_back_before_deciding(pending_entry_store):
+    order = _order(client_order_id=CID)
+    pending_entry_store.rows[CID] = _row()
+    exchange = Mock()
+    exchange.get_order_status = AsyncMock(
+        return_value={"status": "FILLED", "executed_qty": "1.5"}
+    )
+    exchange.get_position_info = AsyncMock(return_value=[])
+    ack = {"status": "NEW", "order_id": "901", "amount": 1.5}
+    await pe.settle_after_rollback(order, exchange, ack, 1.5)
+    exchange.get_order_status.assert_awaited_once_with("BTCUSDT", 901)
+    assert pending_entry_store.rows[CID]["status"] == "dropped"
+
+
+@pytest.mark.asyncio
+async def test_ack_close_that_cannot_be_read_back_keeps_the_entry(pending_entry_store):
+    order = _order(client_order_id=CID)
+    pending_entry_store.rows[CID] = _row()
+    exchange = Mock()
+    exchange.get_order_status = AsyncMock(side_effect=OSError("down"))
+    await pe.settle_after_rollback(
+        order, exchange, {"status": "NEW", "order_id": "901"}, 1.5
+    )
+    assert pending_entry_store.rows[CID]["status"] == "needs_protection"
+
+
+@pytest.mark.asyncio
+async def test_a_closing_market_order_asks_for_the_fill_data():
+    from tradeengine.exchange.binance import BinanceFuturesExchange
+
+    exchange = BinanceFuturesExchange.__new__(BinanceFuturesExchange)
+    exchange.client = Mock()
+    exchange._format_quantity = lambda symbol, amount: str(amount)
+    sent = {}
+
+    async def fake_retry(func, **params):
+        sent.update(params)
+        return {}
+
+    exchange._execute_with_retry = fake_retry
+    await exchange._execute_market_order(_order(reduce_only=True, position_side="LONG"))
+    assert sent["newOrderRespType"] == "RESULT"
+    sent.clear()
+    await exchange._execute_market_order(_order())
+    assert "newOrderRespType" not in sent

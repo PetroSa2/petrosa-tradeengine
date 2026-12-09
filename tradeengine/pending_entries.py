@@ -19,6 +19,7 @@ import logging
 import os
 import time
 import uuid
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from shared import pending_entry_client as pec
@@ -209,12 +210,46 @@ async def read_position_qty(exchange: Any, order: Any, symbol: str) -> float | N
     return total
 
 
+def strict_quantity(value: Any) -> Decimal | None:
+    """A present, finite, positive number (numeric strings allowed); anything else is None. NaN, Infinity,
+    booleans, empty and non-numeric text never count as an executed quantity."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() and number > 0 else None
+
+
+async def _close_outcome(
+    exchange: Any, symbol: str, close: dict[str, Any]
+) -> tuple[str, Decimal | None]:
+    """(status, executed quantity) of the rollback close. An ACK-shaped reply (no executedQty) is completed by
+    reading the order itself; if that read fails the outcome stays unconfirmed."""
+    status = str(close.get("status") or "").upper()
+    executed = strict_quantity(close.get("executed_qty"))
+    order_id = close.get("order_id")
+    if (status != "FILLED" or executed is None) and order_id:
+        try:
+            read = await exchange.get_order_status(symbol, int(order_id))
+        except Exception as exc:
+            logger.warning(
+                "rollback close %s could not be read back: %s", order_id, exc
+            )
+            return status, executed
+        status = str(read.get("status") or status).upper()
+        executed = strict_quantity(read.get("executed_qty"))
+    return status, executed
+
+
 async def settle_after_rollback(
     order: Any, exchange: Any, close_result: Any, filled_qty: float
 ) -> None:
     """After a rollback close: drop the entry only for a confirmed FULL terminal close, that is a FILLED close
-    order whose executed quantity covers the quantity the rollback set out to close. A NEW, partial, unknown or
-    short close keeps the row open as needs_protection.
+    order whose reported executed quantity is >= the quantity the rollback set out to close (exact decimal
+    comparison, no tolerance). A NEW, partial, unknown, unreported or short close keeps the row open as
+    needs_protection.
 
     The whole-side position read is NOT the gate: other strategies hold the same side, and the rollback closes
     only this entry's quantity. It is logged for the operator.
@@ -222,16 +257,15 @@ async def settle_after_rollback(
     if not is_tracked(order):
         return
     close = close_result if isinstance(close_result, dict) else {}
-    status = str(close.get("status") or "").upper()
+    status, executed = await _close_outcome(exchange, order.symbol, close)
     if status != "FILLED":
         await mark_needs_protection(
             order, f"rollback_close_{status.lower() or 'unknown'}"
         )
         return
-    # Only the exchange-reported executed quantity counts. ``amount`` can be the requested size (the exchange
-    # adapter falls back to it when a response carries no fills), so it never proves execution.
-    executed = _number(close.get("executed_qty"))
-    if executed <= 0 or executed < filled_qty * (1 - 1e-6):
+    wanted = strict_quantity(filled_qty)
+    # Only the exchange-reported executed quantity counts: ``amount`` can be the requested size.
+    if executed is None or wanted is None or executed < wanted:
         await mark_needs_protection(order, "rollback_close_short")
         return
     side_qty = await read_position_qty(exchange, order, order.symbol)

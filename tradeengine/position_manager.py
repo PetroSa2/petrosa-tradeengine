@@ -448,33 +448,22 @@ class PositionManager:
                 previous_date is not None
                 and previous_date.isoformat() in self._fill_ledger
             )
-            if previous_date is not None and previous_date != today and closing_seeded:
-                # Fills held for the closing day must not be dropped.
-                previous_pnl += float(
-                    self._pending_fills.pop(previous_date.isoformat(), Decimal("0"))
-                )
             previous_write_ok = True
             current_write_ok = True
 
-            if previous_date != today and previous_date is not None and closing_seeded:
-                try:
-                    result = await position_client.update_daily_pnl(
-                        previous_date.isoformat(), previous_pnl
-                    )
-                    previous_write_ok = getattr(result, "ok", True) is not False
-                except Exception as exc:
-                    previous_write_ok = False
-                    logger.error(
-                        "Failed to persist closing daily P&L for %s: %s",
-                        previous_date,
-                        exc,
-                    )
-
-            if not previous_write_ok:
-                # Keep the full closing total for the refresh retry.
+            if previous_date is not None and previous_date != today and closing_seeded:
                 closing_day = previous_date.isoformat()
-                self._fill_ledger[closing_day] = _decimal(previous_pnl)
+                # Fills held for the closing day must not be dropped: merge them
+                # into the ledger, then write through the retrying path. The
+                # write reads the live ledger, so a fill booked during the await
+                # is counted, and a failed write is retried on refresh.
+                self._fill_ledger[closing_day] += self._pending_fills.pop(
+                    closing_day, Decimal("0")
+                )
+                previous_pnl = float(self._fill_ledger[closing_day])
                 self._unpersisted_days.add(closing_day)
+                await self._persist_merged(closing_day, Decimal("0"))
+                previous_write_ok = closing_day not in self._unpersisted_days
 
             self._daily_pnl_date = today
             self.daily_pnl = 0.0

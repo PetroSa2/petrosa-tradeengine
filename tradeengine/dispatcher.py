@@ -8605,6 +8605,10 @@ class Dispatcher:
             exit_quantity=scale_qty,
             close_reason="cio_scale_out",
             exit_order_id=exec_result.get("order_id"),
+            # #912: the exit fee reaches strategy P&L (fee_cost_usdt applies
+            # the USDT-only rule inside close_strategy_position).
+            exit_fee=exec_result.get("fees"),
+            exit_fee_asset=exec_result.get("fee_asset"),
         )
 
         await execution_event_publisher.publish(

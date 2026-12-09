@@ -170,15 +170,18 @@ def plan_backfill(
     for cluster in _clusters(candidates):
         positions = [_as_position(r) for r in cluster]
         others = [_as_position(r) for r in _concurrent_others(cluster, rows)]
-        if len(positions) > 1 and _closing_orders(positions, trades) > 1:
-            # The fills since entry would mix earlier partial exits with the final shared
-            # close, and spreading that lifetime P&L by quantity is wrong. Only a group closed
-            # by one exit order is provably the final close (#927).
+        booked = [r for r in cluster if _dec(r.get("pnl")) not in (None, Decimal("0"))]
+        if booked or _closing_orders(positions, trades) > 1:
+            # The fills since entry would mix earlier partial exits with the final close, and
+            # replacing or spreading that lifetime P&L is wrong. Only rows with no booked P&L
+            # that were closed by one exit order are provably the final close (#927).
             manifest.extend(
                 {
                     "position_id": str(r.get("position_id")),
                     "status": "skipped",
-                    "reason": "multiple_closing_orders",
+                    "reason": "prior_pnl_booked"
+                    if booked
+                    else "multiple_closing_orders",
                 }
                 for r in cluster
             )

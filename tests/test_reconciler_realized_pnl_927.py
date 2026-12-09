@@ -437,3 +437,19 @@ def test_backfill_refuses_a_group_with_earlier_partial_exits() -> None:
     manifest = plan_backfill([_stamped("a", 111, 1.0), _stamped("b", 111, 1.0)], trades)
     assert [m["status"] for m in manifest] == ["skipped", "skipped"]
     assert {m["reason"] for m in manifest} == {"multiple_closing_orders"}
+
+
+def test_backfill_refuses_a_single_row_with_an_earlier_partial_exit() -> None:
+    # one row of 1.0: 0.4 exited earlier (order 5), 0.6 closed externally (order 6);
+    # the fills add up to the entry quantity but are not the final close alone
+    trades = [
+        _fill("0.4", "110", "4", trade_id=1, order_id=5),
+        _fill("0.6", "90", "-6", trade_id=2, order_id=6),
+    ]
+    manifest = plan_backfill([_closed_row("a", 1.0)], trades)
+    assert manifest[0]["status"] == "skipped"
+    assert manifest[0]["reason"] == "multiple_closing_orders"
+    # a row that already carries booked partial P&L is never overwritten
+    booked = plan_backfill([_closed_row("a", 1.0, pnl=4.0)], [_fill("1", "90", "-6")])
+    assert booked[0]["status"] == "skipped"
+    assert booked[0]["reason"] == "prior_pnl_booked"

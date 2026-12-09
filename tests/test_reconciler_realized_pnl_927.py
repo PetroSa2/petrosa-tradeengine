@@ -328,3 +328,50 @@ def test_backfill_cli_dry_run_writes_nothing_and_apply_needs_approval(
     out = capsys.readouterr().out
     assert '"mode": "dry-run"' in out
     assert day_total([_fill("1", "110", "7.25")], "2026-12-09") == Decimal("7.24")
+
+
+def test_partially_closed_member_is_never_inflated_to_its_entry_fill() -> None:
+    """A member that already had part closed keeps its remainder, so the gap stays a refusal."""
+    group = [
+        {
+            **_member("a", "0.0011", "100"),
+            "exit_quantity": "0.0006",
+        },  # remainder 0.0005
+        _member("b", "0.0005", "100"),
+    ]
+    closure = attribute_shared_closing_fills(group[0], _short_trades(), group, group)
+    assert closure["pnl_source"] == "unattributed"
+    assert closure["reason"] == "shared_quantity_mismatch"
+    # unknown exit quantity (original quantity not known) is refused as well
+    group[0] = {**_member("a", "0.0005", "100"), "exit_quantity": None}
+    closure = attribute_shared_closing_fills(group[0], _short_trades(), group, group)
+    assert closure["reason"] == "shared_quantity_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_passes_prior_partial_close_to_the_shared_split() -> None:
+    # record: original 0.0011, 0.0005 left; entry fill 0.0011; closing fills 0.0016 vs rows 0.0010
+    rows = [
+        {
+            **_row("a", 0.0005, 100.0, entry_order_id="o-a"),
+            "entry_quantity": 0.0011,
+            "position_side": "SHORT",
+        },
+        {**_row("b", 0.0005, 100.0, entry_order_id="o-b"), "position_side": "SHORT"},
+    ]
+    entry = {
+        "symbol": "BTCUSDT",
+        "orderId": "o-a",
+        "side": "SELL",
+        "positionSide": "SHORT",
+        "qty": "0.0011",
+        "price": "100",
+        "time": int(ENTRY.timestamp() * 1000) + 1,
+    }
+    close = {**_fill("0.0016", "90", "0.016"), "side": "BUY", "positionSide": "SHORT"}
+    rec, pm = _reconciler(rows, [entry, close])
+    flat = {("BTCUSDT", "SHORT"): {"positionAmt": "0.0", "markPrice": "99.0"}}
+    await rec.reconcile(flat)
+    closes = [c.kwargs for c in pm.record_position_close.await_args_list]
+    assert closes and all(c["pnl_unknown"] is True for c in closes)
+    assert all(c["realized_pnl"] is None for c in closes)

@@ -464,14 +464,29 @@ class OpenRowReconciler:
         rows: list[dict[str, Any]] = []
         for action in plan.actions:
             record = records.get(action.position_id) or {}
+            raw_original = record.get("entry_quantity")
+            try:
+                original_quantity = (
+                    float(raw_original) if raw_original is not None else None
+                )
+            except (TypeError, ValueError):
+                original_quantity = None
             rows.append(
                 {
                     "strategy_position_id": action.position_id,
                     "symbol": plan.symbol,
                     "side": plan.side,
                     "entry_time": record.get("entry_time"),
-                    "entry_quantity": action.quantity,
-                    "exit_quantity": 0,
+                    "entry_quantity": original_quantity
+                    if original_quantity is not None
+                    else action.quantity,
+                    # What an earlier partial close already took off; None when the row's
+                    # original quantity is unknown, so nothing can be proven from entry fills.
+                    "exit_quantity": round(
+                        max(original_quantity - action.quantity, 0), 12
+                    )
+                    if original_quantity is not None
+                    else None,
                     # The same lookup record_position_close books from (key presence), so
                     # the price the split is checked on is the price it is booked from.
                     "entry_price": record.get("entry_price", record.get("avg_price")),

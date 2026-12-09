@@ -354,7 +354,9 @@ def attribute_shared_closing_fills(
             filled = _entry_fill_quantity(m, trades)
             if (
                 filled is not None
-                and (_dec(m.get("exit_quantity")) or Decimal("0")) == 0
+                # Explicit zero only: an unknown or non-zero exit quantity may be a partial close,
+                # whose remainder the entry fills would wrongly inflate (#927).
+                and _dec(m.get("exit_quantity")) == 0
                 and filled > remaining_by_member[mid]
             ):
                 remaining_by_member[mid] = filled

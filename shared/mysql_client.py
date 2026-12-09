@@ -171,6 +171,7 @@ class DataManagerPositionClient:
             "exit_price",
             "contribution_pnl",
             "contribution_pnl_pct",
+            "close_seq",
         }
     )
 
@@ -352,8 +353,15 @@ class DataManagerPositionClient:
         """Update the contribution of a strategy position (#921).
 
         Matched by strategy_position_id, not the in-memory uuid contribution_id,
-        so it still works after a restart.
+        so it still works after a restart. When ``close_seq`` is set (the
+        position's cumulative closed quantity), the write is a compare-and-set:
+        it lands only while the stored close_seq is lower, so a stale queued or
+        in-flight retry cannot overwrite a newer close.
         """
+        if update_data.get("close_seq") is not None:
+            return await self._update_contribution_cas(
+                strategy_position_id, update_data
+            )
         return await self._update_dedicated(
             "position_contributions",
             "strategy_position_id",
@@ -362,6 +370,68 @@ class DataManagerPositionClient:
             self._CONTRIBUTION_COLUMNS,
             "update_position_contribution",
         )
+
+    async def _update_contribution_cas(
+        self, strategy_position_id: str, update_data: dict[str, Any]
+    ) -> PersistResult:
+        operation = "update_position_contribution"
+        update = self._columns(update_data, self._CONTRIBUTION_COLUMNS)
+        new_seq = float(update["close_seq"])
+        client = self.data_manager_client._client
+        try:
+            # data-manager filters are equality-only, so "stored < new" is a
+            # read of the stored value followed by an equality compare-and-set
+            # on it; a concurrent writer makes the CAS miss and we re-read.
+            for _ in range(3):
+                rows = (
+                    await client.query(
+                        "mongodb",
+                        "position_contributions",
+                        filter={"strategy_position_id": strategy_position_id},
+                        fields=["close_seq"],
+                        limit=1,
+                    )
+                ).get("data") or []
+                if not rows:
+                    break
+                stored = rows[0].get("close_seq")
+                if stored is not None and float(stored) >= new_seq:
+                    logger.info(
+                        "Skipping stale contribution close %s seq=%s stored=%s",
+                        strategy_position_id,
+                        new_seq,
+                        stored,
+                    )
+                    return self._make_result(
+                        True, operation=operation, position_id=strategy_position_id
+                    )
+                response = await client.request(
+                    "POST",
+                    "/api/v1/mongodb/position_contributions/find-one-and-update",
+                    json={
+                        "filter": {
+                            "strategy_position_id": strategy_position_id,
+                            "close_seq": stored,
+                        },
+                        "set": update,
+                    },
+                )
+                if response.get("matched"):
+                    return self._make_result(
+                        True, operation=operation, position_id=strategy_position_id
+                    )
+            return self._make_result(
+                False, operation=operation, position_id=strategy_position_id
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to update position_contributions %s: %s",
+                strategy_position_id,
+                exc,
+            )
+            return self._make_result(
+                False, exc, operation=operation, position_id=strategy_position_id
+            )
 
     async def create_position(self, position_data: dict[str, Any]) -> PersistResult:
         """Insert a position record; returns PersistResult."""

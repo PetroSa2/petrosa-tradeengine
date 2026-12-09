@@ -952,8 +952,11 @@ class StrategyPositionManager:
             "exit_order_id": exit_order_id,
             "exit_fee": exit_fee,
             "close_reason": close_reason,
-            # Stripped before the write; lets a queued retry detect it is stale.
-            "close_seq": persist_retry_queue.next_close_seq(strategy_position_id),
+            # #921: cumulative closed quantity; restart-safe and monotonic per
+            # position, so the write can refuse a stale retry.
+            "close_seq": self.strategy_positions.get(strategy_position_id, {}).get(
+                "exit_quantity"
+            ),
         }
         result = await self._persist_call(
             "update_position_contribution",

@@ -10,7 +10,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
@@ -526,71 +526,52 @@ class TestRegisterDefaultHandlers:
         )
 
     @pytest.mark.asyncio
-    async def test_contribution_retry_uses_contribution_update_921(self):
-        """Contribution retries must reach update_position_contribution (keyed
-        by strategy_position_id), never the positions-collection update."""
+    async def test_strategy_and_contribution_retries_use_dedicated_client_921(
+        self,
+    ):
+        """Production passes the trading-store client, which has none of the
+        strategy/contribution methods; those retries must go to the dedicated
+        shared.mysql_client.position_client instead."""
+        from shared.mysql_client import DataManagerPositionClient
+        from shared.trading_store_client import TradingStoreClient
+
         q = PersistRetryQueue()
-        mock_client = MagicMock()
-        mock_client.update_position = AsyncMock(return_value=PersistResult(ok=False))
-        mock_client.update_position_contribution = AsyncMock(
-            return_value=PersistResult(ok=True)
-        )
-        register_default_handlers(q, mock_client)
+        store = create_autospec(TradingStoreClient, instance=True)
+        strategy = create_autospec(DataManagerPositionClient, instance=True)
+        for name in (
+            "create_strategy_position",
+            "create_position_contribution",
+            "update_strategy_position",
+            "update_position_contribution",
+        ):
+            getattr(strategy, name).return_value = PersistResult(ok=True)
+            assert not hasattr(TradingStoreClient, name)
+        with patch("shared.mysql_client.position_client", strategy):
+            register_default_handlers(q, store)
 
-        pw = PendingWrite(
-            operation="update_position_contribution",
-            data={"status": "closed", "_retry_position_id": "sp-1"},
-            symbol="BTCUSDT",
-            position_id="sp-1",
-        )
-        result = await q._try_one(pw)
+        def pw(op: str) -> PendingWrite:
+            return PendingWrite(
+                operation=op,
+                data={"status": "closed", "_retry_position_id": "sp-1"},
+                symbol="BTCUSDT",
+                position_id="sp-1",
+            )
 
-        assert result is True
-        mock_client.update_position_contribution.assert_awaited_once_with(
+        assert await q._try_one(pw("update_position_contribution")) is True
+        strategy.update_position_contribution.assert_awaited_once_with(
             "sp-1", {"status": "closed"}
         )
-        mock_client.update_position.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_stale_scale_out_retry_does_not_overwrite_final_close_921(self):
-        """Scale-out write fails and is queued; final close succeeds directly;
-        the later retry of the scale-out payload must be a no-op."""
-        q = PersistRetryQueue()
-        mock_client = MagicMock()
-        mock_client.update_position_contribution = AsyncMock(
-            return_value=PersistResult(ok=True)
+        assert await q._try_one(pw("update_strategy_position")) is True
+        strategy.update_strategy_position.assert_awaited_once_with(
+            "sp-1", {"status": "closed"}
         )
-        register_default_handlers(q, mock_client)
-
-        scale_out_seq = q.next_close_seq("sp-1")
-        final_seq = q.next_close_seq("sp-1")
-        stale = PendingWrite(
-            operation="update_position_contribution",
-            data={
-                "exit_price": 51000.0,
-                "close_seq": scale_out_seq,
-                "_retry_position_id": "sp-1",
-            },
-            symbol="BTCUSDT",
-            position_id="sp-1",
+        assert await q._try_one(pw("create_strategy_position")) is True
+        strategy.create_strategy_position.assert_awaited_once_with({"status": "closed"})
+        assert await q._try_one(pw("create_position_contribution")) is True
+        strategy.create_position_contribution.assert_awaited_once_with(
+            {"status": "closed"}
         )
-        newest = PendingWrite(
-            operation="update_position_contribution",
-            data={
-                "exit_price": 52000.0,
-                "close_seq": final_seq,
-                "_retry_position_id": "sp-1",
-            },
-            symbol="BTCUSDT",
-            position_id="sp-1",
-        )
-
-        assert await q._try_one(stale) is True
-        mock_client.update_position_contribution.assert_not_awaited()
-        assert await q._try_one(newest) is True
-        mock_client.update_position_contribution.assert_awaited_once_with(
-            "sp-1", {"exit_price": 52000.0}
-        )
+        store.update_position.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_position_risk_orders_retry_extracts_position_id(self):

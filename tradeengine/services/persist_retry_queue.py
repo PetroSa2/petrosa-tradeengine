@@ -71,21 +71,6 @@ class PersistRetryQueue:
         self.never_persisted: set[str] = set()
         # Writes taken off the queue by a drain pass that is still running.
         self._draining: list[PendingWrite] = []
-        # #921: newest close sequence per strategy position. A queued contribution
-        # write older than this is stale and must not overwrite the newer close.
-        # shortcut: one int per position kept for the process lifetime, prune if
-        # position churn ever makes this large.
-        self._close_seq: dict[str, int] = {}
-        self._seq = 0
-
-    def next_close_seq(self, strategy_position_id: str) -> int:
-        """Issue and record a monotonic close sequence for a position."""
-        self._seq += 1
-        self._close_seq[strategy_position_id] = self._seq
-        return self._seq
-
-    def is_stale_close(self, strategy_position_id: str, seq: int) -> bool:
-        return seq < self._close_seq.get(strategy_position_id, 0)
 
     def has_pending(self, position_id: str) -> bool:
         """True if a write for *position_id* is queued, draining or dropped."""
@@ -230,6 +215,11 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
     before enqueueing, and the wrappers below pop it back out.
     """
 
+    # #921: strategy-position and contribution writes live on the dedicated
+    # collections client, not on the trading-store client passed in here
+    # (TradingStoreClient has none of these methods).
+    from shared.mysql_client import position_client as strategy_client
+
     async def _retry_create_position(**kwargs: Any) -> Any:
         return await client.create_position(kwargs)
 
@@ -237,15 +227,23 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
         position_id = str(kwargs.pop("_retry_position_id", ""))
         return await client.update_position(position_id, kwargs)
 
-    async def _retry_update_contribution(**kwargs: Any) -> Any:
-        # #921: contributions are keyed by strategy_position_id, not by the
-        # positions-collection position_id that update_position writes.
+    async def _retry_create_strategy_position(**kwargs: Any) -> Any:
+        kwargs.pop("_retry_position_id", None)
+        return await strategy_client.create_strategy_position(kwargs)
+
+    async def _retry_create_contribution(**kwargs: Any) -> Any:
+        kwargs.pop("_retry_position_id", None)
+        return await strategy_client.create_position_contribution(kwargs)
+
+    async def _retry_update_strategy_position(**kwargs: Any) -> Any:
         spid = str(kwargs.pop("_retry_position_id", ""))
-        seq = int(kwargs.pop("close_seq", 0) or 0)
-        if seq and queue.is_stale_close(spid, seq):
-            logger.info("Dropping stale contribution close retry for %s", spid)
-            return True
-        return await client.update_position_contribution(spid, kwargs)
+        return await strategy_client.update_strategy_position(spid, kwargs)
+
+    async def _retry_update_contribution(**kwargs: Any) -> Any:
+        # Keyed by strategy_position_id; the client enforces close_seq at the
+        # write, so a stale retry is a no-op.
+        spid = str(kwargs.pop("_retry_position_id", ""))
+        return await strategy_client.update_position_contribution(spid, kwargs)
 
     async def _retry_update_position_risk_orders(**kwargs: Any) -> Any:
         position_id = str(kwargs.pop("_retry_position_id", ""))
@@ -256,12 +254,12 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
         return await client.upsert_position(kwargs)
 
     queue.register("create_position", _retry_create_position)
-    queue.register("create_strategy_position", _retry_create_position)
-    queue.register("create_position_contribution", _retry_create_position)
+    queue.register("create_strategy_position", _retry_create_strategy_position)
+    queue.register("create_position_contribution", _retry_create_contribution)
     queue.register("update_position", _retry_update_position)
     queue.register("update_position_risk_orders", _retry_update_position_risk_orders)
     queue.register("upsert_position", _retry_upsert_position)
-    queue.register("update_strategy_position", _retry_update_position)
+    queue.register("update_strategy_position", _retry_update_strategy_position)
     queue.register("update_position_contribution", _retry_update_contribution)
 
 

@@ -365,3 +365,99 @@ class TestRestartSafeClose921:
             assert call.kwargs["filter"] == {"strategy_position_id": "sp-1"}
         assert calls[1].kwargs["update"]["exit_price"] == 52000.0
         assert manager.strategy_positions["sp-1"]["decision_id"] == "dec-1"
+
+
+class _FakeContributions:
+    """In-memory position_contributions doc behind the CAS client calls."""
+
+    def __init__(self, close_seq=None):
+        self.doc = {"strategy_position_id": "sp-1", "close_seq": close_seq}
+        self.before_cas = None  # hook: runs between the read and the CAS
+
+    async def query(self, database, collection, **kwargs):
+        return {"data": [{"close_seq": self.doc.get("close_seq")}]}
+
+    async def request(self, method, url, json=None, **kwargs):
+        if self.before_cas:
+            hook, self.before_cas = self.before_cas, None
+            hook()
+        if all(self.doc.get(k) == v for k, v in json["filter"].items()):
+            self.doc.update(json["set"])
+            return {"matched": True}
+        return {"matched": False}
+
+
+class TestContributionCloseSeq921:
+    @pytest.mark.asyncio
+    async def test_stale_queued_retry_after_final_close_is_noop(self, position_client):
+        """Scale-out fails and is queued; final close lands; retry drains."""
+        store = _FakeContributions()
+        position_client.data_manager_client._client = store
+
+        final = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 52000.0, "close_seq": 2.0}
+        )
+        stale = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 51000.0, "close_seq": 1.0}
+        )
+
+        assert final.ok is True
+        assert stale.ok is True
+        assert store.doc["exit_price"] == 52000.0
+        assert store.doc["close_seq"] == 2.0
+
+    @pytest.mark.asyncio
+    async def test_retry_that_goes_stale_in_flight_does_not_overwrite(
+        self, position_client
+    ):
+        """The newer close lands between the stale write's read and its CAS."""
+        store = _FakeContributions()
+        position_client.data_manager_client._client = store
+
+        def newer_close_lands():
+            store.doc.update({"exit_price": 52000.0, "close_seq": 2.0})
+
+        store.before_cas = newer_close_lands
+        result = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 51000.0, "close_seq": 1.0}
+        )
+
+        assert result.ok is True
+        assert store.doc["exit_price"] == 52000.0
+        assert store.doc["close_seq"] == 2.0
+
+    @pytest.mark.asyncio
+    async def test_newer_close_lands_over_older(self, position_client):
+        store = _FakeContributions(close_seq=1.0)
+        position_client.data_manager_client._client = store
+
+        result = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 52000.0, "close_seq": 2.0}
+        )
+
+        assert result.ok is True
+        assert store.doc["exit_price"] == 52000.0
+
+    @pytest.mark.asyncio
+    async def test_missing_contribution_is_a_failure(self, position_client):
+        client = position_client.data_manager_client._client
+        client.query = AsyncMock(return_value={"data": []})
+        client.request = AsyncMock()
+
+        result = await position_client.update_position_contribution(
+            "sp-1", {"close_seq": 1.0}
+        )
+
+        assert result.ok is False
+        client.request.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cas_error_is_a_failure(self, position_client):
+        client = position_client.data_manager_client._client
+        client.query = AsyncMock(side_effect=RuntimeError("down"))
+
+        result = await position_client.update_position_contribution(
+            "sp-1", {"close_seq": 1.0}
+        )
+
+        assert result.ok is False

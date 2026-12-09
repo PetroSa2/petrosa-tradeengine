@@ -578,29 +578,30 @@ async def run_rollback(
     contributions_failed: list[str] = []
     for r, u in targets:
         spid = str(r["strategy_position_id"])
-        if not await update_row(spid, u):
-            failed.append(spid)
-            continue
-        if update_contribution is None:
-            continue
+        # The contribution goes first: the row's audit (prev_contribution) is what a re-run needs, and the row
+        # update removes it. A contribution that cannot be restored leaves its row closed and audited.
         try:
-            reopens = await reopenable(spid)
+            reopens = await reopenable(spid) if update_contribution else []
         except Exception as exc:
             logger.error("Contribution read failed %s: %s", spid, exc)
             contributions_failed.append(spid)
             continue
-        for reopen in reopens:
-            if await _safe_update(update_contribution, spid, reopen):
-                contributions_reopened += 1
-            else:
-                contributions_failed.append(spid)
+        reopened = [
+            await _safe_update(update_contribution, spid, reopen) for reopen in reopens
+        ]
+        if not all(reopened):
+            contributions_failed.append(spid)
+            continue
+        contributions_reopened += len(reopened)
+        if not await update_row(spid, u):
+            failed.append(spid)
     report["failed"] = failed
     report["contributions_reopened"] = contributions_reopened
     report["contributions_failed"] = contributions_failed
     logger.warning(
         "STRATEGY_POSITION_REBASE_ROLLBACK run_id=%s restored=%d failed=%d contributions=%d/%d",
         run_id,
-        len(targets) - len(failed),
+        len(targets) - len(failed) - len(contributions_failed),
         len(failed),
         contributions_reopened,
         len(contributions_failed),

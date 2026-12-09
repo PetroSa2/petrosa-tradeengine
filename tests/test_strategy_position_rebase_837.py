@@ -777,7 +777,24 @@ async def test_rollback_reports_a_contribution_it_cannot_read_or_write():
     assert dry["contributions_unread"] == ["gone-1"]
     done = await rebase.run_rollback(**kwargs, dry_run=False)
     assert sorted(done["contributions_failed"]) == ["gone-1", "held-old"]
-    assert done["failed"] == []  # the rows themselves were restored
+    assert done["failed"] == []
+    # nothing was restored, so the audit is still on the rows and the run can be repeated
+    for spid in ("gone-1", "held-old"):
+        assert store.rows[spid]["status"] == "closed_externally"
+        assert (
+            "prev_contribution"
+            in store.rows[spid]["strategy_metadata"]["reconcile_rebase"]
+        )
+
+    contribs.unreadable = set()
+    contribs.unwritable = set()
+    again_rows = [dict(r) for r in store.rows.values()]
+    again = await rebase.run_rollback(**{**kwargs, "rows": again_rows}, dry_run=False)
+    assert again["contributions_failed"] == [] and again["contributions_reopened"] == 2
+    for spid in ("gone-1", "held-old"):
+        assert store.rows[spid]["status"] == "open"
+        assert contribs.rows[spid]["status"] == "active"
+        assert contribs.rows[spid]["close_seq"] == 3.0
 
 
 @pytest.mark.asyncio

@@ -2053,6 +2053,8 @@ class BinanceFuturesExchange:
             "side": result.get("side"),
             "type": order_type,
             "amount": total_qty or order.amount,
+            # exchange-reported executed quantity (None when the response carries none)
+            "executed_qty": result.get("executedQty"),
             "fill_price": fill_price,
             "total_value": total_quote_qty,
             "fees": self._calculate_fees(fills),

@@ -5143,13 +5143,12 @@ class Dispatcher:
                                 else "rolled_back_partial"
                             )
                             # #915: an accepted (NEW) or partial close does not prove the side is flat. The entry is
-                            # dropped only after a FILLED close and a flat position read, else it stays open.
+                            # dropped only after a FILLED close that covers filled_qty, else it stays open.
                             await pending_entries_module.settle_after_rollback(
                                 order,
                                 self.exchange,
-                                (rollback_result.get("close_result") or {}).get(
-                                    "status"
-                                ),
+                                rollback_result.get("close_result"),
+                                filled_qty,
                             )
 
                         except Exception as rollback_error:

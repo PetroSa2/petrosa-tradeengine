@@ -452,7 +452,7 @@ async def _run_entry(
         or {
             "status": "success",
             "position_closed": True,
-            "close_result": {"status": "FILLED"},
+            "close_result": {"status": "FILLED", "executed_qty": "1.5"},
         }
     )
     if isinstance(positions, Exception):
@@ -526,17 +526,19 @@ async def test_failed_legs_roll_back_and_drop_the_record(pending_entry_store):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("close_status", "positions", "reason"),
+    ("close", "reason"),
     [
-        ("NEW", [], "rollback_close_new"),
-        ("PARTIALLY_FILLED", [], "rollback_close_partially_filled"),
-        (None, [], "rollback_close_unknown"),
-        ("FILLED", OSError("down"), "rollback_position_unreadable"),
-        ("FILLED", LONG_POSITION, "rollback_position_not_flat"),
+        ({"status": "NEW"}, "rollback_close_new"),
+        (
+            {"status": "PARTIALLY_FILLED", "executed_qty": "0.5"},
+            "rollback_close_partially_filled",
+        ),
+        (None, "rollback_close_unknown"),
+        ({"status": "FILLED", "executed_qty": "0.5"}, "rollback_close_short"),
     ],
 )
-async def test_an_accepted_or_partial_close_never_drops_the_entry(
-    pending_entry_store, close_status, positions, reason
+async def test_an_accepted_partial_or_short_close_never_drops_the_entry(
+    pending_entry_store, close, reason
 ):
     order = _live_order()
     send = AsyncMock(return_value={"status": "filled", "order_id": "42", "amount": 1.5})
@@ -547,13 +549,37 @@ async def test_an_accepted_or_partial_close_never_drops_the_entry(
         close_result={
             "status": "success",
             "position_closed": True,
-            "close_result": {"status": close_status} if close_status else None,
+            "close_result": close,
         },
-        positions=positions,
     )
     row = pending_entry_store.rows[order.client_order_id]
     assert row["status"] == "needs_protection"
     assert row["data"]["reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_full_rollback_is_dropped_while_other_strategies_hold_the_side(
+    pending_entry_store, caplog
+):
+    order = _live_order()
+    send = AsyncMock(return_value={"status": "filled", "order_id": "42", "amount": 1.5})
+    other_strategies = [
+        {"symbol": "BTCUSDT", "positionSide": "LONG", "positionAmt": "3.0"}
+    ]
+    with caplog.at_level(logging.ERROR):
+        await _run_entry(
+            order,
+            send,
+            place_legs=AsyncMock(side_effect=RuntimeError("oco")),
+            close_result={
+                "status": "success",
+                "position_closed": True,
+                "close_result": {"status": "FILLED", "executed_qty": "1.5"},
+            },
+            positions=other_strategies,
+        )
+    assert pending_entry_store.rows[order.client_order_id]["status"] == "dropped"
+    assert "[CRITICAL]" not in caplog.text
 
 
 @pytest.mark.asyncio

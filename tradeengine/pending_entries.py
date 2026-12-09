@@ -209,25 +209,38 @@ async def read_position_qty(exchange: Any, order: Any, symbol: str) -> float | N
     return total
 
 
-async def settle_after_rollback(order: Any, exchange: Any, close_status: Any) -> None:
-    """After a rollback close: drop the entry only for a confirmed FULL terminal close AND an authoritative flat
-    position read. An accepted (NEW) or partial close, a position still standing, or an unreadable position keeps
-    the row open as needs_protection."""
+async def settle_after_rollback(
+    order: Any, exchange: Any, close_result: Any, filled_qty: float
+) -> None:
+    """After a rollback close: drop the entry only for a confirmed FULL terminal close, that is a FILLED close
+    order whose executed quantity covers the quantity the rollback set out to close. A NEW, partial, unknown or
+    short close keeps the row open as needs_protection.
+
+    The whole-side position read is NOT the gate: other strategies hold the same side, and the rollback closes
+    only this entry's quantity. It is logged for the operator.
+    """
     if not is_tracked(order):
         return
-    status = str(close_status or "").upper()
+    close = close_result if isinstance(close_result, dict) else {}
+    status = str(close.get("status") or "").upper()
     if status != "FILLED":
         await mark_needs_protection(
             order, f"rollback_close_{status.lower() or 'unknown'}"
         )
         return
-    qty = await read_position_qty(exchange, order, order.symbol)
-    if qty is None:
-        await mark_needs_protection(order, "rollback_position_unreadable")
-    elif qty > 0:
-        await mark_needs_protection(order, "rollback_position_not_flat")
-    else:
-        await mark_dropped(order, "atomic_rollback_oco_failure")
+    executed = _number(close.get("executed_qty")) or _number(close.get("amount"))
+    if executed <= 0 or executed < filled_qty * (1 - 1e-6):
+        await mark_needs_protection(order, "rollback_close_short")
+        return
+    side_qty = await read_position_qty(exchange, order, order.symbol)
+    logger.info(
+        "pending entry %s: rollback close filled %s (side %s now holds %s, other strategies included)",
+        order.client_order_id,
+        executed,
+        _side_of(order),
+        side_qty,
+    )
+    await mark_dropped(order, "atomic_rollback_oco_failure")
 
 
 async def mark_needs_protection(order: Any, reason: str) -> None:

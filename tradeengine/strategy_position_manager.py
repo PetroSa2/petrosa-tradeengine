@@ -554,6 +554,11 @@ class StrategyPositionManager:
                 else None
             )
 
+            # #921: capture this close's values before any await; a concurrent
+            # close mutates the shared position meanwhile.
+            close_seq = float(closed_quantity)
+            realized_pnl_pct = position["realized_pnl_pct"]
+
             # Persist to Data Manager
             await self._update_strategy_position_closure(strategy_position_id, position)
 
@@ -563,12 +568,13 @@ class StrategyPositionManager:
                     strategy_position_id,
                     exit_price_decimal,
                     net_pnl,
-                    position["realized_pnl_pct"],
+                    realized_pnl_pct,
                     close_reason,
                     exit_quantity=exit_quantity,
                     trade_id=trade_id,
                     exit_fee=exit_fee_value,
                     exit_order_id=exit_order_id,
+                    close_seq=close_seq,
                 )
 
             # Update exchange position
@@ -940,6 +946,7 @@ class StrategyPositionManager:
         trade_id: str | None = None,
         exit_fee: Decimal = Decimal("0"),
         exit_order_id: str | None = None,
+        close_seq: float | None = None,
     ) -> None:
         """Close contribution record when strategy position closes"""
         update_data = {
@@ -952,11 +959,10 @@ class StrategyPositionManager:
             "exit_order_id": exit_order_id,
             "exit_fee": exit_fee,
             "close_reason": close_reason,
-            # #921: cumulative closed quantity; restart-safe and monotonic per
-            # position, so the write can refuse a stale retry.
-            "close_seq": self.strategy_positions.get(strategy_position_id, {}).get(
-                "exit_quantity"
-            ),
+            # #921: this close's cumulative closed quantity (captured by the
+            # caller); restart-safe and monotonic, so the write refuses stale
+            # retries.
+            "close_seq": close_seq,
         }
         result = await self._persist_call(
             "update_position_contribution",

@@ -1205,3 +1205,46 @@ async def test_close_exchange_fill_logs_excess_and_does_not_cross_hedge_side():
     assert result["unattributed"] == 1
     assert manager.strategy_positions["short"]["status"] == "open"
     warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_closes_send_distinct_close_seq_921():
+    """Two closes overlap across the closure await; each must carry its own
+    cumulative quantity as close_seq, not the later shared value."""
+    import asyncio
+
+    manager = StrategyPositionManager()
+    spid = str(uuid.uuid4())
+    manager.strategy_positions[spid] = {
+        "strategy_position_id": spid,
+        "strategy_id": "strategy-a",
+        "symbol": "BTCUSDT",
+        "side": "LONG",
+        "entry_quantity": 2.0,
+        "entry_price": 100.0,
+        "status": "open",
+        "exchange_position_key": "BTCUSDT_LONG",
+    }
+    gate = asyncio.Event()
+    entered = 0
+
+    async def slow_closure(*_args):
+        nonlocal entered
+        entered += 1
+        if entered == 2:
+            gate.set()
+        await gate.wait()
+
+    close_contribution = AsyncMock()
+    with (
+        patch.object(manager, "_update_strategy_position_closure", slow_closure),
+        patch.object(manager, "_close_contribution", close_contribution),
+        patch.object(manager, "_reduce_exchange_position", AsyncMock()),
+    ):
+        await asyncio.gather(
+            manager.close_strategy_position(spid, 110.0, exit_quantity=1.0),
+            manager.close_strategy_position(spid, 120.0, exit_quantity=1.0),
+        )
+
+    seqs = sorted(c.kwargs["close_seq"] for c in close_contribution.await_args_list)
+    assert seqs == [1.0, 2.0]

@@ -108,9 +108,7 @@ jobs:
       with:
         context: .
         push: true
-        tags: |
-          yurisa2/petrosa-tradeengine:candidate-${{ github.run_id }}-${{ github.run_attempt }}
-          yurisa2/petrosa-tradeengine:latest
+        tags: yurisa2/petrosa-tradeengine:candidate-${{ github.run_id }}-${{ github.run_attempt }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
         build-args: |

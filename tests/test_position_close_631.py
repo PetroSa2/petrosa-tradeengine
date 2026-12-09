@@ -26,6 +26,8 @@ def _manager(quantity: float = 2.0, side: str = "LONG") -> PositionManager:
             "status": "open",
         }
     }
+    # A loaded baseline: the ledger is seeded before any fill is booked.
+    manager._seed_ledger(datetime.now(UTC).date().isoformat(), 0)
     return manager
 
 

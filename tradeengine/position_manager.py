@@ -196,6 +196,8 @@ class PositionManager:
         # Fills that open a position, per entry order: VWAP price, summed fee, trade ids (#737)
         self.entry_fills = EntryFillAggregator()
         self._fill_ledger: dict[str, Decimal] = {}
+        # Fills booked while a day's stored value was unknown (see _apply_to_ledger).
+        self._pending_fills: dict[str, Decimal] = {}
         self._store_reachable = False
         self._store_health_task: asyncio.Task[None] | None = None
         self._entry_persist_failures_consecutive = 0
@@ -406,7 +408,7 @@ class PositionManager:
                 self.daily_pnl = float(daily_pnl)
                 # Seed the ledger so fills booked after a restart add to the
                 # day's persisted P&L instead of replacing it.
-                self._fill_ledger[today.isoformat()] = _decimal(daily_pnl)
+                self._seed_ledger(today.isoformat(), daily_pnl)
                 self._daily_pnl_refresh_stale = False
                 logger.info(
                     "Loaded daily P&L from MongoDB trading store: %s", self.daily_pnl
@@ -453,7 +455,7 @@ class PositionManager:
                     )
 
             self.daily_pnl = 0.0
-            self._fill_ledger[today.isoformat()] = Decimal("0")
+            self._seed_ledger(today.isoformat(), 0)
             self._daily_pnl_date = today
             # The next account refresh captures the new day's base. Keeping
             # this unset prevents yesterday's intraday balance from becoming
@@ -1275,29 +1277,44 @@ class PositionManager:
     ) -> None:
         """Book one fill exactly once on its exchange UTC day."""
         day = fill_time.astimezone(UTC).date().isoformat()
-        if day not in self._fill_ledger and day != self._daily_pnl_date.isoformat():
-            # A late fill for a past day: seed from the stored value so the
-            # persisted total is not replaced. Skip the fill if it is unknown.
+        if not await self._apply_to_ledger(
+            day, realized_pnl - fee_cost_usdt(commission, fee_asset, f"day={day}")
+        ):
+            return
+        try:
+            await position_client.update_daily_pnl(day, float(self._fill_ledger[day]))
+        except Exception as exc:
+            logger.error("Failed to persist fill ledger for %s: %s", day, exc)
+
+    def _seed_ledger(self, day: str, stored: Any) -> None:
+        """Seed a day's ledger from the stored value plus fills seen before it."""
+        self._fill_ledger[day] = _decimal(stored) + self._pending_fills.pop(
+            day, Decimal("0")
+        )
+
+    async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
+        """Add a fill to the day's ledger, seeding it from the store first.
+
+        Returns False (nothing persisted) while the stored value is unknown;
+        the delta is kept and added when the day is seeded.
+        """
+        if day not in self._fill_ledger:
             try:
                 stored = await position_client.get_daily_pnl(day)
             except Exception as exc:
                 stored = None
                 logger.error("Failed to read daily P&L for %s: %s", day, exc)
             if stored is None:
-                logger.error("Skipping late fill for %s: no stored daily P&L", day)
-                return
-            self._fill_ledger[day] = _decimal(stored)
-        self._fill_ledger[day] = (
-            self._fill_ledger.get(day, Decimal("0"))
-            + realized_pnl
-            - fee_cost_usdt(commission, fee_asset, f"day={day}")
-        )
+                self._pending_fills[day] = (
+                    self._pending_fills.get(day, Decimal("0")) + delta
+                )
+                logger.error("Daily P&L for %s unseeded; fill held, not persisted", day)
+                return False
+            self._seed_ledger(day, stored)
+        self._fill_ledger[day] += delta
         if day == self._daily_pnl_date.isoformat():
             self.daily_pnl = float(self._fill_ledger[day])
-        try:
-            await position_client.update_daily_pnl(day, float(self._fill_ledger[day]))
-        except Exception as exc:
-            logger.error("Failed to persist fill ledger for %s: %s", day, exc)
+        return True
 
     async def update_position_risk_orders(
         self,
@@ -1523,8 +1540,14 @@ class PositionManager:
                 "pnl_after_fees": None
                 if cumulative_pnl is None
                 else float(cumulative_pnl)
-                - float(_decimal(record.get("commission_total", 0.0)))
-                - float(cumulative_commission),
+                - float(
+                    fee_cost_usdt(
+                        record.get("commission_total", 0.0),
+                        record.get("fee_asset") or record.get("commission_asset"),
+                        "record",
+                    )
+                )
+                - float(fee_cost_usdt(cumulative_commission, fee_asset, "exit")),
                 "duration_seconds": duration_seconds,
                 "close_reason": close_reason,
                 "close_actor": close_actor
@@ -1562,11 +1585,8 @@ class PositionManager:
                 if fee_known
                 else Decimal("0")
             )
-            self._fill_ledger[booking_day] = (
-                self._fill_ledger.get(booking_day, Decimal("0")) + fill_value
-            )
-            if booking_day == self._daily_pnl_date.isoformat():
-                self.daily_pnl = float(self._fill_ledger[booking_day])
+            seeded = await self._apply_to_ledger(booking_day, fill_value)
+            if seeded and booking_day == self._daily_pnl_date.isoformat():
                 await position_client.update_daily_pnl(booking_day, self.daily_pnl)
                 total_daily_pnl_usd.labels(
                     exchange=record.get("exchange", "binance")
@@ -2274,7 +2294,8 @@ class PositionManager:
             if daily_pnl is not None:
                 self.daily_pnl = float(daily_pnl)
                 # The startup load may have failed; seed so later fills add.
-                self._fill_ledger.setdefault(today, _decimal(daily_pnl))
+                if today not in self._fill_ledger:
+                    self._seed_ledger(today, daily_pnl)
                 self._daily_pnl_refresh_stale = False
             else:
                 self._daily_pnl_refresh_stale = True

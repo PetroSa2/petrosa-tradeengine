@@ -15,7 +15,9 @@ Rows inside the grace period are always kept. A one-way (``BOTH``) key is skippe
 audited in ``strategy_metadata.reconcile_rebase`` with the row's previous values and the ``run_id``, so a run can
 be rolled back from those fields alone (:func:`build_rollback_update`).
 
-No order is placed, cancelled or amended: the only writes are strategy-row updates through data-manager.
+When a row is closed, its active ``position_contributions`` record is closed in the same run (#924), with the
+row's reason and realized P&L (null when unattributed); the rollback reopens it. No order is placed, cancelled
+or amended: the only writes are strategy-row and contribution updates through data-manager.
 """
 
 from __future__ import annotations
@@ -304,6 +306,53 @@ def build_rollback_update(row: dict[str, Any], run_id: str) -> dict[str, Any] | 
     return update
 
 
+#: The contribution fields a closure changes; the rollback nulls them again.
+_CONTRIBUTION_CLOSE_FIELDS = (
+    "exit_time",
+    "exit_price",
+    "exit_order_id",
+    "exit_fee",
+    "trade_id",
+    "contribution_pnl",
+    "contribution_pnl_pct",
+    "close_seq",
+)
+
+
+def build_contribution_close_update(
+    row_update: dict[str, Any], reason: str, at: datetime
+) -> dict[str, Any]:
+    """#924: the contribution close that goes with the row closure ``row_update`` (same reason, same P&L)."""
+    return {
+        "status": "closed",
+        "exit_time": at,
+        "close_reason": reason,
+        "exit_price": row_update.get("exit_price"),
+        "contribution_pnl": row_update.get("realized_pnl"),
+        "contribution_pnl_pct": row_update.get("realized_pnl_pct"),
+    }
+
+
+def build_contribution_reopen_update(
+    contribution: dict[str, Any], reason: str | None
+) -> dict[str, Any] | None:
+    """#924: undo a rebase close of ``contribution``; None unless it is closed with the run's reason."""
+    if contribution.get("status") != "closed" or contribution.get("close_reason") != (
+        reason
+    ):
+        return None
+    return {
+        "status": "active",
+        "close_reason": None,
+        **{f: None for f in _CONTRIBUTION_CLOSE_FIELDS},
+    }
+
+
+async def _active_contributions(list_contributions: Any, spid: str) -> list[dict]:
+    rows = await list_contributions(spid)
+    return [c for c in rows if c.get("status") == "active"]
+
+
 def coverage_update(entry: dict[str, Any], run_id: str, at: datetime) -> dict[str, Any]:
     row = entry["row"]
     metadata = dict(row.get("strategy_metadata") or {})
@@ -329,8 +378,14 @@ async def run_rebase(
     max_closures: int = 2000,
     grace_seconds: int = DEFAULT_GRACE_SECONDS,
     now: datetime | None = None,
+    list_contributions: Any = None,
+    update_contribution: Any = None,
 ) -> dict[str, Any]:
-    """Plan and (unless ``dry_run``) apply. ``update_row(strategy_position_id, update) -> bool``."""
+    """Plan and (unless ``dry_run``) apply. ``update_row(strategy_position_id, update) -> bool``.
+
+    #924: with ``list_contributions(spid) -> list`` and ``update_contribution(spid, update) -> bool`` each
+    closed row's active contributions are closed in the same run; a dry run reports which would be.
+    """
     at = now or datetime.now(UTC)
     plans = plan_rebase(rows, exchange_quantities, at, grace_seconds)
     closures = sum(len(p.close) for p in plans)
@@ -345,6 +400,15 @@ async def run_rebase(
         "max_closures": max_closures,
     }
     if dry_run:
+        if list_contributions is not None:
+            report["contributions_to_close"] = [
+                str(c.get("contribution_id") or c.get("strategy_position_id"))
+                for plan in plans
+                for row in plan.close
+                for c in await _active_contributions(
+                    list_contributions, str(row["strategy_position_id"])
+                )
+            ]
         return report
     if closures > max_closures:
         report["refused"] = f"{closures} closures exceed max_closures={max_closures}"
@@ -352,6 +416,8 @@ async def run_rebase(
 
     closed: dict[str, int] = defaultdict(int)
     failed: list[str] = []
+    contributions_closed = 0
+    contributions_failed: list[str] = []
     trades_cache: dict[str, Any] = {}
     for plan in plans:
         for row in sorted(plan.close, key=lambda r: _entry_time(r) or at):
@@ -373,6 +439,15 @@ async def run_rebase(
                 failed.append(spid)
                 continue
             manager.strategy_positions.pop(spid, None)
+            if list_contributions is not None and update_contribution is not None:
+                if await _active_contributions(list_contributions, spid):
+                    contribution_update = build_contribution_close_update(
+                        update, str(plan.reason), at
+                    )
+                    if await update_contribution(spid, contribution_update):
+                        contributions_closed += 1
+                    else:
+                        contributions_failed.append(spid)
             strategy_position_external_close_total.labels(
                 ledger="strategy_positions",
                 pnl_source=str(closure.get("pnl_source")),
@@ -389,21 +464,36 @@ async def run_rebase(
                 manager.strategy_positions[spid]["strategy_metadata"] = update[
                     "strategy_metadata"
                 ]
-    report.update({"closed": dict(closed), "failed": failed})
+    report.update(
+        {
+            "closed": dict(closed),
+            "failed": failed,
+            "contributions_closed": contributions_closed,
+            "contributions_failed": contributions_failed,
+        }
+    )
     logger.warning(
-        "STRATEGY_POSITION_REBASE run_id=%s closed=%s failed=%d kept=%d",
+        "STRATEGY_POSITION_REBASE run_id=%s closed=%s failed=%d contributions=%d/%d kept=%d",
         run_id,
         dict(closed),
         len(failed),
+        contributions_closed,
+        len(contributions_failed),
         report["rows_kept"],
     )
     return report
 
 
 async def run_rollback(
-    *, rows: list[dict[str, Any]], update_row: Any, run_id: str, dry_run: bool = True
+    *,
+    rows: list[dict[str, Any]],
+    update_row: Any,
+    run_id: str,
+    dry_run: bool = True,
+    list_contributions: Any = None,
+    update_contribution: Any = None,
 ) -> dict[str, Any]:
-    """Restore every row closed by ``run_id`` from its own audit record."""
+    """Restore every row closed by ``run_id`` from its own audit record, and (#924) its contributions."""
     targets = [(r, build_rollback_update(r, run_id)) for r in rows]
     targets = [(r, u) for r, u in targets if u is not None]
     report: dict[str, Any] = {
@@ -411,19 +501,49 @@ async def run_rollback(
         "dry_run": dry_run,
         "rows": len(targets),
     }
+
+    reasons = {
+        str(r["strategy_position_id"]): r["strategy_metadata"]["reconcile_rebase"].get(
+            "reason"
+        )
+        for r, _ in targets
+    }
+
+    async def reopenable(spid: str) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+        if list_contributions is None:
+            return []
+        found = await list_contributions(spid)
+        pairs = [(c, build_contribution_reopen_update(c, reasons[spid])) for c in found]
+        return [(c, u) for c, u in pairs if u is not None]
+
     if dry_run:
+        if list_contributions is not None:
+            report["contributions"] = sum([len(await reopenable(s)) for s in reasons])
         return report
-    failed = [
-        str(r["strategy_position_id"])
-        for r, u in targets
-        if not await update_row(str(r["strategy_position_id"]), u)
-    ]
+    failed: list[str] = []
+    contributions_reopened = 0
+    contributions_failed: list[str] = []
+    for r, u in targets:
+        spid = str(r["strategy_position_id"])
+        if not await update_row(spid, u):
+            failed.append(spid)
+            continue
+        if list_contributions is not None and update_contribution is not None:
+            for _, reopen in await reopenable(spid):
+                if await update_contribution(spid, reopen):
+                    contributions_reopened += 1
+                else:
+                    contributions_failed.append(spid)
     report["failed"] = failed
+    report["contributions_reopened"] = contributions_reopened
+    report["contributions_failed"] = contributions_failed
     logger.warning(
-        "STRATEGY_POSITION_REBASE_ROLLBACK run_id=%s restored=%d failed=%d",
+        "STRATEGY_POSITION_REBASE_ROLLBACK run_id=%s restored=%d failed=%d contributions=%d/%d",
         run_id,
         len(targets) - len(failed),
         len(failed),
+        contributions_reopened,
+        len(contributions_failed),
     )
     return report
 

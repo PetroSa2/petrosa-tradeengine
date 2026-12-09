@@ -371,6 +371,18 @@ class DataManagerPositionClient:
             "update_position_contribution",
         )
 
+    async def list_position_contributions(
+        self, strategy_position_id: str
+    ) -> list[dict[str, Any]]:
+        """#924: the contribution records of one strategy position. Raises on a read failure."""
+        response = await self.data_manager_client._client.query(
+            database="mongodb",
+            collection="position_contributions",
+            filter={"strategy_position_id": strategy_position_id},
+            limit=50,
+        )
+        return (response or {}).get("data") or []
+
     async def _update_contribution_cas(
         self, strategy_position_id: str, update_data: dict[str, Any]
     ) -> PersistResult:

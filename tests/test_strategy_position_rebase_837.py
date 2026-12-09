@@ -496,3 +496,163 @@ async def test_the_repair_endpoint_reads_with_data_managers_filter_contract(
     assert response.status_code == 200, response.text
     assert response.json()["dry_run"] is True
     assert seen == [{"strategy_metadata.reconcile_rebase.run_id": "rebase-x"}]
+
+
+# --- #924: the rebase closes the linked active contributions in the same run ------------------
+
+
+class _Contribs:
+    def __init__(self, spids):
+        self.rows = {
+            s: {
+                "strategy_position_id": s,
+                "contribution_id": f"c-{s}",
+                "status": "active",
+            }
+            for s in spids
+        }
+        self.writes: list[tuple[str, dict]] = []
+
+    async def list(self, spid: str):
+        return [dict(self.rows[spid])] if spid in self.rows else []
+
+    async def update(self, spid: str, update: dict) -> bool:
+        self.writes.append((spid, update))
+        self.rows[spid].update(update)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_contributions_dry_run_reports_and_changes_nothing():
+    rows, held = _fixture()
+    contribs = _Contribs(["gone-1", "held-old", "held-new"])
+    report = await rebase.run_rebase(
+        rows=rows,
+        exchange_quantities=held,
+        update_row=_Store(rows).update_row,
+        manager=SimpleNamespace(strategy_positions={}),
+        fills_fetcher=AsyncMock(return_value=[]),
+        run_id="r5",
+        now=NOW,
+        list_contributions=contribs.list,
+        update_contribution=contribs.update,
+    )
+    assert sorted(report["contributions_to_close"]) == ["c-gone-1", "c-held-old"]
+    assert contribs.writes == []
+
+
+@pytest.mark.asyncio
+async def test_apply_closes_contributions_of_closed_rows_and_rollback_reopens_them():
+    rows, held = _fixture()
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1", "held-old", "held-new"])
+    kwargs = {
+        "list_contributions": contribs.list,
+        "update_contribution": contribs.update,
+    }
+    report = await rebase.run_rebase(
+        rows=rows,
+        exchange_quantities=held,
+        update_row=store.update_row,
+        manager=SimpleNamespace(strategy_positions={}),
+        fills_fetcher=AsyncMock(return_value=[]),
+        run_id="r6",
+        dry_run=False,
+        now=NOW,
+        **kwargs,
+    )
+    assert report["contributions_closed"] == 2 and report["contributions_failed"] == []
+    assert contribs.rows["held-old"]["status"] == "closed"
+    assert contribs.rows["held-old"]["close_reason"] == "exceeds_exchange_quantity"
+    assert contribs.rows["held-old"]["exit_time"] == NOW
+    assert contribs.rows["gone-1"]["close_reason"] == "no_exchange_position"
+    assert contribs.rows["held-new"]["status"] == "active"  # kept row untouched
+
+    persisted = [dict(r) for r in store.rows.values()]
+    dry = await rebase.run_rollback(
+        rows=persisted, update_row=store.update_row, run_id="r6", **kwargs
+    )
+    assert dry["contributions"] == 2
+    assert contribs.rows["held-old"]["status"] == "closed"
+    done = await rebase.run_rollback(
+        rows=persisted,
+        update_row=store.update_row,
+        run_id="r6",
+        dry_run=False,
+        **kwargs,
+    )
+    assert done["contributions_reopened"] == 2 and done["failed"] == []
+    for spid in ("gone-1", "held-old"):
+        assert store.rows[spid]["status"] == "open"
+        assert contribs.rows[spid]["status"] == "active"
+        assert contribs.rows[spid]["close_reason"] is None
+        assert contribs.rows[spid]["exit_time"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_contribution_closed_for_another_reason_is_not_reopened():
+    contribution = {"status": "closed", "close_reason": "stop_loss"}
+    assert (
+        rebase.build_contribution_reopen_update(contribution, "no_exchange_position")
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_position_contributions_are_read_by_strategy_position_id():
+    client = DataManagerPositionClient.__new__(DataManagerPositionClient)
+    query = AsyncMock(return_value={"data": [{"status": "active"}]})
+    client.data_manager_client = SimpleNamespace(_client=SimpleNamespace(query=query))
+    assert await client.list_position_contributions("sp-1") == [{"status": "active"}]
+    assert query.await_args.kwargs["filter"] == {"strategy_position_id": "sp-1"}
+
+
+@pytest.mark.asyncio
+async def test_the_endpoints_wire_contributions_through_the_position_client(
+    monkeypatch,
+):
+    from fastapi.testclient import TestClient
+
+    import shared.mysql_client as mysql_client
+    import tradeengine.api as api
+
+    rows, _ = _fixture()
+    rows = [r for r in rows if r["strategy_position_id"] == "gone-1"]
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1"])
+
+    class Client:
+        async def list_open_strategy_positions(self, statuses):
+            return [r for r in store.rows.values() if r["status"] in statuses]
+
+        async def list_strategy_positions(self, filter):
+            return list(store.rows.values())
+
+        async def update_strategy_position(self, spid, update):
+            return SimpleNamespace(ok=await store.update_row(spid, update))
+
+        async def list_position_contributions(self, spid):
+            return await contribs.list(spid)
+
+        async def update_position_contribution(self, spid, update):
+            return SimpleNamespace(ok=await contribs.update(spid, update))
+
+    monkeypatch.setattr(mysql_client, "position_client", Client())
+    truth = SimpleNamespace(is_ready=True, get_positions=lambda: {})
+    monkeypatch.setattr(api._strategy_position_manager, "exchange_truth_store", truth)
+    monkeypatch.setattr(
+        api.binance_exchange, "fetch_user_trades_since", AsyncMock(return_value=[])
+    )
+    http = TestClient(api.app)
+
+    applied = http.post("/admin/strategy-positions/rebase?dry_run=false&run_id=e1")
+    assert applied.status_code == 200, applied.text
+    assert applied.json()["contributions_closed"] == 1
+    assert contribs.rows["gone-1"]["status"] == "closed"
+
+    undone = http.post(
+        "/admin/strategy-positions/rebase/rollback?run_id=e1&dry_run=false"
+    )
+    assert undone.status_code == 200, undone.text
+    assert undone.json()["contributions_reopened"] == 1
+    assert contribs.rows["gone-1"]["status"] == "active"

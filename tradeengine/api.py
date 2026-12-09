@@ -1860,6 +1860,14 @@ async def rebase_strategy_positions(
         )
         return bool(result.ok)
 
+    async def update_contribution(
+        strategy_position_id: str, update: dict[str, Any]
+    ) -> bool:
+        result = await strategy_store.update_position_contribution(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
     return await run_rebase(
         rows=rows,
         exchange_quantities=exchange_quantities,
@@ -1869,6 +1877,8 @@ async def rebase_strategy_positions(
         run_id=run_id or f"rebase-{datetime.now(UTC):%Y%m%dT%H%M%SZ}",
         dry_run=dry_run,
         max_closures=max_closures,
+        list_contributions=strategy_store.list_position_contributions,
+        update_contribution=update_contribution,
     )
 
 
@@ -1924,8 +1934,21 @@ async def rollback_strategy_positions_rebase(
         )
         return bool(result.ok)
 
+    async def update_contribution(
+        strategy_position_id: str, update: dict[str, Any]
+    ) -> bool:
+        result = await strategy_store.update_position_contribution(
+            strategy_position_id, update
+        )
+        return bool(result.ok)
+
     return await run_rollback(
-        rows=rows, update_row=update_row, run_id=run_id, dry_run=dry_run
+        rows=rows,
+        update_row=update_row,
+        run_id=run_id,
+        dry_run=dry_run,
+        list_contributions=strategy_store.list_position_contributions,
+        update_contribution=update_contribution,
     )
 
 

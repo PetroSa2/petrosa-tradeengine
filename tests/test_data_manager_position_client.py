@@ -353,8 +353,15 @@ class TestRestartSafeClose921:
                 "sp-1", Decimal("51000"), 10.0, 2.0, "take_profit"
             )
 
-        call = position_client.data_manager_client._client.update_one.call_args.kwargs
-        assert call["collection"] == "position_contributions"
-        assert call["filter"] == {"strategy_position_id": "sp-1", "status": "active"}
-        assert call["update"]["status"] == "closed"
+            # scale-out then final close: second close must still match
+            await manager._close_contribution(
+                "sp-1", Decimal("52000"), 5.0, 1.0, "take_profit"
+            )
+
+        calls = position_client.data_manager_client._client.update_one.call_args_list
+        assert len(calls) == 2
+        for call in calls:
+            assert call.kwargs["collection"] == "position_contributions"
+            assert call.kwargs["filter"] == {"strategy_position_id": "sp-1"}
+        assert calls[1].kwargs["update"]["exit_price"] == 52000.0
         assert manager.strategy_positions["sp-1"]["decision_id"] == "dec-1"

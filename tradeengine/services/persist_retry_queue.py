@@ -222,6 +222,12 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
         position_id = str(kwargs.pop("_retry_position_id", ""))
         return await client.update_position(position_id, kwargs)
 
+    async def _retry_update_contribution(**kwargs: Any) -> Any:
+        # #921: contributions are keyed by strategy_position_id, not by the
+        # positions-collection position_id that update_position writes.
+        spid = str(kwargs.pop("_retry_position_id", ""))
+        return await client.update_position_contribution(spid, kwargs)
+
     async def _retry_update_position_risk_orders(**kwargs: Any) -> Any:
         position_id = str(kwargs.pop("_retry_position_id", ""))
         return await client.update_position_risk_orders(position_id, kwargs)
@@ -237,7 +243,7 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
     queue.register("update_position_risk_orders", _retry_update_position_risk_orders)
     queue.register("upsert_position", _retry_upsert_position)
     queue.register("update_strategy_position", _retry_update_position)
-    queue.register("update_position_contribution", _retry_update_position)
+    queue.register("update_position_contribution", _retry_update_contribution)
 
 
 # Module-level singleton — wired up in api.py startup

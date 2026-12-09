@@ -221,14 +221,13 @@ class DataManagerPositionClient:
         data: dict[str, Any],
         columns: frozenset[str],
         operation: str,
-        extra_filter: dict[str, Any] | None = None,
     ) -> PersistResult:
         update = self._columns(data, columns)
         try:
             response = await self.data_manager_client._client.update_one(
                 database="mongodb",
                 collection=collection,
-                filter={key: value, **(extra_filter or {})},
+                filter={key: value},
                 update=update,
             )
             count = int(
@@ -350,7 +349,7 @@ class DataManagerPositionClient:
     async def update_position_contribution(
         self, strategy_position_id: str, update_data: dict[str, Any]
     ) -> PersistResult:
-        """Close the active contribution of a strategy position (#921).
+        """Update the contribution of a strategy position (#921).
 
         Matched by strategy_position_id, not the in-memory uuid contribution_id,
         so it still works after a restart.
@@ -362,7 +361,6 @@ class DataManagerPositionClient:
             update_data,
             self._CONTRIBUTION_COLUMNS,
             "update_position_contribution",
-            extra_filter={"status": "active"},
         )
 
     async def create_position(self, position_data: dict[str, Any]) -> PersistResult:

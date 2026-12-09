@@ -526,6 +526,32 @@ class TestRegisterDefaultHandlers:
         )
 
     @pytest.mark.asyncio
+    async def test_contribution_retry_uses_contribution_update_921(self):
+        """Contribution retries must reach update_position_contribution (keyed
+        by strategy_position_id), never the positions-collection update."""
+        q = PersistRetryQueue()
+        mock_client = MagicMock()
+        mock_client.update_position = AsyncMock(return_value=PersistResult(ok=False))
+        mock_client.update_position_contribution = AsyncMock(
+            return_value=PersistResult(ok=True)
+        )
+        register_default_handlers(q, mock_client)
+
+        pw = PendingWrite(
+            operation="update_position_contribution",
+            data={"status": "closed", "_retry_position_id": "sp-1"},
+            symbol="BTCUSDT",
+            position_id="sp-1",
+        )
+        result = await q._try_one(pw)
+
+        assert result is True
+        mock_client.update_position_contribution.assert_awaited_once_with(
+            "sp-1", {"status": "closed"}
+        )
+        mock_client.update_position.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_update_position_risk_orders_retry_extracts_position_id(self):
         q = PersistRetryQueue()
         mock_client = MagicMock()

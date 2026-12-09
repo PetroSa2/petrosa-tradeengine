@@ -420,6 +420,13 @@ position_close_persist_failures_total = Counter(
     ["symbol", "position_side"],
 )
 
+# Close PATCH answered 404: the row is gone, so a retry cannot succeed.
+position_close_patch_404_total = Counter(
+    "tradeengine_position_close_patch_404_total",
+    "Position close PATCH rejected with 404 and not retried",
+    ["symbol", "position_side"],
+)
+
 # #480 — StrategyPositionManager ghost evictions. A strategy position is a
 # "ghost" when StrategyPositionManager has it open but no matching position
 # exists in the ExchangeTruthStore. The reconciler removes ghosts older than

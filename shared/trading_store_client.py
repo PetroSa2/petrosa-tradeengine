@@ -230,6 +230,7 @@ class TradingStoreClient:
                 reason="transient" if is_transient_error(exc) else "permanent",
                 operation="update_position",
                 position_id=position_id,
+                status_code=getattr(exc, "status_code", None),
             )
 
     async def update_position_risk_orders(

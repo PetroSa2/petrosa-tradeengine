@@ -108,3 +108,45 @@ async def test_failed_catch_up_write_is_retried_next_refresh(pm, first_write):
     assert yesterday not in pm._unpersisted_days
     written = [c.args for c in update.await_args_list if c.args[0] == yesterday]
     assert written == [(yesterday, -57.0), (yesterday, -57.0)]
+
+
+@pytest.mark.asyncio
+async def test_catch_up_seeds_zero_when_day_has_no_row(pm):
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    pm._daily_pnl_date = datetime.now(UTC).date()
+    pm._pending_fills[yesterday] = Decimal("-7")
+    update = AsyncMock(return_value=MagicMock(ok=True))
+    get = AsyncMock(side_effect=lambda day: None if day == yesterday else 0.0)
+    with (
+        patch("tradeengine.position_manager.position_client.get_daily_pnl", get),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", update),
+    ):
+        await pm._catch_up_held_days()
+
+    assert pm._fill_ledger[yesterday] == Decimal("-7")
+    assert (yesterday, -7.0) in [c.args for c in update.await_args_list]
+    assert yesterday not in pm._pending_fills
+
+
+@pytest.mark.asyncio
+async def test_fill_during_catch_up_read_keeps_both(pm):
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    pm._daily_pnl_date = datetime.now(UTC).date()
+    pm._pending_fills[yesterday] = Decimal("-7")
+    update = AsyncMock(return_value=MagicMock(ok=True))
+    reads = 0
+
+    async def get(day):
+        nonlocal reads
+        reads += 1
+        if reads == 1:  # catch-up read: a fill seeds the day while it is pending
+            await pm._apply_to_ledger(day, Decimal("-1"))
+        return -50.0
+
+    with (
+        patch("tradeengine.position_manager.position_client.get_daily_pnl", get),
+        patch("tradeengine.position_manager.position_client.update_daily_pnl", update),
+    ):
+        await pm._catch_up_held_days()
+
+    assert pm._fill_ledger[yesterday] == Decimal("-58")

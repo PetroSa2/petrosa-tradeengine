@@ -1351,13 +1351,17 @@ class PositionManager:
             except Exception as exc:
                 stored = None
                 logger.error("Failed to read daily P&L for %s: %s", day, exc)
-            if stored is None:
-                self._pending_fills[day] = (
-                    self._pending_fills.get(day, Decimal("0")) + delta
-                )
-                logger.error("Daily P&L for %s unseeded; fill held, not persisted", day)
-                return False
-            self._seed_ledger(day, stored)
+            # Re-check after the await: a concurrent seed must not be overwritten.
+            if day not in self._fill_ledger:
+                if stored is None:
+                    self._pending_fills[day] = (
+                        self._pending_fills.get(day, Decimal("0")) + delta
+                    )
+                    logger.error(
+                        "Daily P&L for %s unseeded; fill held, not persisted", day
+                    )
+                    return False
+                self._seed_ledger(day, stored)
         self._fill_ledger[day] += delta
         if day == self._daily_pnl_date.isoformat():
             self.daily_pnl = float(self._fill_ledger[day])
@@ -2348,8 +2352,11 @@ class PositionManager:
             except Exception as exc:
                 logger.error("Catch-up read of daily P&L for %s failed: %s", day, exc)
                 continue
-            if stored is not None:
-                await self._persist_merged(day, self._seed_ledger(day, stored))
+            # Re-check after the await: a concurrent fill may have seeded the day.
+            if day in self._fill_ledger:
+                continue
+            # No stored row (None) means zero; read errors were skipped above.
+            await self._persist_merged(day, self._seed_ledger(day, stored or 0))
 
     async def _refresh_daily_pnl_from_store(self) -> None:
         """Refresh daily P&L from the MongoDB-backed trading store.

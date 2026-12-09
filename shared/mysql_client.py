@@ -372,16 +372,28 @@ class DataManagerPositionClient:
         )
 
     async def list_position_contributions(
-        self, strategy_position_id: str
+        self, strategy_position_id: str, *, page_size: int = 50, max_rows: int = 500
     ) -> list[dict[str, Any]]:
-        """#924: the contribution records of one strategy position. Raises on a read failure."""
-        response = await self.data_manager_client._client.query(
-            database="mongodb",
-            collection="position_contributions",
-            filter={"strategy_position_id": strategy_position_id},
-            limit=50,
-        )
-        return (response or {}).get("data") or []
+        """#924: every contribution record of one strategy position, paged. Raises on a read failure."""
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            response = await self.data_manager_client._client.query(
+                database="mongodb",
+                collection="position_contributions",
+                filter={"strategy_position_id": strategy_position_id},
+                limit=page_size,
+                offset=offset,
+            )
+            page = (response or {}).get("data") or []
+            rows.extend(page)
+            if len(rows) > max_rows:
+                raise RuntimeError(
+                    f"position_contributions read exceeded max_rows={max_rows}"
+                )
+            if len(page) < page_size:
+                return rows
+            offset += page_size
 
     async def _update_contribution_cas(
         self, strategy_position_id: str, update_data: dict[str, Any]

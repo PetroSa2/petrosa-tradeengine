@@ -508,15 +508,24 @@ class _Contribs:
                 "strategy_position_id": s,
                 "contribution_id": f"c-{s}",
                 "status": "active",
+                "close_seq": 3.0,  # partial-close history the rollback must keep
+                "exit_fee": 0.25,
+                "trade_id": f"t-{s}",
             }
             for s in spids
         }
         self.writes: list[tuple[str, dict]] = []
+        self.unreadable: set[str] = set()
+        self.unwritable: set[str] = set()
 
     async def list(self, spid: str):
+        if spid in self.unreadable:
+            raise RuntimeError("data-manager down")
         return [dict(self.rows[spid])] if spid in self.rows else []
 
     async def update(self, spid: str, update: dict) -> bool:
+        if spid in self.unwritable:
+            return False
         self.writes.append((spid, update))
         self.rows[spid].update(update)
         return True
@@ -587,15 +596,20 @@ async def test_apply_closes_contributions_of_closed_rows_and_rollback_reopens_th
         assert contribs.rows[spid]["status"] == "active"
         assert contribs.rows[spid]["close_reason"] is None
         assert contribs.rows[spid]["exit_time"] is None
+        # the pre-rebase history comes back exactly, not nulled
+        assert contribs.rows[spid]["close_seq"] == 3.0
+        assert contribs.rows[spid]["exit_fee"] == 0.25
+        assert contribs.rows[spid]["trade_id"] == f"t-{spid}"
 
 
 @pytest.mark.asyncio
 async def test_a_contribution_closed_for_another_reason_is_not_reopened():
     contribution = {"status": "closed", "close_reason": "stop_loss"}
-    assert (
-        rebase.build_contribution_reopen_update(contribution, "no_exchange_position")
-        is None
-    )
+    audit = {
+        "reason": "no_exchange_position",
+        "prev_contribution": {"status": "active"},
+    }
+    assert rebase.build_contribution_reopen_update(contribution, audit) is None
 
 
 @pytest.mark.asyncio
@@ -656,3 +670,162 @@ async def test_the_endpoints_wire_contributions_through_the_position_client(
     assert undone.status_code == 200, undone.text
     assert undone.json()["contributions_reopened"] == 1
     assert contribs.rows["gone-1"]["status"] == "active"
+
+
+def _apply_kwargs(store, contribs):
+    return {
+        "rows": list(store.rows.values()),
+        "exchange_quantities": {("ETHUSDT", "LONG"): Decimal("0.05")},
+        "update_row": store.update_row,
+        "manager": SimpleNamespace(strategy_positions={}),
+        "fills_fetcher": AsyncMock(return_value=[]),
+        "dry_run": False,
+        "now": NOW,
+        "list_contributions": contribs.list,
+        "update_contribution": contribs.update,
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_contribution_leaves_its_row_open_and_the_run_continues():
+    rows, _ = _fixture()
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1", "held-old"])
+    contribs.unreadable = {"gone-1"}
+    report = await rebase.run_rebase(run_id="u1", **_apply_kwargs(store, contribs))
+    assert report["contributions_unread"] == ["gone-1"]
+    assert store.rows["gone-1"]["status"] == "open"  # planned again next run
+    assert store.rows["held-old"]["status"] == "closed_externally"
+    assert contribs.rows["held-old"]["status"] == "closed"
+    dry = await rebase.run_rebase(
+        run_id="u2", **{**_apply_kwargs(store, contribs), "dry_run": True}
+    )
+    assert dry["contributions_unread"] == ["gone-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_contribution_write_is_reported_and_a_repair_run_closes_it():
+    rows, _ = _fixture()
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1", "held-old"])
+    contribs.unwritable = {"gone-1"}
+    report = await rebase.run_rebase(run_id="f1", **_apply_kwargs(store, contribs))
+    assert report["contributions_failed"] == ["gone-1"]
+    assert report["contributions_closed"] == 1  # the run went on to the next row
+    assert store.rows["gone-1"]["status"] == "closed_externally"
+    assert contribs.rows["gone-1"]["status"] == "active"
+
+    persisted = [dict(r) for r in store.rows.values()]
+    repair_kwargs = {
+        "rows": persisted,
+        "list_contributions": contribs.list,
+        "update_contribution": contribs.update,
+        "run_id": "f1",
+    }
+    dry = await rebase.run_contribution_repair(**repair_kwargs)
+    assert (
+        dry["to_close"] == ["gone-1"] and contribs.rows["gone-1"]["status"] == "active"
+    )
+    contribs.unwritable = set()
+    done = await rebase.run_contribution_repair(**repair_kwargs, dry_run=False)
+    assert done["closed"] == ["gone-1"] and done["failed"] == []
+    assert contribs.rows["gone-1"]["status"] == "closed"
+    assert contribs.rows["gone-1"]["close_reason"] == "no_exchange_position"
+    again = await rebase.run_contribution_repair(**repair_kwargs, dry_run=False)
+    assert again["to_close"] == []  # nothing active left
+
+
+@pytest.mark.asyncio
+async def test_repair_reports_an_unreadable_or_unwritable_contribution_and_skips_other_runs():
+    rows, _ = _fixture()
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1", "held-old"])
+    await rebase.run_rebase(run_id="g1", **_apply_kwargs(store, contribs))
+    for c in contribs.rows.values():
+        c["status"] = "active"
+    contribs.unreadable = {"gone-1"}
+    contribs.unwritable = {"held-old"}
+    kwargs = {
+        "rows": [dict(r) for r in store.rows.values()],
+        "list_contributions": contribs.list,
+        "update_contribution": contribs.update,
+        "dry_run": False,
+    }
+    report = await rebase.run_contribution_repair(run_id="g1", **kwargs)
+    assert sorted(report["failed"]) == ["gone-1", "held-old"]
+    other = await rebase.run_contribution_repair(run_id="someone-else", **kwargs)
+    assert other["to_close"] == []
+
+
+@pytest.mark.asyncio
+async def test_rollback_reports_a_contribution_it_cannot_read_or_write():
+    rows, _ = _fixture()
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1", "held-old"])
+    await rebase.run_rebase(run_id="b1", **_apply_kwargs(store, contribs))
+    persisted = [dict(r) for r in store.rows.values()]
+    contribs.unreadable = {"gone-1"}
+    contribs.unwritable = {"held-old"}
+    kwargs = {
+        "rows": persisted,
+        "update_row": store.update_row,
+        "run_id": "b1",
+        "list_contributions": contribs.list,
+        "update_contribution": contribs.update,
+    }
+    dry = await rebase.run_rollback(**kwargs)
+    assert dry["contributions_unread"] == ["gone-1"]
+    done = await rebase.run_rollback(**kwargs, dry_run=False)
+    assert sorted(done["contributions_failed"]) == ["gone-1", "held-old"]
+    assert done["failed"] == []  # the rows themselves were restored
+
+
+@pytest.mark.asyncio
+async def test_position_contributions_are_paged_and_never_truncated():
+    client = DataManagerPositionClient.__new__(DataManagerPositionClient)
+    pages = [{"data": [{"i": 1}, {"i": 2}]}, {"data": [{"i": 3}]}]
+    query = AsyncMock(side_effect=pages)
+    client.data_manager_client = SimpleNamespace(_client=SimpleNamespace(query=query))
+    rows = await client.list_position_contributions("sp-1", page_size=2)
+    assert [r["i"] for r in rows] == [1, 2, 3]
+    assert query.await_args_list[1].kwargs["offset"] == 2
+    query = AsyncMock(return_value={"data": [{"i": 1}, {"i": 2}]})
+    client.data_manager_client = SimpleNamespace(_client=SimpleNamespace(query=query))
+    with pytest.raises(RuntimeError, match="max_rows"):
+        await client.list_position_contributions("sp-1", page_size=2, max_rows=3)
+
+
+@pytest.mark.asyncio
+async def test_the_repair_contributions_endpoint_closes_what_the_run_missed(
+    monkeypatch,
+):
+    from fastapi.testclient import TestClient
+
+    import shared.mysql_client as mysql_client
+    import tradeengine.api as api
+
+    rows, _ = _fixture()
+    store = _Store([r for r in rows if r["strategy_position_id"] == "gone-1"])
+    contribs = _Contribs(["gone-1"])
+    contribs.unwritable = {"gone-1"}
+    await rebase.run_rebase(run_id="e2", **_apply_kwargs(store, contribs))
+    contribs.unwritable = set()
+
+    class Client:
+        async def list_strategy_positions(self, filter):
+            return list(store.rows.values())
+
+        async def list_position_contributions(self, spid):
+            return await contribs.list(spid)
+
+        async def update_position_contribution(self, spid, update):
+            return SimpleNamespace(ok=await contribs.update(spid, update))
+
+    monkeypatch.setattr(mysql_client, "position_client", Client())
+    http = TestClient(api.app)
+    url = "/admin/strategy-positions/rebase/repair-contributions?run_id=e2"
+    assert http.post(url).json()["to_close"] == ["gone-1"]
+    done = http.post(url + "&dry_run=false")
+    assert done.status_code == 200, done.text
+    assert done.json()["closed"] == ["gone-1"]
+    assert contribs.rows["gone-1"]["status"] == "closed"

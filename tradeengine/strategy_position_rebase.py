@@ -15,7 +15,9 @@ Rows inside the grace period are always kept. A one-way (``BOTH``) key is skippe
 audited in ``strategy_metadata.reconcile_rebase`` with the row's previous values and the ``run_id``, so a run can
 be rolled back from those fields alone (:func:`build_rollback_update`).
 
-No order is placed, cancelled or amended: the only writes are strategy-row updates through data-manager.
+When a row is closed, its active ``position_contributions`` record is closed in the same run (#924), with the
+row's reason and realized P&L (null when unattributed); the rollback reopens it. No order is placed, cancelled
+or amended: the only writes are strategy-row and contribution updates through data-manager.
 """
 
 from __future__ import annotations
@@ -227,8 +229,13 @@ def build_closure_update(
     closure: dict[str, Any],
     run_id: str,
     at: datetime,
+    contribution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The data-manager update that closes ``row``, with everything needed to undo it."""
+    """The data-manager update that closes ``row``, with everything needed to undo it.
+
+    ``contribution`` (#924) is the row's active contribution before the close; its restorable fields are kept
+    in the audit so the rollback puts back exactly what was there (partial-close history included).
+    """
     metadata = dict(row.get("strategy_metadata") or {})
     metadata["reconcile_rebase"] = {
         "run_id": run_id,
@@ -239,6 +246,10 @@ def build_closure_update(
         "prev_fields": {f: _iso(row.get(f)) for f in RESTORABLE_FIELDS},
         "prev_external_close": metadata.get("external_close"),
     }
+    if contribution is not None:
+        metadata["reconcile_rebase"]["prev_contribution"] = {
+            f: _iso(contribution.get(f)) for f in _CONTRIBUTION_RESTORABLE_FIELDS
+        }
     fields, record = _closure_fields(row, reason, closure, at)
     metadata["external_close"] = record
     return {
@@ -304,6 +315,67 @@ def build_rollback_update(row: dict[str, Any], run_id: str) -> dict[str, Any] | 
     return update
 
 
+#: The contribution fields a closure changes; their previous values are kept for the rollback.
+_CONTRIBUTION_RESTORABLE_FIELDS = (
+    "status",
+    "close_reason",
+    "exit_time",
+    "exit_price",
+    "exit_order_id",
+    "exit_fee",
+    "trade_id",
+    "contribution_pnl",
+    "contribution_pnl_pct",
+    "close_seq",
+)
+
+
+def build_contribution_close_update(
+    row_update: dict[str, Any], reason: str, at: datetime
+) -> dict[str, Any]:
+    """#924: the contribution close that goes with the row closure ``row_update`` (same reason, same P&L)."""
+    return {
+        "status": "closed",
+        "exit_time": at,
+        "close_reason": reason,
+        "exit_price": row_update.get("exit_price"),
+        "contribution_pnl": row_update.get("realized_pnl"),
+        "contribution_pnl_pct": row_update.get("realized_pnl_pct"),
+    }
+
+
+def build_contribution_reopen_update(
+    contribution: dict[str, Any], audit: dict[str, Any]
+) -> dict[str, Any] | None:
+    """#924: restore the contribution to its pre-run values; None unless it is still closed by this run.
+
+    None too when the audit holds no snapshot (the row had no active contribution): nothing to restore.
+    """
+    previous = audit.get("prev_contribution")
+    if (
+        not previous
+        or contribution.get("status") != "closed"
+        or contribution.get("close_reason") != audit.get("reason")
+    ):
+        return None
+    return dict(previous)
+
+
+async def _active_contribution(list_contributions: Any, spid: str) -> dict | None:
+    """The row's active contribution. shortcut: one per position, as the manager writes them; the update is
+    keyed by strategy_position_id, so a second active record would need a contribution_id key first."""
+    rows = await list_contributions(spid)
+    return next((c for c in rows if c.get("status") == "active"), None)
+
+
+async def _safe_update(update_contribution: Any, spid: str, update: dict) -> bool:
+    try:
+        return bool(await update_contribution(spid, update))
+    except Exception as exc:
+        logger.error("Contribution update failed %s: %s", spid, exc)
+        return False
+
+
 def coverage_update(entry: dict[str, Any], run_id: str, at: datetime) -> dict[str, Any]:
     row = entry["row"]
     metadata = dict(row.get("strategy_metadata") or {})
@@ -329,8 +401,14 @@ async def run_rebase(
     max_closures: int = 2000,
     grace_seconds: int = DEFAULT_GRACE_SECONDS,
     now: datetime | None = None,
+    list_contributions: Any = None,
+    update_contribution: Any = None,
 ) -> dict[str, Any]:
-    """Plan and (unless ``dry_run``) apply. ``update_row(strategy_position_id, update) -> bool``."""
+    """Plan and (unless ``dry_run``) apply. ``update_row(strategy_position_id, update) -> bool``.
+
+    #924: with ``list_contributions(spid) -> list`` and ``update_contribution(spid, update) -> bool`` each
+    closed row's active contributions are closed in the same run; a dry run reports which would be.
+    """
     at = now or datetime.now(UTC)
     plans = plan_rebase(rows, exchange_quantities, at, grace_seconds)
     closures = sum(len(p.close) for p in plans)
@@ -345,6 +423,22 @@ async def run_rebase(
         "max_closures": max_closures,
     }
     if dry_run:
+        if list_contributions is not None:
+            would_close: list[str] = []
+            unread: list[str] = []
+            for plan in plans:
+                for row in plan.close:
+                    spid = str(row["strategy_position_id"])
+                    try:
+                        found = await _active_contribution(list_contributions, spid)
+                    except Exception as exc:
+                        logger.error("Contribution read failed %s: %s", spid, exc)
+                        unread.append(spid)
+                        continue
+                    if found:
+                        would_close.append(str(found.get("contribution_id") or spid))
+            report["contributions_to_close"] = would_close
+            report["contributions_unread"] = unread
         return report
     if closures > max_closures:
         report["refused"] = f"{closures} closures exceed max_closures={max_closures}"
@@ -352,7 +446,11 @@ async def run_rebase(
 
     closed: dict[str, int] = defaultdict(int)
     failed: list[str] = []
+    contributions_closed = 0
+    contributions_failed: list[str] = []
+    contributions_unread: list[str] = []
     trades_cache: dict[str, Any] = {}
+    with_contributions = list_contributions is not None and update_contribution
     for plan in plans:
         for row in sorted(plan.close, key=lambda r: _entry_time(r) or at):
             spid = str(row["strategy_position_id"])
@@ -368,11 +466,33 @@ async def run_rebase(
                     "pnl_source": PNL_SOURCE_UNATTRIBUTED,
                     "reason": REASON_EXCEEDS_EXCHANGE_QUANTITY,
                 }
-            update = build_closure_update(row, str(plan.reason), closure, run_id, at)
+            contribution = None
+            if with_contributions:
+                try:
+                    contribution = await _active_contribution(list_contributions, spid)
+                except Exception as exc:
+                    # Closing the row without the contribution's snapshot would leave nothing to restore or
+                    # retry from: leave the row open, the next run plans it again.
+                    logger.error("Contribution read failed %s: %s", spid, exc)
+                    contributions_unread.append(spid)
+                    continue
+            update = build_closure_update(
+                row, str(plan.reason), closure, run_id, at, contribution
+            )
             if not await update_row(spid, update):
                 failed.append(spid)
                 continue
             manager.strategy_positions.pop(spid, None)
+            if contribution is not None:
+                contribution_update = build_contribution_close_update(
+                    update, str(plan.reason), at
+                )
+                if await _safe_update(update_contribution, spid, contribution_update):
+                    contributions_closed += 1
+                else:
+                    # Row closed, contribution still active: the audit holds its snapshot, so
+                    # run_contribution_repair(run_id) closes it later.
+                    contributions_failed.append(spid)
             strategy_position_external_close_total.labels(
                 ledger="strategy_positions",
                 pnl_source=str(closure.get("pnl_source")),
@@ -389,21 +509,37 @@ async def run_rebase(
                 manager.strategy_positions[spid]["strategy_metadata"] = update[
                     "strategy_metadata"
                 ]
-    report.update({"closed": dict(closed), "failed": failed})
+    report.update(
+        {
+            "closed": dict(closed),
+            "failed": failed,
+            "contributions_closed": contributions_closed,
+            "contributions_failed": contributions_failed,
+            "contributions_unread": contributions_unread,
+        }
+    )
     logger.warning(
-        "STRATEGY_POSITION_REBASE run_id=%s closed=%s failed=%d kept=%d",
+        "STRATEGY_POSITION_REBASE run_id=%s closed=%s failed=%d contributions=%d/%d kept=%d",
         run_id,
         dict(closed),
         len(failed),
+        contributions_closed,
+        len(contributions_failed),
         report["rows_kept"],
     )
     return report
 
 
 async def run_rollback(
-    *, rows: list[dict[str, Any]], update_row: Any, run_id: str, dry_run: bool = True
+    *,
+    rows: list[dict[str, Any]],
+    update_row: Any,
+    run_id: str,
+    dry_run: bool = True,
+    list_contributions: Any = None,
+    update_contribution: Any = None,
 ) -> dict[str, Any]:
-    """Restore every row closed by ``run_id`` from its own audit record."""
+    """Restore every row closed by ``run_id`` from its own audit record, and (#924) its contributions."""
     targets = [(r, build_rollback_update(r, run_id)) for r in rows]
     targets = [(r, u) for r, u in targets if u is not None]
     report: dict[str, Any] = {
@@ -411,20 +547,118 @@ async def run_rollback(
         "dry_run": dry_run,
         "rows": len(targets),
     }
+
+    audits = {
+        str(r["strategy_position_id"]): dict(r["strategy_metadata"]["reconcile_rebase"])
+        for r, _ in targets
+    }
+
+    async def reopenable(spid: str) -> list[dict[str, Any]]:
+        if list_contributions is None or "prev_contribution" not in audits[spid]:
+            return []
+        found = await list_contributions(spid)
+        updates = [build_contribution_reopen_update(c, audits[spid]) for c in found]
+        return [u for u in updates if u is not None]
+
     if dry_run:
+        counted = 0
+        unread: list[str] = []
+        for spid in audits:
+            try:
+                counted += len(await reopenable(spid))
+            except Exception as exc:
+                logger.error("Contribution read failed %s: %s", spid, exc)
+                unread.append(spid)
+        if list_contributions is not None:
+            report["contributions"] = counted
+            report["contributions_unread"] = unread
         return report
-    failed = [
-        str(r["strategy_position_id"])
-        for r, u in targets
-        if not await update_row(str(r["strategy_position_id"]), u)
-    ]
+    failed: list[str] = []
+    contributions_reopened = 0
+    contributions_failed: list[str] = []
+    for r, u in targets:
+        spid = str(r["strategy_position_id"])
+        # The contribution goes first: the row's audit (prev_contribution) is what a re-run needs, and the row
+        # update removes it. A contribution that cannot be restored leaves its row closed and audited.
+        try:
+            reopens = await reopenable(spid) if update_contribution else []
+        except Exception as exc:
+            logger.error("Contribution read failed %s: %s", spid, exc)
+            contributions_failed.append(spid)
+            continue
+        reopened = [
+            await _safe_update(update_contribution, spid, reopen) for reopen in reopens
+        ]
+        if not all(reopened):
+            contributions_failed.append(spid)
+            continue
+        contributions_reopened += len(reopened)
+        if not await update_row(spid, u):
+            failed.append(spid)
     report["failed"] = failed
+    report["contributions_reopened"] = contributions_reopened
+    report["contributions_failed"] = contributions_failed
     logger.warning(
-        "STRATEGY_POSITION_REBASE_ROLLBACK run_id=%s restored=%d failed=%d",
+        "STRATEGY_POSITION_REBASE_ROLLBACK run_id=%s restored=%d failed=%d contributions=%d/%d",
         run_id,
-        len(targets) - len(failed),
+        len(targets) - len(failed) - len(contributions_failed),
         len(failed),
+        contributions_reopened,
+        len(contributions_failed),
     )
+    return report
+
+
+async def run_contribution_repair(
+    *,
+    rows: list[dict[str, Any]],
+    list_contributions: Any,
+    update_contribution: Any,
+    run_id: str,
+    dry_run: bool = True,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """#924: close the active contributions of rows ``run_id`` closed, when the run's own write missed them."""
+    at = now or datetime.now(UTC)
+    report: dict[str, Any] = {
+        "run_id": run_id,
+        "dry_run": dry_run,
+        "to_close": [],
+        "closed": [],
+        "failed": [],
+    }
+    for row in rows:
+        metadata = row.get("strategy_metadata") or {}
+        audit = metadata.get("reconcile_rebase") or {}
+        if (
+            audit.get("run_id") != run_id
+            or row.get("status") != "closed_externally"
+            or "prev_contribution" not in audit
+        ):
+            continue
+        spid = str(row["strategy_position_id"])
+        try:
+            if await _active_contribution(list_contributions, spid) is None:
+                continue
+        except Exception as exc:
+            logger.error("Contribution read failed %s: %s", spid, exc)
+            report["failed"].append(spid)
+            continue
+        report["to_close"].append(spid)
+        if dry_run:
+            continue
+        attributed = (metadata.get("external_close") or {}).get(
+            "pnl_source"
+        ) == PNL_SOURCE_EXCHANGE_FILLS
+        update = build_contribution_close_update(
+            row if attributed else {},
+            str(audit.get("reason")),
+            row.get("exit_time") or at,
+        )
+        if await _safe_update(update_contribution, spid, update):
+            report["closed"].append(spid)
+        else:
+            report["failed"].append(spid)
     return report
 
 

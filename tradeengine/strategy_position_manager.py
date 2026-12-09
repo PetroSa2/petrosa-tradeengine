@@ -498,11 +498,12 @@ class StrategyPositionManager:
             entry_fee_total = _money(position.get("entry_fee"))
             exit_fee_value = _money(exit_fee)
             fee_for_close = (
-                (entry_fee_total * exit_quantity / entry_quantity) + exit_fee_value
+                abs(entry_fee_total * exit_quantity / entry_quantity)
+                + abs(exit_fee_value)
                 if entry_quantity and not pnl_unknown
                 else None
             )
-            net_pnl = None if gross_pnl is None else _money(gross_pnl + fee_for_close)
+            net_pnl = None if gross_pnl is None else _money(gross_pnl - fee_for_close)
             closed_quantity = _decimal(position.get("exit_quantity", 0)) + exit_quantity
 
             pnl_pct = (

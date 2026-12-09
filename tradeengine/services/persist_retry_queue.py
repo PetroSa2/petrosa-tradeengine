@@ -215,12 +215,35 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
     before enqueueing, and the wrappers below pop it back out.
     """
 
+    # #921: strategy-position and contribution writes live on the dedicated
+    # collections client, not on the trading-store client passed in here
+    # (TradingStoreClient has none of these methods).
+    from shared.mysql_client import position_client as strategy_client
+
     async def _retry_create_position(**kwargs: Any) -> Any:
         return await client.create_position(kwargs)
 
     async def _retry_update_position(**kwargs: Any) -> Any:
         position_id = str(kwargs.pop("_retry_position_id", ""))
         return await client.update_position(position_id, kwargs)
+
+    async def _retry_create_strategy_position(**kwargs: Any) -> Any:
+        kwargs.pop("_retry_position_id", None)
+        return await strategy_client.create_strategy_position(kwargs)
+
+    async def _retry_create_contribution(**kwargs: Any) -> Any:
+        kwargs.pop("_retry_position_id", None)
+        return await strategy_client.create_position_contribution(kwargs)
+
+    async def _retry_update_strategy_position(**kwargs: Any) -> Any:
+        spid = str(kwargs.pop("_retry_position_id", ""))
+        return await strategy_client.update_strategy_position(spid, kwargs)
+
+    async def _retry_update_contribution(**kwargs: Any) -> Any:
+        # Keyed by strategy_position_id; the client enforces close_seq at the
+        # write, so a stale retry is a no-op.
+        spid = str(kwargs.pop("_retry_position_id", ""))
+        return await strategy_client.update_position_contribution(spid, kwargs)
 
     async def _retry_update_position_risk_orders(**kwargs: Any) -> Any:
         position_id = str(kwargs.pop("_retry_position_id", ""))
@@ -231,13 +254,13 @@ def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:
         return await client.upsert_position(kwargs)
 
     queue.register("create_position", _retry_create_position)
-    queue.register("create_strategy_position", _retry_create_position)
-    queue.register("create_position_contribution", _retry_create_position)
+    queue.register("create_strategy_position", _retry_create_strategy_position)
+    queue.register("create_position_contribution", _retry_create_contribution)
     queue.register("update_position", _retry_update_position)
     queue.register("update_position_risk_orders", _retry_update_position_risk_orders)
     queue.register("upsert_position", _retry_upsert_position)
-    queue.register("update_strategy_position", _retry_update_position)
-    queue.register("update_position_contribution", _retry_update_position)
+    queue.register("update_strategy_position", _retry_update_strategy_position)
+    queue.register("update_position_contribution", _retry_update_contribution)
 
 
 # Module-level singleton — wired up in api.py startup

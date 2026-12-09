@@ -303,3 +303,161 @@ class TestPositionContractRequests:
             "exchange_positions",
             "position_contributions",
         ]
+
+
+class TestRestartSafeClose921:
+    """#921: decision_id persisted; contribution closed by strategy_position_id."""
+
+    @pytest.mark.asyncio
+    async def test_strategy_position_payload_carries_decision_id(self, position_client):
+        position_client.data_manager_client._client.insert_one = AsyncMock(
+            return_value={"inserted_id": "row-1"}
+        )
+
+        await position_client.create_strategy_position(
+            {
+                "strategy_position_id": "sp-1",
+                "symbol": "BTCUSDT",
+                "decision_id": "dec-1",
+            }
+        )
+
+        record = (
+            position_client.data_manager_client._client.insert_one.call_args.kwargs[
+                "record"
+            ]
+        )
+        assert record["decision_id"] == "dec-1"
+
+    @pytest.mark.asyncio
+    async def test_restart_close_matches_active_contribution(self, position_client):
+        """A fresh manager has no in-memory contributions; close must still match."""
+        from decimal import Decimal
+
+        from tradeengine.strategy_position_manager import StrategyPositionManager
+
+        position_client.data_manager_client._client.update_one = AsyncMock(
+            return_value={"updated_count": 1}
+        )
+        manager = StrategyPositionManager()
+        manager.strategy_positions["sp-1"] = {
+            "strategy_position_id": "sp-1",
+            "decision_id": "dec-1",
+            "exchange_position_key": "BTCUSDT_LONG",
+        }
+
+        with patch(
+            "tradeengine.strategy_position_manager.position_client", position_client
+        ):
+            await manager._close_contribution(
+                "sp-1", Decimal("51000"), 10.0, 2.0, "take_profit"
+            )
+
+            # scale-out then final close: second close must still match
+            await manager._close_contribution(
+                "sp-1", Decimal("52000"), 5.0, 1.0, "take_profit"
+            )
+
+        calls = position_client.data_manager_client._client.update_one.call_args_list
+        assert len(calls) == 2
+        for call in calls:
+            assert call.kwargs["collection"] == "position_contributions"
+            assert call.kwargs["filter"] == {"strategy_position_id": "sp-1"}
+        assert calls[1].kwargs["update"]["exit_price"] == 52000.0
+        assert manager.strategy_positions["sp-1"]["decision_id"] == "dec-1"
+
+
+class _FakeContributions:
+    """In-memory position_contributions doc behind the CAS client calls."""
+
+    def __init__(self, close_seq=None):
+        self.doc = {"strategy_position_id": "sp-1", "close_seq": close_seq}
+        self.before_cas = None  # hook: runs between the read and the CAS
+
+    async def query(self, database, collection, **kwargs):
+        return {"data": [{"close_seq": self.doc.get("close_seq")}]}
+
+    async def request(self, method, url, json=None, **kwargs):
+        if self.before_cas:
+            hook, self.before_cas = self.before_cas, None
+            hook()
+        if all(self.doc.get(k) == v for k, v in json["filter"].items()):
+            self.doc.update(json["set"])
+            return {"matched": True}
+        return {"matched": False}
+
+
+class TestContributionCloseSeq921:
+    @pytest.mark.asyncio
+    async def test_stale_queued_retry_after_final_close_is_noop(self, position_client):
+        """Scale-out fails and is queued; final close lands; retry drains."""
+        store = _FakeContributions()
+        position_client.data_manager_client._client = store
+
+        final = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 52000.0, "close_seq": 2.0}
+        )
+        stale = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 51000.0, "close_seq": 1.0}
+        )
+
+        assert final.ok is True
+        assert stale.ok is True
+        assert store.doc["exit_price"] == 52000.0
+        assert store.doc["close_seq"] == 2.0
+
+    @pytest.mark.asyncio
+    async def test_retry_that_goes_stale_in_flight_does_not_overwrite(
+        self, position_client
+    ):
+        """The newer close lands between the stale write's read and its CAS."""
+        store = _FakeContributions()
+        position_client.data_manager_client._client = store
+
+        def newer_close_lands():
+            store.doc.update({"exit_price": 52000.0, "close_seq": 2.0})
+
+        store.before_cas = newer_close_lands
+        result = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 51000.0, "close_seq": 1.0}
+        )
+
+        assert result.ok is True
+        assert store.doc["exit_price"] == 52000.0
+        assert store.doc["close_seq"] == 2.0
+
+    @pytest.mark.asyncio
+    async def test_newer_close_lands_over_older(self, position_client):
+        store = _FakeContributions(close_seq=1.0)
+        position_client.data_manager_client._client = store
+
+        result = await position_client.update_position_contribution(
+            "sp-1", {"exit_price": 52000.0, "close_seq": 2.0}
+        )
+
+        assert result.ok is True
+        assert store.doc["exit_price"] == 52000.0
+
+    @pytest.mark.asyncio
+    async def test_missing_contribution_is_a_failure(self, position_client):
+        client = position_client.data_manager_client._client
+        client.query = AsyncMock(return_value={"data": []})
+        client.request = AsyncMock()
+
+        result = await position_client.update_position_contribution(
+            "sp-1", {"close_seq": 1.0}
+        )
+
+        assert result.ok is False
+        client.request.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cas_error_is_a_failure(self, position_client):
+        client = position_client.data_manager_client._client
+        client.query = AsyncMock(side_effect=RuntimeError("down"))
+
+        result = await position_client.update_position_contribution(
+            "sp-1", {"close_seq": 1.0}
+        )
+
+        assert result.ok is False

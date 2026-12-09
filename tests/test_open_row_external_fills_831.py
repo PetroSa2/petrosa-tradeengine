@@ -183,9 +183,9 @@ async def test_real_position_manager_books_net_pnl_after_fees() -> None:
     assert data["status"] == "closed"
     assert data["pnl_unknown"] is False
     assert data["exit_price"] == 276.0
-    assert data["pnl"] == pytest.approx(0.3)  # (276 - 270) * 0.05
+    assert data["pnl"] == pytest.approx(0.5)  # the exchange's realizedPnl (#927)
     assert data["final_commission"] == pytest.approx(0.014)
-    assert data["pnl_after_fees"] == pytest.approx(0.3 - 0.014)
+    assert data["pnl_after_fees"] == pytest.approx(0.5 - 0.014)
 
 
 @pytest.mark.asyncio
@@ -207,7 +207,7 @@ async def test_bnb_commission_is_not_netted_as_usdt() -> None:
         await _reconciler(pm, fetcher).reconcile(_flat())
 
     data = update.await_args.args[1]
-    assert data["pnl"] == pytest.approx(0.3)  # the fill price is still used
+    assert data["pnl"] == pytest.approx(0.5)  # the exchange's realizedPnl (#927)
     assert data["fee_status"] == "unknown"  # the BNB fee is not converted
     assert data["fee_asset"] == "BNB"
     assert data["final_commission"] == 0.0  # nothing subtracted as if it were USDT

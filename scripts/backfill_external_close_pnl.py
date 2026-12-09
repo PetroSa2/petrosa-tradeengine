@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""One-shot backfill of exchange P&L for rows the reconciler closed without a price (#927).
+
+Input is two JSON files exported beforehand from read-only GETs: the closed position rows
+(``--rows``) and the symbols' Binance userTrades since the earliest entry (``--trades``). The
+script itself never calls the exchange or data-manager in a dry run.
+
+Dry run (the default) prints a manifest and the before/after totals and writes nothing.
+``--apply`` writes through the trading store, and only together with
+``--owner-approved``. A row is patched only when its closing fills are proven by the same
+guards the live reconciler uses; anything else is left untouched and listed with a reason.
+Re-running is safe: a row that already carries a price and known P&L, or this tool's marker, is
+skipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from collections import defaultdict
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tradeengine.external_close_fills import (  # noqa: E402
+    PNL_SOURCE_EXCHANGE_FILLS,
+    _dec,
+    _to_ms,
+    attribute_closing_fills,
+    attribute_shared_closing_fills,
+    net_realized_pnl,
+)
+
+MARKER = "backfill_927"
+CLUSTER_WINDOW_MS = 60_000
+
+
+def _is_candidate(row: dict[str, Any]) -> bool:
+    if row.get("backfill_source") == MARKER:
+        return False
+    no_price = row.get("exit_price") in (None, 0, "")
+    return row.get("status") == "closed" and (
+        bool(row.get("pnl_unknown")) or no_price or row.get("pnl") is None
+    )
+
+
+def _as_position(row: dict[str, Any]) -> dict[str, Any]:
+    qty = row.get("entry_quantity", row.get("original_quantity"))
+    return {
+        "strategy_position_id": str(row.get("position_id")),
+        "symbol": row.get("symbol"),
+        "side": str(row.get("position_side", "")).upper(),
+        "entry_time": row.get("entry_time"),
+        "entry_quantity": qty,
+        "exit_quantity": 0,
+        "entry_price": row.get("entry_price", row.get("avg_price")),
+        "entry_order_id": row.get("entry_order_id") or row.get("order_id"),
+    }
+
+
+def _clusters(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Rows of one symbol and side that were closed in the same reconcile pass."""
+    by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        by_key[(row.get("symbol"), str(row.get("position_side", "")).upper())].append(
+            row
+        )
+    out: list[list[dict[str, Any]]] = []
+    for members in by_key.values():
+        members.sort(key=lambda r: _to_ms(r.get("exit_time")) or 0)
+        current: list[dict[str, Any]] = []
+        last = 0
+        for row in members:
+            at = _to_ms(row.get("exit_time")) or 0
+            if current and at - last > CLUSTER_WINDOW_MS:
+                out.append(current)
+                current = []
+            current.append(row)
+            last = at
+        if current:
+            out.append(current)
+    return out
+
+
+def _patch(closure: dict[str, Any], spid: str) -> dict[str, Any]:
+    gross = _dec(closure["realized_pnl"]) or Decimal("0")
+    commission = closure.get("commission_by_asset") or {}
+    net = net_realized_pnl(closure)
+    patch: dict[str, Any] = {
+        "exit_price": float(closure["exit_price"]),
+        "pnl": float(gross),
+        "pnl_after_fees": None if net is None else float(net),
+        "pnl_unknown": False,
+        "fee_status": "known" if set(commission) == {"USDT"} else "unknown",
+        "fee_asset": ",".join(sorted(commission)) or None,
+        "trade_id": f"{MARKER}:{spid}:"
+        + ",".join(map(str, closure.get("exit_order_ids") or [])),
+        "backfill_source": MARKER,
+    }
+    if set(commission) == {"USDT"}:
+        patch["final_commission"] = float(commission["USDT"])
+    return patch
+
+
+def plan_backfill(
+    rows: list[dict[str, Any]], trades: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Manifest entries, one per candidate row: ``matched`` with a patch, or ``skipped`` with why."""
+    manifest: list[dict[str, Any]] = []
+    for row in rows:
+        if not _is_candidate(row) and row.get("backfill_source") == MARKER:
+            manifest.append(
+                {
+                    "position_id": row.get("position_id"),
+                    "status": "skipped",
+                    "reason": "already_backfilled",
+                }
+            )
+    candidates = [r for r in rows if _is_candidate(r)]
+    for cluster in _clusters(candidates):
+        positions = [_as_position(r) for r in cluster]
+        for row, position in zip(cluster, positions, strict=True):
+            if len(positions) == 1:
+                closure = attribute_closing_fills(position, trades, [])
+            else:
+                closure = attribute_shared_closing_fills(
+                    position, trades, positions, positions
+                )
+            spid = str(row.get("position_id"))
+            if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+                manifest.append(
+                    {
+                        "position_id": spid,
+                        "status": "skipped",
+                        "reason": closure.get("reason") or closure.get("pnl_source"),
+                    }
+                )
+                continue
+            manifest.append(
+                {
+                    "position_id": spid,
+                    "symbol": row.get("symbol"),
+                    "status": "matched",
+                    "before": {
+                        "exit_price": row.get("exit_price"),
+                        "pnl": row.get("pnl"),
+                    },
+                    "patch": _patch(closure, spid),
+                }
+            )
+    return manifest
+
+
+def day_total(trades: list[dict[str, Any]], day: str) -> Decimal:
+    """Σ realizedPnl minus USDT commission over the trades of one UTC day."""
+    total = Decimal("0")
+    for trade in trades:
+        ms = _to_ms(trade.get("time"))
+        if ms is None:
+            continue
+        if datetime.fromtimestamp(ms / 1000, tz=UTC).date().isoformat() != day:
+            continue
+        total += _dec(trade.get("realizedPnl")) or Decimal("0")
+        if str(trade.get("commissionAsset") or "USDT") == "USDT":
+            total -= _dec(trade.get("commission")) or Decimal("0")
+    return total
+
+
+def summarize(manifest: list[dict[str, Any]]) -> dict[str, Any]:
+    matched = [m for m in manifest if m["status"] == "matched"]
+    return {
+        "rows": len(manifest),
+        "matched": len(matched),
+        "skipped": len(manifest) - len(matched),
+        "pnl_before": sum(float(m["before"]["pnl"] or 0) for m in matched),
+        "pnl_after": sum(m["patch"]["pnl"] for m in matched),
+    }
+
+
+async def apply_manifest(
+    manifest: list[dict[str, Any]], day: str, daily_value: float
+) -> None:
+    from shared.trading_store_client import TradingStoreClient
+
+    store = TradingStoreClient()
+    await store.connect()
+    try:
+        for entry in manifest:
+            if entry["status"] != "matched":
+                continue
+            result = await store.update_position(entry["position_id"], entry["patch"])
+            if getattr(result, "ok", True) is False:
+                raise RuntimeError(f"patch failed for {entry['position_id']}")
+        await store.update_daily_pnl(day, daily_value)
+    finally:
+        await store.disconnect()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--date", required=True, help="UTC day, YYYY-MM-DD")
+    parser.add_argument("--rows", required=True, help="JSON list of closed rows")
+    parser.add_argument("--trades", required=True, help="JSON list of userTrades")
+    parser.add_argument("--apply", action="store_true", help="write (default: dry run)")
+    parser.add_argument("--owner-approved", action="store_true")
+    args = parser.parse_args(argv)
+    if args.apply and not args.owner_approved:
+        print("refusing --apply without --owner-approved", file=sys.stderr)
+        return 2
+    rows = json.loads(Path(args.rows).read_text())
+    trades = json.loads(Path(args.trades).read_text())
+    manifest = plan_backfill(rows, trades)
+    total = day_total(trades, args.date)
+    print(
+        json.dumps(
+            {
+                "mode": "apply" if args.apply else "dry-run",
+                "date": args.date,
+                "summary": summarize(manifest),
+                "daily_pnl_after": float(total),
+                "manifest": manifest,
+            },
+            indent=2,
+            default=str,
+        )
+    )
+    if args.apply:
+        asyncio.run(apply_manifest(manifest, args.date, float(total)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

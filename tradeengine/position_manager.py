@@ -199,6 +199,8 @@ class PositionManager:
         self._fill_ledger: dict[str, Decimal] = {}
         # Fills booked while a day's stored value was unknown (see _apply_to_ledger).
         self._pending_fills: dict[str, Decimal] = {}
+        # Days whose merged held fills have no confirmed write yet; retried on refresh.
+        self._unpersisted_days: set[str] = set()
         self._store_reachable = False
         self._store_health_task: asyncio.Task[None] | None = None
         self._entry_persist_failures_consecutive = 0
@@ -440,27 +442,29 @@ class PositionManager:
 
             previous_date = self._daily_pnl_date
             previous_pnl = self.daily_pnl
-            if previous_date is not None and previous_date != today:
-                # Fills held for the closing day must not be dropped.
-                previous_pnl += float(
-                    self._pending_fills.pop(previous_date.isoformat(), Decimal("0"))
-                )
+            # A closing day that was never seeded (store down since startup) has
+            # no known stored value: writing 0 plus held fills would overwrite it.
+            # Keep the held fills for when the day is seeded instead.
+            closing_seeded = (
+                previous_date is not None
+                and previous_date.isoformat() in self._fill_ledger
+            )
             previous_write_ok = True
             current_write_ok = True
 
-            if previous_date != today and previous_date is not None:
-                try:
-                    result = await position_client.update_daily_pnl(
-                        previous_date.isoformat(), previous_pnl
-                    )
-                    previous_write_ok = getattr(result, "ok", True) is not False
-                except Exception as exc:
-                    previous_write_ok = False
-                    logger.error(
-                        "Failed to persist closing daily P&L for %s: %s",
-                        previous_date,
-                        exc,
-                    )
+            if previous_date is not None and previous_date != today and closing_seeded:
+                closing_day = previous_date.isoformat()
+                # Fills held for the closing day must not be dropped: merge them
+                # into the ledger, then write through the retrying path. The
+                # write reads the live ledger, so a fill booked during the await
+                # is counted, and a failed write is retried on refresh.
+                self._fill_ledger[closing_day] += self._pending_fills.pop(
+                    closing_day, Decimal("0")
+                )
+                previous_pnl = float(self._fill_ledger[closing_day])
+                self._unpersisted_days.add(closing_day)
+                await self._persist_merged(closing_day, Decimal("0"))
+                previous_write_ok = closing_day not in self._unpersisted_days
 
             self._daily_pnl_date = today
             self.daily_pnl = 0.0
@@ -1310,13 +1314,27 @@ class PositionManager:
         return pending
 
     async def _persist_merged(self, day: str, pending: Decimal) -> None:
-        """Persist the day's total when held fills were merged into it."""
-        if pending == 0:
+        """Persist the day's total after held fills were merged into it.
+
+        The day stays marked until the write is confirmed (ok), so the next
+        refresh retries it after an exception or an ok=false result.
+        """
+        if pending != 0:
+            self._unpersisted_days.add(day)
+        if day not in self._unpersisted_days:
             return
+        snapshot = self._fill_ledger[day]
         try:
-            await position_client.update_daily_pnl(day, float(self._fill_ledger[day]))
+            result = await position_client.update_daily_pnl(day, float(snapshot))
         except Exception as exc:
             logger.error("Failed to persist merged ledger for %s: %s", day, exc)
+            return
+        if getattr(result, "ok", True) is False:
+            logger.error("Merged ledger write for %s not confirmed; will retry", day)
+            return
+        # A fill booked during the write is not in the stored value: stay marked.
+        if self._fill_ledger[day] == snapshot:
+            self._unpersisted_days.discard(day)
 
     async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
         """Add a fill to the day's ledger, seeding it from the store first.
@@ -1330,13 +1348,17 @@ class PositionManager:
             except Exception as exc:
                 stored = None
                 logger.error("Failed to read daily P&L for %s: %s", day, exc)
-            if stored is None:
-                self._pending_fills[day] = (
-                    self._pending_fills.get(day, Decimal("0")) + delta
-                )
-                logger.error("Daily P&L for %s unseeded; fill held, not persisted", day)
-                return False
-            self._seed_ledger(day, stored)
+            # Re-check after the await: a concurrent seed must not be overwritten.
+            if day not in self._fill_ledger:
+                if stored is None:
+                    self._pending_fills[day] = (
+                        self._pending_fills.get(day, Decimal("0")) + delta
+                    )
+                    logger.error(
+                        "Daily P&L for %s unseeded; fill held, not persisted", day
+                    )
+                    return False
+                self._seed_ledger(day, stored)
         self._fill_ledger[day] += delta
         if day == self._daily_pnl_date.isoformat():
             self.daily_pnl = float(self._fill_ledger[day])
@@ -2347,6 +2369,29 @@ class PositionManager:
 
         return True
 
+    async def _catch_up_held_days(self) -> None:
+        """Merge and persist fills held for past days once the store answers.
+
+        Without this a held closing day waits for a later same-day fill and
+        is lost on restart if none arrives.
+        """
+        today = datetime.now(UTC).date().isoformat()
+        for day in sorted(self._unpersisted_days):
+            await self._persist_merged(day, Decimal("0"))
+        for day in [d for d in self._pending_fills if d != today]:
+            if day in self._fill_ledger:
+                continue
+            try:
+                stored = await position_client.get_daily_pnl(day)
+            except Exception as exc:
+                logger.error("Catch-up read of daily P&L for %s failed: %s", day, exc)
+                continue
+            # Re-check after the await: a concurrent fill may have seeded the day.
+            if day in self._fill_ledger:
+                continue
+            # No stored row (None) means zero; read errors were skipped above.
+            await self._persist_merged(day, self._seed_ledger(day, stored or 0))
+
     async def _refresh_daily_pnl_from_store(self) -> None:
         """Refresh daily P&L from the MongoDB-backed trading store.
 
@@ -2355,6 +2400,7 @@ class PositionManager:
         try:
             if await self._roll_daily_pnl_if_new_day():
                 return
+            await self._catch_up_held_days()
             today = datetime.now(UTC).date().isoformat()
             daily_pnl = await position_client.get_daily_pnl(today)
             if daily_pnl is not None:

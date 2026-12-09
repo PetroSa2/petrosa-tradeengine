@@ -30,6 +30,7 @@ from shared.distributed_lock import (
     distributed_lock_manager,
 )
 from shared.logger import get_logger
+from tradeengine import pending_entries as pending_entries_module
 from tradeengine.commission_rates import commission_rates
 from tradeengine.entry_fills import EntryFillAggregator
 from tradeengine.exchange_truth_store import ExchangeTruthStore, UserDataStreamConsumer
@@ -329,6 +330,11 @@ class OCOManager:
         ] = {}  # exchange_position_key -> [oco_info, ...]
         # #371: CONDITIONAL entries whose OCO must wait for FILLED. Key = exchange entry order id.
         self.pending_entries: dict[str, dict[str, Any]] = {}
+        # #915: when durable pending entries were last listed, and the client ids this process is still handling
+        # inline (so the refresh does not adopt them).
+        self.pending_refreshed_at = 0.0
+        self.instance_id = pending_entries_module.new_instance_id()
+        self.inline_registered: dict[str, float] = {}
         self.monitoring_task: asyncio.Task[Any] | None = None
         self.monitoring_active = False
         # #534 (H6 of #977): WS-driven OCO completion nudge. Set by the
@@ -646,6 +652,7 @@ class OCOManager:
         strategy_position_id: str | None = None,  # NEW: Link to strategy position
         entry_price: float | None = None,  # NEW: Strategy's entry price for P&L calc
         stop_contract: dict[str, Any] | None = None,
+        entry_client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """Place an OCO SL/TP pair under the per-side lock (#651).
 
@@ -664,6 +671,7 @@ class OCOManager:
                 strategy_position_id=strategy_position_id,
                 entry_price=entry_price,
                 stop_contract=stop_contract,
+                entry_client_order_id=entry_client_order_id,
             )
 
     async def _place_oco_orders_locked(
@@ -677,6 +685,7 @@ class OCOManager:
         strategy_position_id: str | None = None,
         entry_price: float | None = None,
         stop_contract: dict[str, Any] | None = None,
+        entry_client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Place SL/TP orders that will cancel each other (OCO behavior)
@@ -871,7 +880,12 @@ class OCOManager:
             conditional_direction=None,
             conditional_timeout=None,
             iceberg_quantity=None,
-            client_order_id=None,
+            # #915: stable leg ids, so a retry or a recovery cannot open a second pair
+            client_order_id=pending_entries_module.leg_client_id(
+                entry_client_order_id, "sl"
+            )
+            if entry_client_order_id
+            else None,
             order_id=f"oco_sl_{position_id}_{int(time.time())}",
             status=OrderStatus.PENDING,
             filled_amount=0.0,
@@ -900,7 +914,11 @@ class OCOManager:
             conditional_direction=None,
             conditional_timeout=None,
             iceberg_quantity=None,
-            client_order_id=None,
+            client_order_id=pending_entries_module.leg_client_id(
+                entry_client_order_id, "tp"
+            )
+            if entry_client_order_id
+            else None,
             order_id=f"oco_tp_{position_id}_{int(time.time())}",
             status=OrderStatus.PENDING,
             filled_amount=0.0,
@@ -1881,75 +1899,14 @@ class OCOManager:
             await self.start_monitoring()
 
     async def _check_pending_entries(self) -> None:
-        """Poll deferred entries; trigger OCO when their entry order is FILLED.
+        """Poll deferred entries; place their legs once the entry order has executed (#371, #915).
 
-        Note: partially_filled is intentionally NOT terminal here. A CONDITIONAL
-        order can fill in stages; placing OCO sized to the partial fill would
-        leave the residual fill uncovered. We wait for fully FILLED so the OCO
-        quantity matches the complete entry size.
+        A partially filled entry is not terminal: placing legs for the partial quantity would leave the rest
+        uncovered, so it waits for FILLED. A cancelled or expired entry that executed a quantity gets legs for
+        that quantity; one that executed nothing is dropped. Durable records (see ``tradeengine.pending_entries``)
+        are re-adopted after a restart.
         """
-        if not self.pending_entries:
-            return
-        filled_terminal = {"filled", "FILLED"}
-        for entry_id, info in list(self.pending_entries.items()):
-            order = info["order"]
-            symbol = info["symbol"]
-            try:
-                status_resp = await self.exchange.get_order_status(symbol, entry_id)
-            except Exception as e:
-                self.logger.warning(
-                    f"⚠️ Pending-entry status check failed for {entry_id} ({symbol}): {e}"
-                )
-                continue
-            status = status_resp.get("status")
-            if status not in filled_terminal:
-                continue
-
-            try:
-                executed_qty = float(status_resp.get("executed_qty") or 0)
-                cum_quote = float(status_resp.get("cummulative_quote_qty") or 0)
-            except (ValueError, TypeError):
-                executed_qty = 0.0
-                cum_quote = 0.0
-
-            if executed_qty > 0 and cum_quote > 0:
-                avg_price = cum_quote / executed_qty
-            else:
-                try:
-                    avg_price = float(status_resp.get("price") or 0)
-                except (ValueError, TypeError):
-                    avg_price = 0.0
-
-            if avg_price <= 0 or executed_qty <= 0:
-                self.logger.warning(
-                    f"⚠️ Cannot place deferred OCO for {symbol}: avg_price={avg_price}, "
-                    f"executed_qty={executed_qty}. Dropping pending entry {entry_id}."
-                )
-                del self.pending_entries[entry_id]
-                continue
-
-            synthetic_result = {
-                "order_id": entry_id,
-                "status": "filled",
-                "fill_price": avg_price,
-                "amount": executed_qty,
-                "symbol": symbol,
-            }
-            self.logger.info(
-                f"▶️ Deferred OCO trigger: entry {entry_id} FILLED at avg_price={avg_price} "
-                f"qty={executed_qty}. Placing OCO now."
-            )
-            # Remove BEFORE awaiting OCO placement so a re-entrant loop tick can't double-trigger.
-            del self.pending_entries[entry_id]
-            try:
-                if self.dispatcher:
-                    await self.dispatcher._place_risk_management_orders(
-                        order, synthetic_result
-                    )
-            except Exception as e:
-                self.logger.error(
-                    f"❌ Deferred OCO placement failed for {symbol} (entry {entry_id}): {e}"
-                )
+        await pending_entries_module.PendingEntryProcessor(self).run()
 
     async def _cancel_orphaned_order(
         self, symbol: str, order_id: str, is_algo: bool
@@ -4791,54 +4748,85 @@ class Dispatcher:
                     rates["source"],
                 )
 
-            if (
-                self.settings.te_maker_entry_enabled
-                and order.type == OrderType.MARKET.value
-                and not order.reduce_only
-                and self.exchange is not None
-                and hasattr(self.exchange, "get_best_entry_price")
+            # #915: store the intent BEFORE the entry is sent. Without a durable record a restart between the
+            # fill and the legs would leave the position unprotected, so when data-manager is down nothing is sent.
+            if not await pending_entries_module.persist_entry_intent(
+                self.oco_manager, order
             ):
-                result = await MakerEntryExecutor(
-                    self.exchange,
-                    self.settings.te_maker_entry_timeout_s,
-                    self.settings.te_maker_entry_fallback,
-                ).execute(order)
-                order.target_price = result.get("intended_price") or order.target_price
-                order.strategy_metadata["maker_intended_price"] = result.get(
-                    "intended_price"
-                )
-                order.strategy_metadata["entry_mode"] = result.get(
-                    "entry_mode", "maker"
-                )
-                await self.order_manager.track_order(order, result)
-                result_status = str(result.get("status", "")).lower()
-                event_type: ExecutionEventType = (
-                    "filled"
-                    if result_status == "filled"
-                    else "partial_fill"
-                    if result_status == "partially_filled"
-                    else "rejected"
+                order.mark_rejected(
+                    source="validation", reason="pending_entry_store_unavailable"
                 )
                 await self._emit_execution_event_from_order(
                     order,
-                    result,
-                    event_type=event_type,
-                    reason=str(result.get("entry_mode", "maker_entry")),
+                    {"status": "rejected"},
+                    event_type="rejected",
+                    reason="pending_entry_store_unavailable",
                 )
-                if result.get("maker_unfilled"):
-                    maker_entry_unfilled_total.labels(
-                        symbol=order.symbol, side=order.side
-                    ).inc()
-                if result.get("post_only_rejected") or result_status in {
-                    "rejected",
-                    "failed",
-                }:
-                    maker_entry_post_only_rejection_total.labels(
-                        symbol=order.symbol, side=order.side
-                    ).inc()
-            else:
-                self._register_pending_entry(order)
-                result = await self.execute_order(order)
+                _record_orders_total("rejected", order.symbol, order.exchange)
+                return {
+                    "status": "rejected",
+                    "reason": "pending_entry_store_unavailable",
+                    "rejection_source": "validation",
+                }
+            try:
+                if (
+                    self.settings.te_maker_entry_enabled
+                    and order.type == OrderType.MARKET.value
+                    and not order.reduce_only
+                    and self.exchange is not None
+                    and hasattr(self.exchange, "get_best_entry_price")
+                ):
+                    result = await MakerEntryExecutor(
+                        self.exchange,
+                        self.settings.te_maker_entry_timeout_s,
+                        self.settings.te_maker_entry_fallback,
+                    ).execute(order)
+                    order.target_price = (
+                        result.get("intended_price") or order.target_price
+                    )
+                    order.strategy_metadata["maker_intended_price"] = result.get(
+                        "intended_price"
+                    )
+                    order.strategy_metadata["entry_mode"] = result.get(
+                        "entry_mode", "maker"
+                    )
+                    await self.order_manager.track_order(order, result)
+                    result_status = str(result.get("status", "")).lower()
+                    event_type: ExecutionEventType = (
+                        "filled"
+                        if result_status == "filled"
+                        else "partial_fill"
+                        if result_status == "partially_filled"
+                        else "rejected"
+                    )
+                    await self._emit_execution_event_from_order(
+                        order,
+                        result,
+                        event_type=event_type,
+                        reason=str(result.get("entry_mode", "maker_entry")),
+                    )
+                    if result.get("maker_unfilled"):
+                        maker_entry_unfilled_total.labels(
+                            symbol=order.symbol, side=order.side
+                        ).inc()
+                    if result.get("post_only_rejected") or result_status in {
+                        "rejected",
+                        "failed",
+                    }:
+                        maker_entry_post_only_rejection_total.labels(
+                            symbol=order.symbol, side=order.side
+                        ).inc()
+                else:
+                    self._register_pending_entry(order)
+                    result = await self.execute_order(order)
+            except Exception:
+                # Lost submit: the order may or may not be on the exchange. The record stays "submitting"; recovery
+                # looks the order up by client id and gives it legs if it was accepted.
+                self.oco_manager.inline_registered.pop(
+                    str(order.client_order_id or ""), None
+                )
+                raise
+            await pending_entries_module.mark_entry_submitted(order, result)
 
             # #546: register the exchange order id -> Signal mapping the instant
             # we have an exchange order_id, synchronously and with no I/O in
@@ -5013,7 +5001,12 @@ class Dispatcher:
                         self.logger.info(
                             f"✅ Risk management orders placed for {order.symbol}"
                         )
+                        await pending_entries_module.mark_legs_done(
+                            order, {"legs": "inline"}
+                        )
                     except Exception as e:
+                        # #915: the durable row stays open until the rollback below is CONFIRMED (flat); a
+                        # failed rollback parks it as needs_protection so a restart can still protect the position.
                         failure_context = getattr(e, "oco_failure_context", {})
                         exception_context = _exception_context(e)
                         failure_message = (
@@ -5084,6 +5077,10 @@ class Dispatcher:
                                     result["rollback_skipped_reason"] = (
                                         f"non_positive_filled_qty_and_binance_zero: local={filled_qty}"
                                     )
+                                    # Binance reports no position: nothing left to protect.
+                                    await pending_entries_module.mark_dropped(
+                                        order, "rollback_skipped_flat"
+                                    )
                                     return result
 
                             # RC#2: close_position_with_cleanup reaches the exchange via
@@ -5145,6 +5142,14 @@ class Dispatcher:
                                 if rollback_position_id
                                 else "rolled_back_partial"
                             )
+                            # #915: an accepted (NEW) or partial close does not prove the side is flat. The entry is
+                            # dropped only after a FILLED close that covers filled_qty, else it stays open.
+                            await pending_entries_module.settle_after_rollback(
+                                order,
+                                self.exchange,
+                                rollback_result.get("close_result"),
+                                filled_qty,
+                            )
 
                         except Exception as rollback_error:
                             self.logger.error(
@@ -5152,6 +5157,10 @@ class Dispatcher:
                             )
                             result["status"] = "rollback_failed"
                             result["rollback_error"] = str(rollback_error)
+                            # The position may still be open and unprotected: keep the durable row open.
+                            await pending_entries_module.mark_needs_protection(
+                                order, "rollback_failed"
+                            )
 
                             # RC#2: surface to ops via metric + NATS alert so the
                             # unhedged-on-Binance state is observable. Both wrapped in
@@ -7359,9 +7368,11 @@ class Dispatcher:
                     f"strategy_position_id={strategy_position_id}, entry_price={entry_price}"
                 )
 
-                contract_kwargs = (
+                contract_kwargs: dict[str, Any] = (
                     {"stop_contract": contracted_stop} if contracted_stop else {}
                 )
+                if pending_entries_module.is_tracked(order):
+                    contract_kwargs["entry_client_order_id"] = order.client_order_id
                 oco_result = await self.oco_manager.place_oco_orders(
                     position_id=order.position_id or "",
                     symbol=order.symbol,
@@ -7528,12 +7539,14 @@ class Dispatcher:
         """Fallback method to place individual SL/TP orders (non-OCO)"""
         try:
             # Place stop loss order if specified
+            # #915: the "f" ids differ from the OCO leg ids, so a leg the failed OCO attempt left behind (or
+            # cancelled) cannot make the exchange refuse the fallback leg.
             if order.stop_loss and order.stop_loss > 0:
-                await self._place_stop_loss_order(order, result)
+                await self._place_stop_loss_order(order, result, leg_name="fsl")
 
             # Place take profit order if specified
             if order.take_profit and order.take_profit > 0:
-                await self._place_take_profit_order(order, result)
+                await self._place_take_profit_order(order, result, leg_name="ftp")
         except Exception as e:
             self.logger.error(
                 f"Failed to place individual risk orders: {e}", exc_info=True
@@ -7541,7 +7554,7 @@ class Dispatcher:
             raise
 
     async def _place_stop_loss_order(
-        self, order: TradeOrder, result: dict[str, Any]
+        self, order: TradeOrder, result: dict[str, Any], leg_name: str = "sl"
     ) -> None:
         """Place stop loss order"""
         try:
@@ -7668,7 +7681,12 @@ class Dispatcher:
                 conditional_direction=None,
                 conditional_timeout=None,
                 iceberg_quantity=None,
-                client_order_id=None,
+                # #915: collision-safe leg id, found again by recovery (pending_entries.leg_client_id)
+                client_order_id=pending_entries_module.leg_client_id(
+                    order.client_order_id, leg_name
+                )
+                if pending_entries_module.is_tracked(order)
+                else None,
                 filled_amount=0.0,
                 average_price=None,
                 simulate=False,
@@ -7722,7 +7740,7 @@ class Dispatcher:
             raise
 
     async def _place_take_profit_order(
-        self, order: TradeOrder, result: dict[str, Any]
+        self, order: TradeOrder, result: dict[str, Any], leg_name: str = "tp"
     ) -> None:
         """Place take profit order"""
         try:
@@ -7816,7 +7834,12 @@ class Dispatcher:
                 conditional_direction=None,
                 conditional_timeout=None,
                 iceberg_quantity=None,
-                client_order_id=None,
+                # #915: collision-safe leg id, found again by recovery (pending_entries.leg_client_id)
+                client_order_id=pending_entries_module.leg_client_id(
+                    order.client_order_id, leg_name
+                )
+                if pending_entries_module.is_tracked(order)
+                else None,
                 filled_amount=0.0,
                 average_price=None,
                 simulate=False,

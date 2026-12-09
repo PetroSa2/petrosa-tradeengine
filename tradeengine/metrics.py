@@ -160,6 +160,12 @@ leverage_change_failures_total = Counter(
     ["symbol", "code"],
 )
 
+pending_entry_unprotected_total = Counter(
+    "tradeengine_pending_entry_unprotected_total",
+    "Pending entries held as needs_protection (legs unconfirmed), by reason; each alert tick counts",
+    ["symbol", "reason"],
+)
+
 exposure_cap_check_errors_total = Counter(
     "tradeengine_exposure_cap_check_errors_total",
     "Exposure-cap checks that raised, by reason and caps mode",

@@ -93,6 +93,17 @@ def setup_test_environment() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def pending_entry_store(monkeypatch):
+    """tradeengine#915: orders persist a pending entry in data-manager first; tests use an in-memory store."""
+    from shared import pending_entry_client
+    from tests.pending_entry_fake import FakePendingEntryStore
+
+    store = FakePendingEntryStore()
+    monkeypatch.setattr(pending_entry_client, "pending_entry_store", store)
+    return store
+
+
+@pytest.fixture(autouse=True)
 def cleanup_logging_state():
     """Clean up logging state before and after each test.
 

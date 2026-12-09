@@ -403,6 +403,9 @@ class PositionManager:
             daily_pnl = await position_client.get_daily_pnl(today.isoformat())
             if daily_pnl is not None:
                 self.daily_pnl = float(daily_pnl)
+                # Seed the ledger so fills booked after a restart add to the
+                # day's persisted P&L instead of replacing it.
+                self._fill_ledger[today.isoformat()] = _decimal(daily_pnl)
                 self._daily_pnl_refresh_stale = False
                 logger.info(
                     "Loaded daily P&L from MongoDB trading store: %s", self.daily_pnl
@@ -449,6 +452,7 @@ class PositionManager:
                     )
 
             self.daily_pnl = 0.0
+            self._fill_ledger[today.isoformat()] = Decimal("0")
             self._daily_pnl_date = today
             # The next account refresh captures the new day's base. Keeping
             # this unset prevents yesterday's intraday balance from becoming
@@ -1262,7 +1266,7 @@ class PositionManager:
         """Book one fill exactly once on its exchange UTC day."""
         day = fill_time.astimezone(UTC).date().isoformat()
         self._fill_ledger[day] = (
-            self._fill_ledger.get(day, Decimal("0")) + realized_pnl + commission
+            self._fill_ledger.get(day, Decimal("0")) + realized_pnl - abs(commission)
         )
         if day == self._daily_pnl_date.isoformat():
             self.daily_pnl = float(self._fill_ledger[day])
@@ -1529,8 +1533,8 @@ class PositionManager:
 
             await self._roll_daily_pnl_if_new_day()
             booking_day = effective_exit_time.astimezone(UTC).date().isoformat()
-            fill_value = (gross_pnl or Decimal("0")) + (
-                commission_decimal if fee_known else Decimal("0")
+            fill_value = (gross_pnl or Decimal("0")) - (
+                abs(commission_decimal) if fee_known else Decimal("0")
             )
             self._fill_ledger[booking_day] = (
                 self._fill_ledger.get(booking_day, Decimal("0")) + fill_value

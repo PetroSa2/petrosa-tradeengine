@@ -651,6 +651,9 @@ async def test_the_endpoints_wire_contributions_through_the_position_client(
         async def update_position_contribution(self, spid, update):
             return SimpleNamespace(ok=await contribs.update(spid, update))
 
+        async def restore_position_contribution(self, spid, reason, snapshot):
+            return SimpleNamespace(ok=await contribs.update(spid, snapshot))
+
     monkeypatch.setattr(mysql_client, "position_client", Client())
     truth = SimpleNamespace(is_ready=True, get_positions=lambda: {})
     monkeypatch.setattr(api._strategy_position_manager, "exchange_truth_store", truth)
@@ -846,3 +849,100 @@ async def test_the_repair_contributions_endpoint_closes_what_the_run_missed(
     assert done.status_code == 200, done.text
     assert done.json()["closed"] == ["gone-1"]
     assert contribs.rows["gone-1"]["status"] == "closed"
+
+
+_SNAPSHOT = {
+    "status": "active",
+    "close_reason": None,
+    "exit_time": None,
+    "close_seq": 3.0,
+    "exit_fee": 0.25,
+}
+
+
+def _restore_client(stored, matched=True):
+    client = DataManagerPositionClient.__new__(DataManagerPositionClient)
+    query = AsyncMock(return_value={"data": [stored] if stored else []})
+    request = AsyncMock(return_value={"matched": matched})
+    client.data_manager_client = SimpleNamespace(
+        _client=SimpleNamespace(query=query, request=request)
+    )
+    return client, request
+
+
+@pytest.mark.asyncio
+async def test_restore_writes_the_snapshot_even_when_close_seq_is_equal():
+    # stored and saved close_seq are both 3.0: the monotonic close rule would skip this write
+    stored = {
+        "status": "closed",
+        "close_reason": "no_exchange_position",
+        "close_seq": 3.0,
+    }
+    client, request = _restore_client(stored)
+    result = await client.restore_position_contribution(
+        "sp-1", "no_exchange_position", _SNAPSHOT
+    )
+    assert result.ok
+    body = request.await_args.kwargs["json"]
+    assert body["filter"]["close_seq"] == 3.0 and body["filter"]["status"] == "closed"
+    assert body["set"] == _SNAPSHOT
+
+
+@pytest.mark.asyncio
+async def test_restore_is_refused_when_the_contribution_changed_or_the_cas_misses():
+    other = {"status": "closed", "close_reason": "stop_loss", "close_seq": 3.0}
+    client, request = _restore_client(other)
+    assert not (await client.restore_position_contribution("sp-1", "r", _SNAPSHOT)).ok
+    assert request.await_count == 0
+    client, request = _restore_client(None)
+    assert not (await client.restore_position_contribution("sp-1", "r", _SNAPSHOT)).ok
+    mine = {"status": "closed", "close_reason": "r", "close_seq": 3.0}
+    client, request = _restore_client(mine, matched=False)
+    assert not (await client.restore_position_contribution("sp-1", "r", _SNAPSHOT)).ok
+    assert request.await_count == 3  # re-read and retry, then give up
+    client.data_manager_client._client.query.side_effect = RuntimeError("down")
+    assert not (await client.restore_position_contribution("sp-1", "r", _SNAPSHOT)).ok
+
+
+@pytest.mark.asyncio
+async def test_rollback_uses_the_restore_and_a_failure_keeps_the_audit_for_a_retry():
+    rows, _ = _fixture()
+    store = _Store(rows)
+    contribs = _Contribs(["gone-1", "held-old"])
+    await rebase.run_rebase(run_id="b2", **_apply_kwargs(store, contribs))
+    calls: list[tuple[str, Any]] = []
+    broken = {"on": True}
+
+    async def restore(spid, reason, snapshot):
+        calls.append((spid, reason))
+        if broken["on"]:
+            raise RuntimeError("data-manager down")
+        return await contribs.update(spid, snapshot)
+
+    async def forbidden(spid, update):
+        raise AssertionError("a rollback must not use the close write")
+
+    def kwargs():
+        return {
+            "rows": [dict(r) for r in store.rows.values()],
+            "update_row": store.update_row,
+            "run_id": "b2",
+            "dry_run": False,
+            "list_contributions": contribs.list,
+            "update_contribution": forbidden,
+            "restore_contribution": restore,
+        }
+
+    first = await rebase.run_rollback(**kwargs())
+    assert sorted(first["contributions_failed"]) == ["gone-1", "held-old"]
+    for spid in ("gone-1", "held-old"):
+        assert store.rows[spid]["status"] == "closed_externally"
+        assert contribs.rows[spid]["status"] == "closed"
+    broken["on"] = False
+    again = await rebase.run_rollback(**kwargs())
+    assert again["contributions_reopened"] == 2 and again["failed"] == []
+    assert ("gone-1", "no_exchange_position") in calls
+    for spid in ("gone-1", "held-old"):
+        assert store.rows[spid]["status"] == "open"
+        assert contribs.rows[spid]["status"] == "active"
+        assert contribs.rows[spid]["close_seq"] == 3.0

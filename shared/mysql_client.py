@@ -457,6 +457,68 @@ class DataManagerPositionClient:
                 False, exc, operation=operation, position_id=strategy_position_id
             )
 
+    async def restore_position_contribution(
+        self, strategy_position_id: str, close_reason: str, snapshot: dict[str, Any]
+    ) -> PersistResult:
+        """#921: put a contribution back to ``snapshot`` after a rebase rollback.
+
+        Not the monotonic close_seq rule of a new close: the saved close_seq can equal or
+        be below the stored one, and that must still restore. The write lands only while
+        the contribution is still closed with this run's ``close_reason``, as a
+        compare-and-set on the close_seq just read; a concurrent writer makes it miss and
+        the read is repeated. ok=False when it could not be restored (the caller retries).
+        """
+        operation = "restore_position_contribution"
+        update = self._columns(snapshot, self._CONTRIBUTION_COLUMNS)
+        client = self.data_manager_client._client
+        try:
+            for _ in range(3):
+                rows = (
+                    await client.query(
+                        "mongodb",
+                        "position_contributions",
+                        filter={"strategy_position_id": strategy_position_id},
+                        fields=["status", "close_reason", "close_seq"],
+                        limit=1,
+                    )
+                ).get("data") or []
+                current = rows[0] if rows else None
+                if (
+                    current is None
+                    or current.get("status") != "closed"
+                    or current.get("close_reason") != close_reason
+                ):
+                    break
+                response = await client.request(
+                    "POST",
+                    "/api/v1/mongodb/position_contributions/find-one-and-update",
+                    json={
+                        "filter": {
+                            "strategy_position_id": strategy_position_id,
+                            "status": "closed",
+                            "close_reason": close_reason,
+                            "close_seq": current.get("close_seq"),
+                        },
+                        "set": update,
+                    },
+                )
+                if response.get("matched"):
+                    return self._make_result(
+                        True, operation=operation, position_id=strategy_position_id
+                    )
+            return self._make_result(
+                False, operation=operation, position_id=strategy_position_id
+            )
+        except Exception as exc:
+            logger.error(
+                "Failed to restore position_contributions %s: %s",
+                strategy_position_id,
+                exc,
+            )
+            return self._make_result(
+                False, exc, operation=operation, position_id=strategy_position_id
+            )
+
     async def create_position(self, position_data: dict[str, Any]) -> PersistResult:
         """Insert a position record; returns PersistResult."""
         pid = str(

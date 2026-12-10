@@ -376,6 +376,16 @@ async def _safe_update(update_contribution: Any, spid: str, update: dict) -> boo
         return False
 
 
+async def _safe_restore(
+    restore_contribution: Any, spid: str, reason: Any, snapshot: dict[str, Any]
+) -> bool:
+    try:
+        return bool(await restore_contribution(spid, reason, snapshot))
+    except Exception as exc:
+        logger.error("Contribution restore failed %s: %s", spid, exc)
+        return False
+
+
 def coverage_update(entry: dict[str, Any], run_id: str, at: datetime) -> dict[str, Any]:
     row = entry["row"]
     metadata = dict(row.get("strategy_metadata") or {})
@@ -538,8 +548,13 @@ async def run_rollback(
     dry_run: bool = True,
     list_contributions: Any = None,
     update_contribution: Any = None,
+    restore_contribution: Any = None,
 ) -> dict[str, Any]:
-    """Restore every row closed by ``run_id`` from its own audit record, and (#924) its contributions."""
+    """Restore every row closed by ``run_id`` from its own audit record, and (#924) its contributions.
+
+    #921: ``restore_contribution(spid, close_reason, snapshot) -> bool``, when given, writes each snapshot
+    back (a restore, not a new close); without it ``update_contribution`` is used.
+    """
     targets = [(r, build_rollback_update(r, run_id)) for r in rows]
     targets = [(r, u) for r, u in targets if u is not None]
     report: dict[str, Any] = {
@@ -586,9 +601,17 @@ async def run_rollback(
             logger.error("Contribution read failed %s: %s", spid, exc)
             contributions_failed.append(spid)
             continue
-        reopened = [
-            await _safe_update(update_contribution, spid, reopen) for reopen in reopens
-        ]
+        if restore_contribution is not None:
+            reason = audits[spid].get("reason")
+            reopened = [
+                await _safe_restore(restore_contribution, spid, reason, reopen)
+                for reopen in reopens
+            ]
+        else:
+            reopened = [
+                await _safe_update(update_contribution, spid, reopen)
+                for reopen in reopens
+            ]
         if not all(reopened):
             contributions_failed.append(spid)
             continue

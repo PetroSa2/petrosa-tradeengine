@@ -1972,6 +1972,14 @@ async def rollback_strategy_positions_rebase(
         )
         return bool(result.ok)
 
+    async def restore_contribution(
+        strategy_position_id: str, close_reason: str, snapshot: dict[str, Any]
+    ) -> bool:
+        result = await strategy_store.restore_position_contribution(
+            strategy_position_id, close_reason, snapshot
+        )
+        return bool(result.ok)
+
     return await run_rollback(
         rows=rows,
         update_row=update_row,
@@ -1979,6 +1987,7 @@ async def rollback_strategy_positions_rebase(
         dry_run=dry_run,
         list_contributions=strategy_store.list_position_contributions,
         update_contribution=update_contribution,
+        restore_contribution=restore_contribution,
     )
 
 

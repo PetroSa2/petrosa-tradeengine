@@ -2,12 +2,14 @@
 """One-shot backfill of exchange P&L for rows the reconciler closed without a price (#927).
 
 Input is two JSON files exported beforehand from read-only GETs: the closed position rows
-(``--rows``) and the symbols' Binance userTrades since the earliest entry (``--trades``). This script never writes the global daily P&L: a total needs a proven
-complete account-wide trade set, which is a separate step. The script itself never calls the exchange or data-manager in a dry run.
+(``--rows``) and the symbols' Binance userTrades since the earliest entry (``--trades``). The script never calls the exchange. The daily P&L is moved only by the
+delta of the rows it corrects (new net minus the contribution the row already recorded), compare-and-set.
 
-Dry run (the default) prints a manifest and the before/after totals and writes nothing.
-``--apply`` writes through the trading store, and only together with
-``--owner-approved``. A row is patched only when its closing fills are proven by the same
+Dry run (the default) prints a manifest and the before/after totals, preflights every call with
+``dry_run=true`` and writes nothing.
+``--apply`` writes through data-manager's audited routes (dm#1050), and only together with
+``--owner-approved``: first every closed-row P&L correction, then one past-day daily_pnl
+adjustment per UTC day. Both phases are preflighted with ``dry_run=true`` before any write. A row is patched only when its closing fills are proven by the same
 guards the live reconciler uses; anything else is left untouched and listed with a reason.
 Re-running is safe: a row that already carries a price and known P&L, or this tool's marker, is
 skipped.
@@ -210,9 +212,12 @@ def plan_backfill(
                     "position_id": spid,
                     "symbol": row.get("symbol"),
                     "status": "matched",
+                    "exit_time": row.get("exit_time"),
                     "before": {
                         "exit_price": row.get("exit_price"),
                         "pnl": row.get("pnl"),
+                        "pnl_after_fees": row.get("pnl_after_fees"),
+                        "pnl_unknown": bool(row.get("pnl_unknown")),
                     },
                     "patch": _patch(closure, spid),
                 }
@@ -231,18 +236,140 @@ def summarize(manifest: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def apply_manifest(manifest: list[dict[str, Any]]) -> None:
+def _correction_call(entry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    patch = entry["patch"]
+    keys = (
+        "exit_price",
+        "pnl",
+        "pnl_after_fees",
+        "final_commission",
+        "fee_status",
+        "fee_asset",
+    )
+    body = {k: patch[k] for k in keys if patch.get(k) is not None}
+    body["correction_source"] = MARKER
+    body["evidence"] = {
+        "trade_id": patch["trade_id"],
+        "backfill_source": patch["backfill_source"],
+    }
+    return f"/api/v1/trading/positions/{entry['position_id']}/pnl-correction", body
+
+
+def _utc_day(entry: dict[str, Any], fallback: str) -> str:
+    ms = _to_ms(entry.get("exit_time"))
+    if ms is None:
+        return fallback
+    return datetime.fromtimestamp(ms / 1000, UTC).date().isoformat()
+
+
+def plan_daily_deltas(
+    manifest: list[dict[str, Any]], fallback_day: str, today: str
+) -> dict[str, dict[str, Any]]:
+    """Per UTC day: delta = new net minus the contribution already recorded (0 if P&L unknown).
+
+    Aborts when a new net is unknown or a day is not strictly before the current UTC day.
+    """
+    days: dict[str, dict[str, Any]] = {}
+    for entry in manifest:
+        if entry["status"] != "matched":
+            continue
+        net = entry["patch"].get("pnl_after_fees")
+        if net is None:
+            raise ValueError(f"new net P&L unknown for {entry['position_id']}")
+        day = _utc_day(entry, fallback_day)
+        if day >= today:
+            raise ValueError(f"{day} is not before the current UTC day {today}")
+        before = entry["before"]
+        if before.get("pnl_unknown"):
+            old = Decimal("0")
+        else:
+            old = _dec(before.get("pnl_after_fees", before.get("pnl"))) or Decimal("0")
+        item = days.setdefault(day, {"delta": Decimal("0"), "rows": []})
+        item["delta"] += Decimal(str(net)) - old
+        item["rows"].append(str(entry["position_id"]))
+    return days
+
+
+async def _call(client: Any, method: str, path: str, **kw: Any) -> Any:
+    """One data-manager call that raises on any non-2xx, whichever client style is passed.
+
+    The shipped wrapper already raises ``APIError``; a raw httpx-style response is checked
+    here too, so a rejected correction can never be followed by a daily adjustment.
+    """
+    result = await client.request(method, path, **kw)
+    status = getattr(result, "status_code", None)
+    if isinstance(status, int) and not 200 <= status < 300:
+        raise RuntimeError(f"data-manager {method} {path} returned {status}")
+    json_method = getattr(result, "json", None)
+    return json_method() if callable(json_method) else result
+
+
+async def run_corrections(
+    manifest: list[dict[str, Any]],
+    client: Any,
+    *,
+    apply: bool,
+    fallback_day: str,
+    today: str | None = None,
+) -> dict[str, Any]:
+    """Preflight every call with dry_run=true; with ``apply`` then write corrections, then adjustments.
+
+    ``client.request(method, path, json=..., params=...)`` is the data-manager client. Any error,
+    including a 409, propagates and stops the run. shortcut: a re-run after a partly applied
+    adjustment fails 409 on a changed expected_current; resolve it by hand, then re-run.
+    """
+    today = today or datetime.now(UTC).date().isoformat()
+    days = plan_daily_deltas(manifest, fallback_day, today)
+    matched = [e for e in manifest if e["status"] == "matched"]
+    calls = [_correction_call(e) for e in matched]
+    for path, body in calls:
+        await _call(client, "POST", path, json=body, params={"dry_run": "true"})
+    adjustments = []
+    for day in sorted(days):
+        row = await _call(client, "GET", f"/api/v1/trading/daily-pnl/{day}")
+        current = float(row["daily_pnl"])
+        adjustments.append(
+            (
+                f"/api/v1/trading/daily-pnl/{day}/adjustment",
+                {
+                    "adjustment_id": f"{MARKER}:{day}",
+                    "delta": float(days[day]["delta"]),
+                    "expected_current": current,
+                    "reason": f"{MARKER}: exchange P&L for rows closed without a price (#927)",
+                    "evidence": {
+                        "backfill_source": MARKER,
+                        "position_ids": sorted(days[day]["rows"]),
+                    },
+                },
+            )
+        )
+    for path, body in adjustments:
+        await _call(client, "POST", path, json=body, params={"dry_run": "true"})
+    if apply:
+        for path, body in calls:
+            await _call(client, "POST", path, json=body)
+        for path, body in adjustments:
+            await _call(client, "POST", path, json=body)
+    return {
+        "corrections": len(calls),
+        "adjustments": [{"path": p, "delta": b["delta"]} for p, b in adjustments],
+    }
+
+
+async def run_against_data_manager(
+    manifest: list[dict[str, Any]], *, apply: bool, fallback_day: str
+) -> dict[str, Any]:
     from shared.trading_store_client import TradingStoreClient
 
     store = TradingStoreClient()
     await store.connect()
     try:
-        for entry in manifest:
-            if entry["status"] != "matched":
-                continue
-            result = await store.update_position(entry["position_id"], entry["patch"])
-            if getattr(result, "ok", True) is False:
-                raise RuntimeError(f"patch failed for {entry['position_id']}")
+        return await run_corrections(
+            manifest,
+            store.data_manager_client._client,
+            apply=apply,
+            fallback_day=fallback_day,
+        )
     finally:
         await store.disconnect()
 
@@ -267,15 +394,20 @@ def main(argv: list[str] | None = None) -> int:
                 "mode": "apply" if args.apply else "dry-run",
                 "date": args.date,
                 "summary": summarize(manifest),
-                "daily_pnl": "not written by this script",
                 "manifest": manifest,
             },
             indent=2,
             default=str,
         )
     )
-    if args.apply:
-        asyncio.run(apply_manifest(manifest))
+    try:
+        result = asyncio.run(
+            run_against_data_manager(manifest, apply=args.apply, fallback_day=args.date)
+        )
+    except Exception as exc:  # a 409 or any error stops the run
+        print(f"stopped: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"calls": result}, indent=2))
     return 0
 
 

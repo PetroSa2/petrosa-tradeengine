@@ -327,10 +327,12 @@ def test_backfill_cli_dry_run_writes_nothing_and_apply_needs_approval(
     rows.write_text(json.dumps([_closed_row("a", 1.0)], default=str))
     trades.write_text(json.dumps([_fill("1", "110", "7.25")]))
     base = ["--date", "2026-12-09", "--rows", str(rows), "--trades", str(trades)]
-    with patch("scripts.backfill_external_close_pnl.asyncio.run") as run:
+    runner = AsyncMock(return_value={"corrections": 0, "adjustments": []})
+    with patch("scripts.backfill_external_close_pnl.run_against_data_manager", runner):
         assert main(base) == 0
         assert main([*base, "--apply"]) == 2
-        run.assert_not_called()
+    runner.assert_awaited_once()
+    assert runner.await_args.kwargs["apply"] is False
     out = capsys.readouterr().out
     assert '"mode": "dry-run"' in out
 
@@ -405,24 +407,17 @@ def test_backfill_unstamped_rows_are_never_pooled() -> None:
     assert all(m["status"] == "skipped" for m in manifest)
 
 
-def test_backfill_never_writes_the_global_daily_pnl(tmp_path, capsys) -> None:
+def test_backfill_apply_goes_through_the_audited_routes_only(tmp_path, capsys) -> None:
     rows = tmp_path / "rows.json"
     trades = tmp_path / "trades.json"
     rows.write_text(json.dumps([_closed_row("a", 1.0)], default=str))
     trades.write_text(json.dumps([_fill("1", "110", "7.25")]))
     base = ["--date", "2026-12-09", "--rows", str(rows), "--trades", str(trades)]
-    fake_store = MagicMock()
-    fake_store.connect = AsyncMock()
-    fake_store.disconnect = AsyncMock()
-    fake_store.update_position = AsyncMock(return_value=MagicMock(ok=True))
-    fake_store.update_daily_pnl = AsyncMock()
-    with patch(
-        "shared.trading_store_client.TradingStoreClient", return_value=fake_store
-    ):
+    runner = AsyncMock(return_value={"corrections": 1, "adjustments": []})
+    with patch("scripts.backfill_external_close_pnl.run_against_data_manager", runner):
         assert main([*base, "--apply", "--owner-approved"]) == 0
-    fake_store.update_position.assert_awaited_once()
-    fake_store.update_daily_pnl.assert_not_awaited()
-    assert "daily_pnl" in capsys.readouterr().out
+    assert runner.await_args.kwargs["apply"] is True
+    assert '"mode": "apply"' in capsys.readouterr().out
     with pytest.raises(SystemExit):
         main([*base, "--daily-trades", "x.json"])
 

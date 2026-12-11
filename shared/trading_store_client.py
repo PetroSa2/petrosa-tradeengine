@@ -249,6 +249,35 @@ class TradingStoreClient:
                 status_code=getattr(exc, "status_code", None),
             )
 
+    async def get_position_version(self, position_id: str) -> int | None:
+        """Durable write version of a position; None when the position does not exist (te#931)."""
+        try:
+            response = await self.data_manager_client._client.request(
+                "GET",
+                f"/api/v1/trading/positions/{position_id}",
+                params={"include_version": "true"},
+            )
+        except APIError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return int(response.get("version") or 0)
+
+    async def cas_update_position(
+        self, position_id: str, fields: dict[str, object], expected_version: int
+    ) -> None:
+        """Patch only while the position's version still equals expected_version.
+
+        Raises APIError: 404 (no open position) and 409 (version moved) are final for the caller;
+        anything else is retryable.
+        """
+        await self.data_manager_client._client.request(
+            "PATCH",
+            f"/api/v1/trading/positions/{position_id}",
+            params={"expected_version": expected_version},
+            json=fields,
+        )
+
     async def update_position_risk_orders(
         self, position_id: str, fields: dict[str, object]
     ) -> PersistResult:

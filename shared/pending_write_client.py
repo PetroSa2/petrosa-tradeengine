@@ -45,8 +45,9 @@ class PendingWriteClient:
 
     async def fail(
         self, key: str, owner: str, fencing_token: int, reason: str, retry: bool
-    ) -> None:
-        await self._request(
+    ) -> str:
+        """Returns the row's new status: pending (will retry) or failed (final, e.g. at the attempt cap)."""
+        response = await self._request(
             "POST",
             f"{BASE_PATH}/{key}/fail",
             json={
@@ -56,6 +57,7 @@ class PendingWriteClient:
                 "retry": retry,
             },
         )
+        return str((response.get("write") or {}).get("status", ""))
 
 
 pending_write_client = PendingWriteClient()

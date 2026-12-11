@@ -9,12 +9,15 @@ as the real sequence does.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from shared.retry import PersistResult
+from shared.trading_store_client import TradingStoreClient
 from tradeengine.services import persist_retry_queue as prq
 from tradeengine.services.data_manager_client import APIError
 from tradeengine.services.persist_retry_queue import (
@@ -38,6 +41,7 @@ class FakeDataManager:
         self.patch_errors: list[int] = []  # status codes to raise, one per PATCH call
         self.lose_next_ack = False
         self.create_down = False
+        self.max_attempts = 10  # data-manager parks a row as failed at this many claims
         self.gap = 3  # every applied write bumps the version by this much, like a gappy sequence
 
     def add_position(self, position_id: str, version: int, **fields: Any) -> None:
@@ -119,10 +123,12 @@ class FakeDataManager:
             raise APIError("ack lost", status_code=503)
         row["status"] = "acked"
 
-    async def fail(self, key, owner, fencing_token, reason, retry) -> None:
+    async def fail(self, key, owner, fencing_token, reason, retry) -> str:
         row = self._holder(key, owner, fencing_token)
-        row["status"] = "pending" if retry else "failed"
+        exhausted = row["attempts"] >= self.max_attempts
+        row["status"] = "pending" if retry and not exhausted else "failed"
         row["last_error"] = reason
+        return str(row["status"])
 
     # --- trading-store side ---
     async def get_position_with_version(self, position_id):
@@ -141,6 +147,27 @@ class FakeDataManager:
         doc.update(fields)
         self.versions[position_id] += self.gap
         self.applied.append((position_id, dict(fields), expected_version))
+
+    async def request(self, method, url, params=None, json=None):
+        """The position routes of data-manager, for tests that use the real TradingStoreClient."""
+        position_id = url.rsplit("/", 1)[-1]
+        if method == "GET":
+            found = await self.get_position_with_version(position_id)
+            if found is None:
+                raise APIError("not found", status_code=404)
+            return {**found[0], "version": found[1]}
+        assert method == "PATCH"
+        if params and "expected_version" in params:
+            await self.cas_update_position(
+                position_id, json, int(params["expected_version"])
+            )
+        else:  # a plain PATCH: always lands, bumps the version
+            if position_id not in self.docs:
+                raise APIError("not found", status_code=404)
+            self.docs[position_id].update(json)
+            self.versions[position_id] += self.gap
+            self.applied.append((position_id, dict(json), -1))
+        return {"position_id": position_id}
 
     def status_of(self, op, position_id, seq) -> str:
         return self.rows[(op, position_id, seq)]["status"]
@@ -292,22 +319,182 @@ async def test_lost_ack_after_apply_is_not_applied_twice_and_not_a_false_never_p
 
 
 @pytest.mark.asyncio
-async def test_an_unchanged_replay_of_a_non_cas_write_counts_as_applied():
+async def test_a_non_cas_result_with_error_unknown_is_a_failure_not_applied():
     dm = FakeDataManager()
     pod = _pod(dm, "pod-a")
-    calls: list[dict[str, Any]] = []
 
     async def update_strategy_position(**kwargs: Any) -> PersistResult:
-        calls.append(kwargs)
-        # what the dedicated client reports when the document already holds the values: ok=False, "unknown"
         return PersistResult(ok=False, error="unknown", reason="permanent")
 
     pod.register("update_strategy_position", update_strategy_position)
     await _enqueue(pod, _write("sp1", op="update_strategy_position", status="closed"))
     await _drain(pod)
-    assert len(calls) == 1
-    assert dm.only_row()["status"] == "acked"
+    assert dm.only_row()["status"] == "pending"  # retried, not acked
     assert "sp1" not in pod.never_persisted
+
+
+@pytest.mark.asyncio
+async def test_datetime_fields_compare_equal_across_formats_so_no_second_patch():
+    dm = FakeDataManager()
+    # the API returns ISO strings with Z; the queued write carried a naive datetime and an aware one
+    dm.add_position(
+        "p1",
+        2,
+        updated_at="2026-12-11T10:00:00Z",
+        closed_at="2026-12-11T10:00:00+00:00",
+    )
+    pod = _pod(dm, "pod-a")
+    await _enqueue(
+        pod,
+        _write(
+            updated_at=datetime(2026, 12, 11, 10, 0, 0),
+            closed_at=datetime(
+                2026, 12, 11, 12, 0, 0, tzinfo=timezone(timedelta(hours=2))
+            ),
+        ),
+    )
+    await _drain(pod)
+    assert dm.applied == []  # already there: acked without a PATCH
+    assert dm.only_row()["status"] == "acked"
+
+
+@pytest.mark.asyncio
+async def test_a_different_datetime_is_still_applied():
+    dm = FakeDataManager()
+    dm.add_position("p1", 2, updated_at="2026-12-11T10:00:00Z")
+    pod = _pod(dm, "pod-a")
+    await _enqueue(pod, _write(updated_at=datetime(2026, 12, 11, 11, 0, 0)))
+    await _drain(pod)
+    assert len(dm.applied) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_row_parked_at_the_attempt_cap_clears_pending_and_is_a_visible_loss():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    dm.max_attempts = 1
+    dm.patch_errors = [503]
+    pod = _pod(dm, "pod-a")
+    await _enqueue(pod, _write(risk_order_id="o1"))
+    before = _counter("update_position", "terminal")
+    await _drain(pod)
+    assert dm.only_row()["status"] == "failed"
+    assert _counter("update_position", "terminal") == before + 1
+    assert not pod.has_queued("p1")  # live writes are no longer held behind it
+    assert "p1" in pod.never_persisted  # but the loss stays visible
+
+
+@pytest.mark.asyncio
+async def test_stale_open_count_for_a_row_parked_elsewhere_is_swept_on_an_empty_claim():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    pod = _pod(dm, "pod-a")
+    await _enqueue(pod, _write(risk_order_id="o1"))
+    dm.only_row()["status"] = (
+        "failed"  # parked by data-manager while a crashed holder had it
+    )
+    await _drain(pod)  # empty claim, but the enqueue is recent: keep the count
+    assert pod.has_queued("p1")
+    with patch.object(prq.time, "monotonic", return_value=prq.time.monotonic() + 121):
+        await _drain(pod)
+    assert not pod.has_queued("p1")
+
+
+def _store_pod(dm: FakeDataManager, name: str = "pod-a"):
+    """A pod whose store is the real TradingStoreClient talking to the fake routes, and which is also the
+    process-wide queue the store consults."""
+    store = TradingStoreClient()
+    store.data_manager_client = SimpleNamespace(
+        _client=SimpleNamespace(request=dm.request)
+    )  # type: ignore[assignment]
+    queue = PersistRetryQueue(drain_interval=0.01)
+    queue.configure_durable(client=dm, store=store, is_leader=lambda: True, owner=name)
+    return store, queue
+
+
+@pytest.mark.asyncio
+async def test_an_older_queued_write_never_overwrites_a_newer_live_write():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1, sl_order_id="sl-old")
+    store, queue = _store_pod(dm)
+    with patch.object(prq, "persist_retry_queue", queue):
+        # the first write failed and is queued: it carries the OLD stop-loss id
+        await _enqueue(queue, _write(sl_order_id="sl-queued-old"))
+        # a live write with the NEWER id arrives while the old one is still queued
+        result = await store.update_position("p1", {"sl_order_id": "sl-live-new"})
+        assert result.ok and result.extra == {"queued": True}
+        await asyncio.gather(*queue._persist_tasks)
+        assert (
+            dm.docs["p1"]["sl_order_id"] == "sl-old"
+        )  # nothing went straight to data-manager
+        for _ in range(3):
+            await _drain(queue)
+    assert [a[1]["sl_order_id"] for a in dm.applied] == ["sl-queued-old", "sl-live-new"]
+    assert (
+        dm.docs["p1"]["sl_order_id"] == "sl-live-new"
+    )  # the newest write is the one that stays
+    assert not queue.has_queued("p1")
+
+
+@pytest.mark.asyncio
+async def test_a_live_write_goes_straight_through_when_nothing_is_queued():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    store, queue = _store_pod(dm)
+    with patch.object(prq, "persist_retry_queue", queue):
+        result = await store.update_position("p1", {"sl_order_id": "sl-live"})
+    assert result.ok and not result.extra
+    assert dm.docs["p1"]["sl_order_id"] == "sl-live"
+    assert dm.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_a_replay_is_not_diverted_back_into_the_queue():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    store, queue = _store_pod(dm)
+
+    async def replay_via_store(**kwargs: Any) -> Any:
+        pid = kwargs.pop("_retry_position_id")
+        return await store.update_position(
+            pid, kwargs
+        )  # what the registered handlers do
+
+    queue.register("custom_op", replay_via_store)
+    with patch.object(prq, "persist_retry_queue", queue):
+        await _enqueue(queue, _write(op="custom_op", sl_order_id="sl-1"))
+        await _drain(queue)
+    assert dm.docs["p1"]["sl_order_id"] == "sl-1"
+    assert len(dm.rows) == 1  # no second row was created by the replay
+    assert dm.only_row()["status"] == "acked"
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_loss_does_not_hold_later_live_writes_behind_the_queue():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    store, queue = _store_pod(dm)
+    queue.never_persisted.add("p1")
+    with patch.object(prq, "persist_retry_queue", queue):
+        result = await store.update_position("p1", {"sl_order_id": "sl-live"})
+    assert result.ok and not result.extra
+    assert dm.docs["p1"]["sl_order_id"] == "sl-live"
+
+
+@pytest.mark.asyncio
+async def test_a_full_queue_returns_a_failure_instead_of_a_silent_queued_ok():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    store = TradingStoreClient()
+    store.data_manager_client = SimpleNamespace(
+        _client=SimpleNamespace(request=dm.request)
+    )  # type: ignore[assignment]
+    queue = PersistRetryQueue(max_size=1)  # memory mode
+    queue.enqueue(_write(sl_order_id="a"))
+    with patch.object(prq, "persist_retry_queue", queue):
+        result = await store.update_position("p1", {"sl_order_id": "b"})
+    assert result.ok is False
+    assert result.reason == "transient"
 
 
 @pytest.mark.asyncio

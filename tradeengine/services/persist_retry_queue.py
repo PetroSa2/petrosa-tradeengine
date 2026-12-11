@@ -10,6 +10,7 @@ Closes #448 Task 1.6.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import random
@@ -17,7 +18,7 @@ import re
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from prometheus_client import Counter
@@ -32,6 +33,14 @@ pending_write_outcome_total = Counter(
     "Durable pending position writes by outcome (persisted, applied, terminal, abandoned, retry)",
     ["op", "outcome"],
 )
+# True while the queue itself replays a write. The store client diverts live writes behind a queued one, and a
+# replay must never be diverted back into the queue.
+replaying: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "persist_retry_replaying", default=False
+)
+# After this long without a new enqueue, an empty claim proves the leader's open count is stale (rows that
+# data-manager parked at its attempt cap while the process was not looking).
+_OPEN_SWEEP_AFTER = 120.0
 # Ops replayed as a version compare-and-set PATCH; every other op goes through its registered handler.
 _CAS_OPS = ("update_position", "update_position_risk_orders")
 # Rows per claim. Each row waits behind the previous one, so the whole claim must finish inside the lease.
@@ -71,6 +80,43 @@ class PendingWrite:
 
 # Type alias for the async callable the drain loop invokes
 _WriteFn = Callable[..., Coroutine[Any, Any, Any]]
+
+
+def _json_default(value: Any) -> Any:
+    """JSON form of values a position write can carry; datetimes become UTC ISO strings."""
+    if isinstance(value, datetime):
+        return _utc_iso(value)
+    return str(value)
+
+
+def _utc_iso(value: datetime) -> str:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat()
+
+
+def _same_value(stored: Any, wanted: Any) -> bool:
+    """Equal after normalising datetimes (and ISO strings) to UTC ISO and numbers to float."""
+    if stored == wanted:
+        return True
+    if isinstance(stored, bool) or isinstance(wanted, bool):
+        return False
+    if isinstance(stored, int | float) and isinstance(wanted, int | float):
+        return float(stored) == float(wanted)
+
+    def as_datetime(value: Any) -> datetime | None:
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=UTC)
+        if isinstance(value, str):
+            try:
+                parsed = datetime.fromisoformat(value)
+            except ValueError:
+                return None
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        return None
+
+    a, b = as_datetime(stored), as_datetime(wanted)
+    return a is not None and b is not None and a == b
 
 
 class PersistRetryQueue:
@@ -145,6 +191,18 @@ class PersistRetryQueue:
             or any(pw.position_id == position_id for pw in self._draining)
         )
 
+    def has_queued(self, position_id: str) -> bool:
+        """True while a write for *position_id* is waiting to be replayed (not for a terminal loss).
+
+        The store client uses this to send a live write behind the queued ones, so an older queued write can
+        never land over newer live state.
+        """
+        return (
+            self._durable_open_now(position_id)
+            or any(pw.position_id == position_id for pw in self._queue._queue)  # type: ignore[attr-defined]
+            or any(pw.position_id == position_id for pw in self._draining)
+        )
+
     def _durable_open_now(self, position_id: str) -> bool:
         entry = self._durable_open.get(position_id)
         if entry is None or entry[0] <= 0:
@@ -201,7 +259,7 @@ class PersistRetryQueue:
         try:
             async with lock:
                 payload = {
-                    "data": json.loads(json.dumps(pw.data, default=str)),
+                    "data": json.loads(json.dumps(pw.data, default=_json_default)),
                     "symbol": pw.symbol,
                     "order_id": pw.order_id,
                     "trade_id": pw.trade_id,
@@ -271,6 +329,7 @@ class PersistRetryQueue:
                 "No handler registered for operation %r — dropping", pw.operation
             )
             return False
+        token = replaying.set(True)
         try:
             result = await fn(**pw.data)
             ok = getattr(result, "ok", bool(result))
@@ -278,6 +337,8 @@ class PersistRetryQueue:
         except Exception as exc:
             pw.last_error = str(exc)
             return False
+        finally:
+            replaying.reset(token)
 
     async def _apply_cas(self, position_id: str, data: dict[str, Any]) -> None:
         """PATCH with the version read just now. Already-applied fields (a lost ack) count as applied.
@@ -289,7 +350,7 @@ class PersistRetryQueue:
             if found is None:
                 raise APIError("position not found", status_code=404)
             doc, version = found
-            if all(doc.get(key) == value for key, value in data.items()):
+            if all(_same_value(doc.get(key), value) for key, value in data.items()):
                 return
             try:
                 await self._store.cas_update_position(position_id, data, version)
@@ -311,15 +372,15 @@ class PersistRetryQueue:
         fn = self._write_fns.get(op)
         if fn is None:
             raise APIError(f"no handler for operation {op}", status_code=404)
-        result = await fn(**dict(payload.get("data") or {}))
+        token = replaying.set(True)
+        try:
+            result = await fn(**dict(payload.get("data") or {}))
+        finally:
+            replaying.reset(token)
         if getattr(result, "ok", bool(result)):
             return
-        if (
-            getattr(result, "status_code", None) == 409
-            or getattr(result, "error", "") == "unknown"
-        ):
-            # 409, or a write that reports "nothing changed" without an error: it ran before (lost ack).
-            return
+        if getattr(result, "status_code", None) == 409:
+            return  # the row already exists: a lost ack, not a loss
         raise RuntimeError(getattr(result, "error", "") or "write failed")
 
     async def _replay_durable(
@@ -358,10 +419,15 @@ class PersistRetryQueue:
         except Exception as exc:
             outcome, retry, reason = "retry", True, f"{type(exc).__name__}: {exc}"
         try:
+            parked = False
             if outcome == "applied":
                 await client.ack(key, self._owner, token)
             else:
-                await client.fail(key, self._owner, token, reason or "unknown", retry)
+                status = await client.fail(
+                    key, self._owner, token, reason or "unknown", retry
+                )
+                # A retryable failure at data-manager's attempt cap comes back as failed: it is a loss now.
+                parked = retry and status == "failed"
         except APIError as exc:
             if exc.status_code == 409:
                 # Our lease was taken over: the other holder owns this row now.
@@ -375,6 +441,9 @@ class PersistRetryQueue:
         except Exception as exc:
             logger.error("Pending write %s %s not recorded: %s", key, outcome, exc)
             return "abandoned"
+        if parked:
+            outcome = "terminal"
+            reason = f"attempt cap reached ({reason})"
         pending_write_outcome_total.labels(op, outcome).inc()
         if outcome == "applied":
             self.never_persisted.discard(position_id)
@@ -391,6 +460,21 @@ class PersistRetryQueue:
             self.never_persisted.add(position_id)
             self._finish_durable(position_id)
         return outcome
+
+    def _sweep_stale_open(self) -> None:
+        """An empty claim with no recent enqueue means nothing is open at data-manager: drop stale counts.
+
+        Rows it parked at the attempt cap (a crashed claim holder, say) never report back to the leader, so
+        without this has_queued() would stay true and hold live writes behind a row that will never replay.
+        """
+        now = time.monotonic()
+        for position_id, (_count, stamp) in list(self._durable_open.items()):
+            if now - stamp > _OPEN_SWEEP_AFTER:
+                logger.warning(
+                    "Pending writes for %s no longer open at data-manager; clearing",
+                    position_id,
+                )
+                self._durable_open.pop(position_id, None)
 
     def _note_backoff(self, ok: bool) -> None:
         if ok:
@@ -416,6 +500,7 @@ class PersistRetryQueue:
                 self._note_backoff(False)
                 return
             if not rows:
+                self._sweep_stale_open()
                 return
             deadline = time.monotonic() + _LEASE_WORK_SECONDS
             outcomes: list[str] = []

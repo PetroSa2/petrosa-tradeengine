@@ -54,3 +54,13 @@ async def test_release_and_get_paths(client):
         "GET",
         "/api/v1/leases/tradeengine-leader",
     )
+
+
+@pytest.mark.asyncio
+async def test_renew_body_includes_fencing_token(client):
+    await client.renew("tradeengine-leader", "pod-1", 30, 5)
+    assert client._client.request.call_args.kwargs["json"] == {
+        "owner": "pod-1",
+        "ttl_seconds": 30,
+        "fencing_token": 5,
+    }

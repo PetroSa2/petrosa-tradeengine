@@ -142,13 +142,15 @@ class LeaseClient:
             {"owner": owner, "ttl_seconds": ttl_s},
         )
 
-    async def renew(self, name: str, owner: str, ttl_s: int) -> dict[str, Any]:
+    async def renew(
+        self, name: str, owner: str, ttl_s: int, fencing_token: int | None = None
+    ) -> dict[str, Any]:
         validate_lease_ttl_budget(ttl_s, self.timeout, LEASE_MAX_RETRIES)
+        body: dict[str, Any] = {"owner": owner, "ttl_seconds": ttl_s}
+        if fencing_token is not None:
+            body["fencing_token"] = fencing_token
         return await self._request(
-            "renew",
-            "POST",
-            f"/api/v1/leases/{name}/renew",
-            {"owner": owner, "ttl_seconds": ttl_s},
+            "renew", "POST", f"/api/v1/leases/{name}/renew", body
         )
 
     async def release(self, name: str, owner: str) -> dict[str, Any]:
@@ -178,6 +180,7 @@ class DistributedLockManager:
         self.lease_timeout = float(os.getenv("TE_LEASE_TIMEOUT_S", "1.5"))
         self.settings = Settings()
         self._is_leader = False
+        self.fencing_token: int | None = None
         self.lease_valid_until = 0.0
         self.lease_safety_margin = float(
             os.getenv(
@@ -281,6 +284,8 @@ class DistributedLockManager:
         ).inc()
         self.leader_pod_id = self.pod_id if self.is_leader else response.get("owner")
         if self.is_leader:
+            # Replace any older token: renews must carry this generation.
+            self.fencing_token = response.get("fencing_token")
             self.lease_valid_until = request_started + ttl - self.lease_safety_margin
             self.heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         return self.is_leader
@@ -296,13 +301,22 @@ class DistributedLockManager:
             request_started = time.monotonic()
             try:
                 response = await self.lease_client.renew(
-                    "tradeengine-leader", self.pod_id, 30
+                    "tradeengine-leader", self.pod_id, 30, self.fencing_token
                 )
                 if not response.get("renewed"):
                     lease_outcomes_total.labels(op="renew", outcome="error").inc()
                     self.is_leader = False
+                    self.fencing_token = None
                     self.leader_pod_id = response.get("owner")
             except Exception as exc:
+                if isinstance(exc, APIError) and exc.status_code == 409:
+                    # Renew refused (lost or stale generation): stop leading now;
+                    # the refresh loop will try to acquire again.
+                    lease_outcomes_total.labels(op="renew", outcome="error").inc()
+                    self.is_leader = False
+                    self.fencing_token = None
+                    self.leader_pod_id = None
+                    return
                 lease_outcomes_total.labels(
                     op="renew", outcome="timeout" if _is_timeout(exc) else "error"
                 ).inc()

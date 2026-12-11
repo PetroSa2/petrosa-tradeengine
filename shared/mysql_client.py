@@ -247,10 +247,26 @@ class DataManagerPositionClient:
     def _behind_queue(
         operation: str, key: str, data: dict[str, Any], symbol: str = ""
     ) -> PersistResult | None:
-        """A live write waits behind queued writes for the same id (te#931)."""
+        """A live write waits behind queued writes for the same id (te#931).
+
+        The result is honest: not ok, reason "queued". These writers' callers read the result (a failed close or
+        a missing row must stay visible), so a queued write is never reported as persisted. Callers that queue
+        failures skip a "queued" result, so it is not queued twice.
+        """
         from tradeengine.services import persist_retry_queue as queue_module
 
-        return queue_module.divert_behind_queue(operation, key, data, symbol)
+        diverted = queue_module.divert_behind_queue(operation, key, data, symbol)
+        if diverted is None or not diverted.ok:
+            return diverted
+        return PersistResult(
+            ok=False,
+            error="queued behind earlier pending writes",
+            reason="queued",
+            operation=operation,
+            symbol=symbol,
+            position_id=key,
+            extra={"queued": True},
+        )
 
     async def create_strategy_position(
         self, position_data: dict[str, Any]
@@ -387,16 +403,19 @@ class DataManagerPositionClient:
         position's cumulative closed quantity), the write is a compare-and-set:
         it lands only while the stored close_seq is lower, so a stale queued or
         in-flight retry cannot overwrite a newer close.
+        A close with close_seq goes straight to that compare-and-set even while older writes are queued: the
+        stored close_seq already keeps a stale write from landing over a newer one, and the caller needs the
+        real result (te#931).
         """
+        if update_data.get("close_seq") is not None:
+            return await self._update_contribution_cas(
+                strategy_position_id, update_data
+            )
         diverted = self._behind_queue(
             "update_position_contribution", strategy_position_id, dict(update_data)
         )
         if diverted is not None:
             return diverted
-        if update_data.get("close_seq") is not None:
-            return await self._update_contribution_cas(
-                strategy_position_id, update_data
-            )
         return await self._update_dedicated(
             "position_contributions",
             "strategy_position_id",

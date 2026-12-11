@@ -223,7 +223,14 @@ class PersistRetryQueue:
         try:
             counts, truncated = await self._pending_client.open_counts()
         except Exception as exc:
-            logger.warning("Pending write open counts unavailable: %s", exc)
+            if getattr(exc, "status_code", None) == 404:
+                # data-manager without GET /pending-writes/open (an older deploy): we cannot see what is
+                # queued, so every live write queues. Safe, only slower; deploy data-manager first.
+                logger.error(
+                    "Pending write open counts route missing (404); queueing every live write"
+                )
+            else:
+                logger.warning("Pending write open counts unavailable: %s", exc)
             self._remote_known = False
             return False
         self._remote_open = {pid: n for pid, n in counts.items() if n > 0}

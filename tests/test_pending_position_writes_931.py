@@ -838,7 +838,7 @@ async def test_restart_with_rows_already_queued_in_data_manager_holds_live_write
         ),
     ],
 )
-async def test_strategy_and_contribution_live_writes_wait_behind_queued_ones(
+async def test_strategy_and_contribution_live_writes_wait_and_say_so_honestly(
     method, args, op, key
 ):
     from shared.mysql_client import DataManagerPositionClient
@@ -849,10 +849,71 @@ async def test_strategy_and_contribution_live_writes_wait_behind_queued_ones(
     client = DataManagerPositionClient.__new__(DataManagerPositionClient)
     with patch.object(prq, "persist_retry_queue", queue):
         result = await getattr(client, method)(*args)
-    assert result.ok and result.extra == {"queued": True}
+    # not reported as persisted: the caller sees "queued", not a fake ok
+    assert result.ok is False
+    assert result.reason == "queued"
+    assert result.extra == {"queued": True}
     await asyncio.gather(*queue._persist_tasks)
-    assert (
-        sorted(r["seq"] for r in dm.rows.values())[1]
-        > sorted(r["seq"] for r in dm.rows.values())[0]
-    )
+    seqs = sorted(r["seq"] for r in dm.rows.values())
+    assert len(seqs) == 2 and seqs[1] > seqs[0]
     assert {r["op"] for r in dm.rows.values()} == {op}
+
+
+@pytest.mark.asyncio
+async def test_a_contribution_close_with_close_seq_is_never_diverted():
+    from shared.mysql_client import DataManagerPositionClient
+
+    dm = FakeDataManager()
+    queue = _pod(dm, "pod-a")
+    await _enqueue(
+        queue, _write("sp1", op="update_position_contribution", status="open")
+    )
+    client = DataManagerPositionClient.__new__(DataManagerPositionClient)
+    sentinel = PersistResult(ok=False, error="stale close", reason="permanent")
+    with (
+        patch.object(prq, "persist_retry_queue", queue),
+        patch.object(
+            DataManagerPositionClient, "_update_contribution_cas", return_value=sentinel
+        ) as cas,
+    ):
+        result = await client.update_position_contribution("sp1", {"close_seq": 2.0})
+    assert cas.await_count == 1  # straight to the close_seq compare-and-set
+    assert result is sentinel  # the real result, a CAS failure stays visible
+    assert len(dm.rows) == 1  # nothing was added to the queue
+
+
+def test_a_queued_result_is_not_queued_a_second_time():
+    from tradeengine import strategy_position_manager as spm
+
+    queued = PersistResult(
+        ok=False,
+        reason="queued",
+        operation="update_strategy_position",
+        position_id="sp1",
+    )
+    with patch.object(spm.persist_retry_queue, "enqueue") as enqueue:
+        spm._on_persist_failure(queued, {"symbol": "X"})
+    assert enqueue.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_open_route_missing_404_queues_every_live_write():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    store, queue = _store_pod(dm)
+
+    async def missing():
+        raise APIError("not found", status_code=404)
+
+    with (
+        patch.object(dm, "open_counts", missing),
+        patch.object(prq, "persist_retry_queue", queue),
+    ):
+        assert await queue.refresh_open() is False
+        result = await store.update_position("p1", {"sl_order_id": "live"})
+        assert result.extra == {
+            "queued": True
+        }  # held, not written ahead of anything unseen
+        await asyncio.gather(*queue._persist_tasks)
+    assert dm.docs["p1"].get("sl_order_id") is None
+    assert len(dm.rows) == 1

@@ -65,6 +65,15 @@ def _money(value: Any) -> Decimal:
 
 def _on_persist_failure(result: PersistResult, position_data: dict[str, Any]) -> None:
     """Emit metric + alert + enqueue retry on a failed persist. Never raises."""
+    if result.reason == "queued":
+        # te#931: the store already put this write in the retry queue behind older ones for the same id. It is
+        # not lost and must not be queued a second time.
+        logger.info(
+            "Persist %s for %s waits behind queued writes",
+            result.operation,
+            result.position_id,
+        )
+        return
     logger.error(
         "Position persistence failed operation=%s symbol=%s position_id=%s reason=%s error=%s",
         result.operation,

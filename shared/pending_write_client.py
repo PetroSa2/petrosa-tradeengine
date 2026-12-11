@@ -36,6 +36,12 @@ class PendingWriteClient:
         )
         return [dict(row) for row in response.get("writes", [])]
 
+    async def open_counts(self) -> tuple[dict[str, int], bool]:
+        """Open (pending or claimed) rows per position, and whether data-manager cut the list short."""
+        response = await self._request("GET", f"{BASE_PATH}/open")
+        counts = {str(k): int(v) for k, v in (response.get("positions") or {}).items()}
+        return counts, bool(response.get("truncated"))
+
     async def ack(self, key: str, owner: str, fencing_token: int) -> None:
         await self._request(
             "POST",

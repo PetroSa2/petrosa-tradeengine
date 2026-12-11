@@ -23,6 +23,7 @@ from typing import Any
 
 from prometheus_client import Counter
 
+from shared.retry import PersistResult
 from tradeengine.services.data_manager_client import APIError
 
 logger = logging.getLogger(__name__)
@@ -38,9 +39,6 @@ pending_write_outcome_total = Counter(
 replaying: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "persist_retry_replaying", default=False
 )
-# After this long without a new enqueue, an empty claim proves the leader's open count is stale (rows that
-# data-manager parked at its attempt cap while the process was not looking).
-_OPEN_SWEEP_AFTER = 120.0
 # Ops replayed as a version compare-and-set PATCH; every other op goes through its registered handler.
 _CAS_OPS = ("update_position", "update_position_risk_orders")
 # Rows per claim. Each row waits behind the previous one, so the whole claim must finish inside the lease.
@@ -54,8 +52,6 @@ _CAS_READ_ATTEMPTS = 3
 _REPLAY_BACKOFF_BASE = 2.0
 _REPLAY_BACKOFF_CAP = 60.0
 _MAX_PASSES = 20
-# A follower pod never sees the leader finish a row, so it forgets its own queued rows after this long.
-_FOLLOWER_OPEN_TTL = 300.0
 
 _BACKOFF_BASE = 2.0
 _BACKOFF_CAP = 60.0
@@ -159,11 +155,16 @@ class PersistRetryQueue:
         self._seq: dict[
             str, int
         ] = {}  # position_id -> last seq handed out by this process
-        # position_id -> (writes accepted by this process and not finished, time of the last one). Set
-        # synchronously in enqueue, before any await, so has_pending() is true from the moment of the call.
-        # shortcut: lost on restart, so has_pending() forgets rows queued before the restart; upgrade by
-        # loading open rows for the leader at start.
-        self._durable_open: dict[str, tuple[int, float]] = {}
+        # Which positions have writes waiting, from three sources (te#931):
+        # - creates this process started and data-manager has not confirmed (set before any await in enqueue);
+        # - creates confirmed after the last open-count snapshot began (the snapshot may not include them);
+        # - data-manager's own open count per position, reloaded every drain pass and at start.
+        # Until the first snapshot loads (or when it was truncated) every position counts as queued, so after a
+        # restart no live write can overtake rows that were queued before it.
+        self._inflight: dict[str, int] = {}
+        self._created_at: dict[str, float] = {}
+        self._remote_open: dict[str, int] = {}
+        self._remote_known = False
         self._backoff_until = 0.0
         self._backoff_level = 0
         self._persist_tasks: set[asyncio.Task[None]] = set()
@@ -204,10 +205,34 @@ class PersistRetryQueue:
         )
 
     def _durable_open_now(self, position_id: str) -> bool:
-        entry = self._durable_open.get(position_id)
-        if entry is None or entry[0] <= 0:
+        if self._pending_client is None:
             return False
-        return self._is_leader() or time.monotonic() - entry[1] < _FOLLOWER_OPEN_TTL
+        return (
+            not self._remote_known
+            or self._inflight.get(position_id, 0) > 0
+            or position_id in self._created_at
+            or self._remote_open.get(position_id, 0) > 0
+        )
+
+    async def refresh_open(self) -> bool:
+        """Reload data-manager's open pending rows per position. False (and every position counted as
+        queued) when it cannot be read or the list was cut short."""
+        if self._pending_client is None:
+            return True
+        started = time.monotonic()
+        try:
+            counts, truncated = await self._pending_client.open_counts()
+        except Exception as exc:
+            logger.warning("Pending write open counts unavailable: %s", exc)
+            self._remote_known = False
+            return False
+        self._remote_open = {pid: n for pid, n in counts.items() if n > 0}
+        self._remote_known = not truncated
+        # A create confirmed before this read began is in the snapshot now.
+        self._created_at = {
+            pid: at for pid, at in self._created_at.items() if at >= started
+        }
+        return self._remote_known
 
     def register(self, operation: str, fn: _WriteFn) -> None:
         """Register the async callable that handles *operation* retries."""
@@ -230,15 +255,24 @@ class PersistRetryQueue:
         return self._enqueue_memory(pw)
 
     def _mark_open(self, position_id: str) -> None:
-        count = self._durable_open.get(position_id, (0, 0.0))[0]
-        self._durable_open[position_id] = (count + 1, time.monotonic())
+        self._inflight[position_id] = self._inflight.get(position_id, 0) + 1
+
+    def _create_done(self, position_id: str, persisted: bool) -> None:
+        left = self._inflight.get(position_id, 0) - 1
+        if left > 0:
+            self._inflight[position_id] = left
+        else:
+            self._inflight.pop(position_id, None)
+        if persisted:
+            self._created_at[position_id] = time.monotonic()
 
     def _finish_durable(self, position_id: str) -> None:
-        count, stamp = self._durable_open.get(position_id, (0, 0.0))
-        if count > 1:
-            self._durable_open[position_id] = (count - 1, stamp)
+        """A replayed row is acked or final: count it off data-manager's snapshot until the next reload."""
+        left = self._remote_open.get(position_id, 0) - 1
+        if left > 0:
+            self._remote_open[position_id] = left
         else:
-            self._durable_open.pop(position_id, None)
+            self._remote_open.pop(position_id, None)
 
     async def _next_seq(self, position_id: str) -> int:
         """Per-position monotonic seq: one above the position's durable version the first time, then counting on."""
@@ -279,6 +313,7 @@ class PersistRetryQueue:
                         # Another pod or an older run used this seq for a different write: take the next one.
                 else:
                     raise RuntimeError("no free seq for pending write")
+            self._create_done(pw.position_id, persisted=True)
             pending_write_outcome_total.labels(pw.operation, "persisted").inc()
         except Exception as exc:
             logger.error(
@@ -287,7 +322,7 @@ class PersistRetryQueue:
                 pw.position_id,
                 exc,
             )
-            self._finish_durable(pw.position_id)
+            self._create_done(pw.position_id, persisted=False)
             self._enqueue_memory(pw)
 
     def _enqueue_memory(self, pw: PendingWrite) -> bool:
@@ -461,21 +496,6 @@ class PersistRetryQueue:
             self._finish_durable(position_id)
         return outcome
 
-    def _sweep_stale_open(self) -> None:
-        """An empty claim with no recent enqueue means nothing is open at data-manager: drop stale counts.
-
-        Rows it parked at the attempt cap (a crashed claim holder, say) never report back to the leader, so
-        without this has_queued() would stay true and hold live writes behind a row that will never replay.
-        """
-        now = time.monotonic()
-        for position_id, (_count, stamp) in list(self._durable_open.items()):
-            if now - stamp > _OPEN_SWEEP_AFTER:
-                logger.warning(
-                    "Pending writes for %s no longer open at data-manager; clearing",
-                    position_id,
-                )
-                self._durable_open.pop(position_id, None)
-
     def _note_backoff(self, ok: bool) -> None:
         if ok:
             self._backoff_level = 0
@@ -500,7 +520,6 @@ class PersistRetryQueue:
                 self._note_backoff(False)
                 return
             if not rows:
-                self._sweep_stale_open()
                 return
             deadline = time.monotonic() + _LEASE_WORK_SECONDS
             outcomes: list[str] = []
@@ -523,6 +542,7 @@ class PersistRetryQueue:
         """Background task: drain the queue with back-off."""
         while True:
             await asyncio.sleep(self._drain_interval)
+            await self.refresh_open()
             await self._drain_durable()
             retry_list: list[PendingWrite] = []
             while not self._queue.empty():
@@ -582,6 +602,47 @@ class PersistRetryQueue:
     @property
     def depth(self) -> int:
         return self._queue.qsize()
+
+
+def divert_behind_queue(
+    operation: str, position_id: str, data: dict[str, Any], symbol: str = ""
+) -> PersistResult | None:
+    """Send a live write behind the queued ones for the same id (te#931).
+
+    While an older write for the id waits in the retry queue, a live write that went straight to data-manager
+    would land first and the older one would then overwrite it. So it joins the queue and replays in order.
+    Returns None when nothing is queued for the id (or when the queue itself is replaying).
+    shortcut: the check and the direct write are not atomic, and another pod's new rows show up only at its
+    next open-count reload, so a write in that window can still be overtaken once; upgrade by having
+    data-manager refuse direct writes while open rows exist.
+    """
+    queue = persist_retry_queue
+    if not position_id or replaying.get() or not queue.has_queued(position_id):
+        return None
+    queued = queue.enqueue(
+        PendingWrite(
+            operation=operation,
+            data={**data, "_retry_position_id": position_id},
+            symbol=symbol,
+            position_id=position_id,
+            last_error="queued behind earlier pending writes",
+        )
+    )
+    if not queued:
+        return PersistResult(
+            ok=False,
+            error="pending write queue full",
+            reason="transient",
+            operation=operation,
+            position_id=position_id,
+        )
+    return PersistResult(
+        ok=True,
+        operation=operation,
+        symbol=symbol,
+        position_id=position_id,
+        extra={"queued": True},
+    )
 
 
 def register_default_handlers(queue: PersistRetryQueue, client: Any) -> None:

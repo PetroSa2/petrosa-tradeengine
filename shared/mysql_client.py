@@ -243,9 +243,26 @@ class DataManagerPositionClient:
                 False, exc, operation=operation, position_id=str(value)
             )
 
+    @staticmethod
+    def _behind_queue(
+        operation: str, key: str, data: dict[str, Any], symbol: str = ""
+    ) -> PersistResult | None:
+        """A live write waits behind queued writes for the same id (te#931)."""
+        from tradeengine.services import persist_retry_queue as queue_module
+
+        return queue_module.divert_behind_queue(operation, key, data, symbol)
+
     async def create_strategy_position(
         self, position_data: dict[str, Any]
     ) -> PersistResult:
+        diverted = self._behind_queue(
+            "create_strategy_position",
+            str(position_data.get("strategy_position_id", "")),
+            dict(position_data),
+            str(position_data.get("symbol", "")),
+        )
+        if diverted is not None:
+            return diverted
         return await self._create_dedicated(
             "strategy_positions",
             position_data,
@@ -257,6 +274,11 @@ class DataManagerPositionClient:
     async def update_strategy_position(
         self, strategy_position_id: str, update_data: dict[str, Any]
     ) -> PersistResult:
+        diverted = self._behind_queue(
+            "update_strategy_position", strategy_position_id, dict(update_data)
+        )
+        if diverted is not None:
+            return diverted
         return await self._update_dedicated(
             "strategy_positions",
             "strategy_position_id",
@@ -339,6 +361,14 @@ class DataManagerPositionClient:
     async def create_position_contribution(
         self, contribution_data: dict[str, Any]
     ) -> PersistResult:
+        diverted = self._behind_queue(
+            "create_position_contribution",
+            str(contribution_data.get("contribution_id", "")),
+            dict(contribution_data),
+            str(contribution_data.get("symbol", "")),
+        )
+        if diverted is not None:
+            return diverted
         return await self._create_dedicated(
             "position_contributions",
             contribution_data,
@@ -358,6 +388,11 @@ class DataManagerPositionClient:
         it lands only while the stored close_seq is lower, so a stale queued or
         in-flight retry cannot overwrite a newer close.
         """
+        diverted = self._behind_queue(
+            "update_position_contribution", strategy_position_id, dict(update_data)
+        )
+        if diverted is not None:
+            return diverted
         if update_data.get("close_seq") is not None:
             return await self._update_contribution_cas(
                 strategy_position_id, update_data

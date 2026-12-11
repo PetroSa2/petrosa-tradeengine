@@ -234,47 +234,10 @@ class TradingStoreClient:
     def _behind_queue(
         operation: str, position_id: str, data: dict[str, object], symbol: str = ""
     ) -> PersistResult | None:
-        """Send a live write behind the queued ones for the same position (te#931).
-
-        While an older write for the position waits in the retry queue, a live write that went straight to
-        data-manager would land first and the older one would then overwrite it. So it joins the queue and
-        replays in order. Returns None when nothing is queued (or when the queue itself is replaying).
-        shortcut: the check and the direct write are not atomic, so a write queued in the same instant can
-        still be overtaken once; upgrade by holding a per-position lock across both.
-        """
+        """See persist_retry_queue.divert_behind_queue (te#931)."""
         from tradeengine.services import persist_retry_queue as queue_module
 
-        queue = queue_module.persist_retry_queue
-        if (
-            not position_id
-            or queue_module.replaying.get()
-            or not queue.has_queued(position_id)
-        ):
-            return None
-        queued = queue.enqueue(
-            queue_module.PendingWrite(
-                operation=operation,
-                data={**data, "_retry_position_id": position_id},
-                symbol=symbol,
-                position_id=position_id,
-                last_error="queued behind earlier pending writes",
-            )
-        )
-        if not queued:
-            return PersistResult(
-                ok=False,
-                error="pending write queue full",
-                reason="transient",
-                operation=operation,
-                position_id=position_id,
-            )
-        return PersistResult(
-            ok=True,
-            operation=operation,
-            symbol=symbol,
-            position_id=position_id,
-            extra={"queued": True},
-        )
+        return queue_module.divert_behind_queue(operation, position_id, data, symbol)
 
     async def update_position(
         self, position_id: str, fields: dict[str, object]

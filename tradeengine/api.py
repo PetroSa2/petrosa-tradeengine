@@ -251,6 +251,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 is_leader=lambda: distributed_lock_manager.is_leader,
                 owner=distributed_lock_manager.pod_id,
             )
+            # Load the rows already queued in data-manager before any live write runs, so a restart cannot let
+            # live writes overtake them. If it cannot load, every live write queues until the next reload.
+            try:
+                await asyncio.wait_for(persist_retry_queue.refresh_open(), timeout=10.0)
+            except Exception as _open_exc:
+                logger.warning(
+                    "Pending write open counts not loaded at start: %s", _open_exc
+                )
             persist_retry_queue.start()
             app.state.persist_retry_queue = persist_retry_queue
             logger.info("✅ Position persist-retry queue started")

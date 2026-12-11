@@ -41,6 +41,7 @@ class FakeDataManager:
         self.patch_errors: list[int] = []  # status codes to raise, one per PATCH call
         self.lose_next_ack = False
         self.create_down = False
+        self.open_down = False
         self.max_attempts = 10  # data-manager parks a row as failed at this many claims
         self.gap = 3  # every applied write bumps the version by this much, like a gappy sequence
 
@@ -172,6 +173,15 @@ class FakeDataManager:
     def status_of(self, op, position_id, seq) -> str:
         return self.rows[(op, position_id, seq)]["status"]
 
+    async def open_counts(self):
+        if self.open_down:
+            raise APIError("down", status_code=503)
+        counts: dict[str, int] = {}
+        for row in self.rows.values():
+            if row["status"] in OPEN:
+                counts[row["position_id"]] = counts.get(row["position_id"], 0) + 1
+        return counts, False
+
     def only_row(self) -> dict[str, Any]:
         return next(iter(self.rows.values()))
 
@@ -179,6 +189,7 @@ class FakeDataManager:
 def _pod(dm: FakeDataManager, name: str, leader: bool = True) -> PersistRetryQueue:
     queue = PersistRetryQueue(drain_interval=0.01)
     queue.configure_durable(client=dm, store=dm, is_leader=lambda: leader, owner=name)
+    queue._remote_known = True  # as after a first snapshot that found nothing open
     return queue
 
 
@@ -198,7 +209,9 @@ async def _enqueue(queue: PersistRetryQueue, *writes: PendingWrite) -> None:
 
 
 async def _drain(queue: PersistRetryQueue) -> None:
+    """One pass of the drain loop: reload the open counts, then replay."""
     queue._backoff_until = 0.0
+    await queue.refresh_open()
     await queue._drain_durable()
 
 
@@ -251,18 +264,21 @@ async def test_has_pending_stays_true_when_the_create_falls_back_to_memory():
     await asyncio.gather(*pod._persist_tasks)
     assert pod.depth == 1
     assert pod.has_pending("p1")  # now held by the in-memory queue
-    assert "p1" not in pod._durable_open
+    assert "p1" not in pod._inflight
 
 
 @pytest.mark.asyncio
-async def test_a_follower_forgets_rows_it_queued_after_the_ttl():
+async def test_a_follower_sees_the_leader_finish_through_the_open_counts():
     dm = FakeDataManager()
     dm.add_position("p1", 0)
     follower = _pod(dm, "pod-b", leader=False)
     await _enqueue(follower, _write(risk_order_id="o1"))
-    assert follower.has_pending("p1")
-    with patch.object(prq.time, "monotonic", return_value=prq.time.monotonic() + 301):
-        assert not follower.has_pending("p1")
+    await follower.refresh_open()
+    assert follower.has_queued("p1")  # data-manager says the row is open
+    await _drain(_pod(dm, "pod-a"))  # the leader replays it
+    assert follower.has_queued("p1")  # not reloaded yet: still held, the safe side
+    await follower.refresh_open()
+    assert not follower.has_queued("p1")
 
 
 @pytest.mark.asyncio
@@ -385,7 +401,7 @@ async def test_a_row_parked_at_the_attempt_cap_clears_pending_and_is_a_visible_l
 
 
 @pytest.mark.asyncio
-async def test_stale_open_count_for_a_row_parked_elsewhere_is_swept_on_an_empty_claim():
+async def test_a_row_parked_elsewhere_clears_only_when_data_manager_says_so():
     dm = FakeDataManager()
     dm.add_position("p1", 1)
     pod = _pod(dm, "pod-a")
@@ -393,11 +409,64 @@ async def test_stale_open_count_for_a_row_parked_elsewhere_is_swept_on_an_empty_
     dm.only_row()["status"] = (
         "failed"  # parked by data-manager while a crashed holder had it
     )
-    await _drain(pod)  # empty claim, but the enqueue is recent: keep the count
+    await _drain(pod)
+    assert not pod.has_queued("p1")  # data-manager's open count is 0
+
+
+@pytest.mark.asyncio
+async def test_an_empty_claim_does_not_clear_a_row_leased_by_an_old_leader():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    await _enqueue(_pod(dm, "old-leader"), _write(risk_order_id="o1"))
+    await dm.claim("old-leader")  # leased: no one else can claim it for 60 s
+    pod = _pod(dm, "new-leader")
+    with patch.object(prq.time, "monotonic", return_value=prq.time.monotonic() + 600):
+        await _drain(pod)  # the claim comes back empty, long after the enqueue
+    assert pod.has_queued("p1")  # still open at data-manager: live writes keep waiting
+
+
+@pytest.mark.asyncio
+async def test_a_create_still_in_flight_keeps_the_position_queued_across_a_reload():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    pod = _pod(dm, "pod-a")
+    gate = asyncio.Event()
+    real_create = dm.create
+
+    async def slow_create(*args):
+        await gate.wait()
+        return await real_create(*args)
+
+    with patch.object(dm, "create", slow_create):
+        pod.enqueue(_write(risk_order_id="o1"))
+        await pod.refresh_open()  # data-manager has nothing yet
+        assert pod.has_queued("p1")
+        gate.set()
+        await asyncio.gather(*pod._persist_tasks)
+    assert pod.has_queued("p1")  # confirmed after the last reload began
+    await pod.refresh_open()
+    assert pod.has_queued("p1")  # and now data-manager counts it
+
+
+@pytest.mark.asyncio
+async def test_a_leaked_count_on_an_active_position_clears_itself_from_data_manager():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    pod = _pod(dm, "pod-a")
+    pod._remote_open["p1"] = 1  # leaked: data-manager has no open row for p1
     assert pod.has_queued("p1")
-    with patch.object(prq.time, "monotonic", return_value=prq.time.monotonic() + 121):
-        await _drain(pod)
+    await pod.refresh_open()
     assert not pod.has_queued("p1")
+
+
+@pytest.mark.asyncio
+async def test_open_counts_unreadable_holds_every_live_write():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    pod = _pod(dm, "pod-a")
+    dm.open_down = True
+    assert await pod.refresh_open() is False
+    assert pod.has_queued("p1") and pod.has_queued("never-seen")
 
 
 def _store_pod(dm: FakeDataManager, name: str = "pod-a"):
@@ -409,6 +478,7 @@ def _store_pod(dm: FakeDataManager, name: str = "pod-a"):
     )  # type: ignore[assignment]
     queue = PersistRetryQueue(drain_interval=0.01)
     queue.configure_durable(client=dm, store=store, is_leader=lambda: True, owner=name)
+    queue._remote_known = True
     return store, queue
 
 
@@ -698,3 +768,91 @@ async def test_without_durable_mode_enqueue_stays_in_memory():
     queue = PersistRetryQueue()
     assert queue.enqueue(_write(risk_order_id="o1")) is True
     assert queue.depth == 1
+
+
+@pytest.mark.asyncio
+async def test_restart_with_rows_already_queued_in_data_manager_holds_live_writes():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1, sl_order_id="sl-old")
+    old_store, old_pod = _store_pod(dm, "pod-old")
+    await _enqueue(
+        old_pod, _write(sl_order_id="sl-queued")
+    )  # queued, then the pod is replaced
+
+    store = TradingStoreClient()
+    store.data_manager_client = SimpleNamespace(
+        _client=SimpleNamespace(request=dm.request)
+    )  # type: ignore[assignment]
+    new_pod = PersistRetryQueue(
+        drain_interval=0.01
+    )  # nothing in memory, nothing loaded
+    new_pod.configure_durable(
+        client=dm, store=store, is_leader=lambda: True, owner="pod-new"
+    )
+    with patch.object(prq, "persist_retry_queue", new_pod):
+        # before the first load every write waits: unknown is treated as queued
+        early = await store.update_position("p2", {"sl_order_id": "x"})
+        assert early.extra == {"queued": True}
+        await new_pod.refresh_open()  # what startup does before live writes run
+        assert new_pod.has_queued("p1") and not new_pod.has_queued("p3")
+        live = await store.update_position("p1", {"sl_order_id": "sl-live-new"})
+        assert live.extra == {"queued": True}
+        await asyncio.gather(*new_pod._persist_tasks)
+        assert dm.docs["p1"]["sl_order_id"] == "sl-old"
+        for _ in range(3):
+            await _drain(new_pod)
+    assert [a[1]["sl_order_id"] for a in dm.applied if a[0] == "p1"] == [
+        "sl-queued",
+        "sl-live-new",
+    ]
+    assert dm.docs["p1"]["sl_order_id"] == "sl-live-new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "op", "key"),
+    [
+        (
+            "update_strategy_position",
+            ("sp1", {"status": "closed"}),
+            "update_strategy_position",
+            "sp1",
+        ),
+        (
+            "update_position_contribution",
+            ("sp1", {"status": "closed"}),
+            "update_position_contribution",
+            "sp1",
+        ),
+        (
+            "create_strategy_position",
+            ({"strategy_position_id": "sp1", "symbol": "X"},),
+            "create_strategy_position",
+            "sp1",
+        ),
+        (
+            "create_position_contribution",
+            ({"contribution_id": "c1", "symbol": "X"},),
+            "create_position_contribution",
+            "c1",
+        ),
+    ],
+)
+async def test_strategy_and_contribution_live_writes_wait_behind_queued_ones(
+    method, args, op, key
+):
+    from shared.mysql_client import DataManagerPositionClient
+
+    dm = FakeDataManager()
+    queue = _pod(dm, "pod-a")
+    await _enqueue(queue, _write(key, op=op, status="open"))
+    client = DataManagerPositionClient.__new__(DataManagerPositionClient)
+    with patch.object(prq, "persist_retry_queue", queue):
+        result = await getattr(client, method)(*args)
+    assert result.ok and result.extra == {"queued": True}
+    await asyncio.gather(*queue._persist_tasks)
+    assert (
+        sorted(r["seq"] for r in dm.rows.values())[1]
+        > sorted(r["seq"] for r in dm.rows.values())[0]
+    )
+    assert {r["op"] for r in dm.rows.values()} == {op}

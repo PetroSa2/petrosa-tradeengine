@@ -592,10 +592,6 @@ class PositionManager:
         if legacy_upsert is not None:
             await legacy_upsert(position_data)
             return "success"
-        current = await position_client.get_position(str(position_id))
-        if not current or current.get("status") != "open":
-            self.position_records.pop(str(position_id), None)
-            return "success"
         mutable = {
             key: position_data[key]
             for key in (
@@ -610,14 +606,28 @@ class PositionManager:
         persist_result = await position_client.update_position(
             str(position_id), mutable
         )
-        if not persist_result.ok:
+        if persist_result.ok or persist_result.extra.get("queued"):
+            # A te#933 diverted write waits behind queued ones and lands in order.
+            return "success"
+        status = persist_result.status_code
+        if status == 404:
+            # No open row. Keep the record only while its create is still queued.
+            if persist_retry_queue.has_queued(str(position_id)):
+                return "deferred"
+            self.position_records.pop(str(position_id), None)
+            return "success"
+        if status == 409:
             logger.warning(
-                "Data Manager sync persist failed for position %s (non-critical): %s",
+                "Data Manager sync got 409 for position %s; retrying next pass",
                 position_id,
-                persist_result.error,
             )
             return "error"
-        return "success"
+        logger.warning(
+            "Data Manager sync persist failed for position %s (non-critical): %s",
+            position_id,
+            persist_result.error,
+        )
+        return "error"
 
     def _schedule_store_sync(self) -> None:
         """Run the store sync in the background so it never delays risk orders.
@@ -699,7 +709,11 @@ class PositionManager:
                     else "success"
                 )
                 labels = {"environment": self.settings.environment}
-                record_outcomes = {"success": "synced", "timeout": "timed_out"}
+                record_outcomes = {
+                    "success": "synced",
+                    "timeout": "timed_out",
+                    "deferred": "deferred",
+                }
                 for result in results:
                     otel_position_sync_record_outcomes_total.add(
                         1,

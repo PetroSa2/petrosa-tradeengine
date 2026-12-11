@@ -28,12 +28,12 @@ class _Clock:
 
 
 def _store(slow_id, updated):
-    async def get_position(position_id):
-        if position_id == slow_id:
-            await asyncio.sleep(1)
-        return {"status": "open"}
+    # The sync no longer reads before it writes: any GET fails the test.
+    get_position = AsyncMock(side_effect=AssertionError("GET must not be called"))
 
     async def update_position(position_id, fields):
+        if position_id == slow_id:
+            await asyncio.sleep(1)
         updated.append(position_id)
         return PersistResult(ok=True, operation="update_position")
 
@@ -95,10 +95,10 @@ async def test_success_outcome_counted():
 async def test_error_outcome_counted():
     pm = _manager(n=1, budget=1.0)
 
-    async def boom(position_id):
+    async def boom(position_id, fields):
         raise RuntimeError("down")
 
-    p = _patches(boom, AsyncMock())
+    p = _patches(AsyncMock(), boom)
     with (
         p[0],
         p[1],
@@ -149,13 +149,10 @@ def test_sync_instruments_registered():
 async def test_failed_persist_counted_as_error_and_logged(caplog):
     pm = _manager(n=1, budget=1.0)
 
-    async def get_position(position_id):
-        return {"status": "open"}
-
     update = AsyncMock(
         return_value=PersistResult(ok=False, error="mongo down", operation="u")
     )
-    p = _patches(get_position, update)
+    p = _patches(AsyncMock(), update)
     with (
         p[0],
         p[1],
@@ -176,15 +173,15 @@ async def test_concurrency_bound_is_enforced():
     pm.settings.te_position_sync_concurrency = 2
     running = peak = 0
 
-    async def get_position(position_id):
+    async def update_position(position_id, fields):
         nonlocal running, peak
         running += 1
         peak = max(peak, running)
         await asyncio.sleep(0.01)
         running -= 1
-        return {"status": "open"}
+        return PersistResult(ok=True, operation="update_position")
 
-    p = _patches(get_position, AsyncMock())
+    p = _patches(AsyncMock(), update_position)
     with p[0], p[1], p[2], p[3]:
         await pm._sync_positions_to_store()
     assert peak == 2
@@ -257,17 +254,16 @@ async def test_timed_out_record_is_retried_next_pass():
     pm = _manager(n=2, budget=0.05)
     updated = []
     attempts = []
-    get_position, update_position = _store("p0", updated)
-
     second_pass = False
 
-    async def counting_get(position_id):
+    async def update_position(position_id, fields):
         attempts.append(position_id)
-        if position_id == "p0" and second_pass:
-            return {"status": "open"}
-        return await get_position(position_id)
+        if position_id == "p0" and not second_pass:
+            await asyncio.sleep(1)
+        updated.append(position_id)
+        return PersistResult(ok=True, operation="update_position")
 
-    p = _patches(counting_get, update_position)
+    p = _patches(AsyncMock(), update_position)
     with p[0], p[1], p[2], p[3]:
         await pm._sync_positions_to_store()
         assert updated == ["p1"]
@@ -413,12 +409,12 @@ async def test_record_changed_during_call_is_resent_next_pass():
     pm = _plain_manager(1)
     updated = []
 
-    async def get_position(position_id):
+    async def update_position(position_id, fields):
         pm.position_records["p0"]["quantity"] = 9.0
-        return {"status": "open"}
+        updated.append(position_id)
+        return PersistResult(ok=True, operation="update_position")
 
-    _, update_position = _store(None, updated)
-    await _run_pass(pm, updated, get_position, update_position)
+    await _run_pass(pm, updated, None, update_position)
     assert updated == ["p0"]
     assert await _run_pass(pm, updated) == ["p0"]
     assert await _run_pass(pm, updated) == []
@@ -500,10 +496,10 @@ async def test_record_outcomes_counted_once_per_record():
 async def test_record_outcome_error_counted():
     pm = _manager(n=1, budget=1.0)
 
-    async def boom(position_id):
+    async def boom(position_id, fields):
         raise RuntimeError("down")
 
-    p = _patches(boom, AsyncMock())
+    p = _patches(AsyncMock(), boom)
     with (
         p[0],
         p[1],
@@ -515,3 +511,81 @@ async def test_record_outcome_error_counted():
     ):
         await pm._sync_positions_to_store()
     assert [c.args[1]["outcome"] for c in outcomes.call_args_list] == ["error"]
+
+
+def _failing_update(status_code, queued=False):
+    return AsyncMock(
+        return_value=PersistResult(
+            ok=False,
+            operation="update_position",
+            error="x",
+            status_code=status_code,
+            extra={"queued": True} if queued else {},
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_never_calls_get():
+    pm = _plain_manager(2)
+    get_position = AsyncMock()
+    p = _patches(get_position, _store(None, [])[1])
+    with p[0], p[1], p[2], p[3]:
+        await pm._sync_positions_to_store()
+    get_position.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_404_pops_the_record():
+    pm = _plain_manager(1)
+    p = _patches(AsyncMock(), _failing_update(404))
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.persist_retry_queue, "has_queued", return_value=False),
+    ):
+        assert await pm._sync_one_record_calls(pm.position_records["p0"]) == "success"
+    assert "p0" not in pm.position_records
+
+
+@pytest.mark.asyncio
+async def test_404_with_queued_create_keeps_record_and_is_retried():
+    pm = _plain_manager(1)
+    p = _patches(AsyncMock(), _failing_update(404))
+    with (
+        p[0],
+        p[1],
+        p[2],
+        p[3],
+        patch.object(pm_module.persist_retry_queue, "has_queued", return_value=True),
+    ):
+        await pm._sync_positions_to_store()
+    assert "p0" in pm.position_records
+    assert pm._synced_fingerprints == {}
+
+
+@pytest.mark.asyncio
+async def test_409_returns_error_and_keeps_record():
+    pm = _plain_manager(1)
+    p = _patches(AsyncMock(), _failing_update(409))
+    with p[0], p[1], p[2], p[3]:
+        assert await pm._sync_one_record_calls(pm.position_records["p0"]) == "error"
+    assert "p0" in pm.position_records
+
+
+@pytest.mark.asyncio
+async def test_diverted_queued_write_counts_as_success():
+    pm = _plain_manager(1)
+    p = _patches(AsyncMock(), _failing_update(None, queued=True))
+    with p[0], p[1], p[2], p[3]:
+        assert await pm._sync_one_record_calls(pm.position_records["p0"]) == "success"
+
+
+@pytest.mark.asyncio
+async def test_partially_closed_record_is_patched():
+    pm = _plain_manager(1)
+    pm.position_records["p0"]["status"] = "partially_closed"
+    updated = []
+    assert await _run_pass(pm, updated) == ["p0"]

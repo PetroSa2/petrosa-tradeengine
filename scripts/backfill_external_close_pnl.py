@@ -290,6 +290,20 @@ def plan_daily_deltas(
     return days
 
 
+async def _call(client: Any, method: str, path: str, **kw: Any) -> Any:
+    """One data-manager call that raises on any non-2xx, whichever client style is passed.
+
+    The shipped wrapper already raises ``APIError``; a raw httpx-style response is checked
+    here too, so a rejected correction can never be followed by a daily adjustment.
+    """
+    result = await client.request(method, path, **kw)
+    status = getattr(result, "status_code", None)
+    if isinstance(status, int) and not 200 <= status < 300:
+        raise RuntimeError(f"data-manager {method} {path} returned {status}")
+    json_method = getattr(result, "json", None)
+    return json_method() if callable(json_method) else result
+
+
 async def run_corrections(
     manifest: list[dict[str, Any]],
     client: Any,
@@ -309,10 +323,10 @@ async def run_corrections(
     matched = [e for e in manifest if e["status"] == "matched"]
     calls = [_correction_call(e) for e in matched]
     for path, body in calls:
-        await client.request("POST", path, json=body, params={"dry_run": "true"})
+        await _call(client, "POST", path, json=body, params={"dry_run": "true"})
     adjustments = []
     for day in sorted(days):
-        row = await client.request("GET", f"/api/v1/trading/daily-pnl/{day}")
+        row = await _call(client, "GET", f"/api/v1/trading/daily-pnl/{day}")
         current = float(row["daily_pnl"])
         adjustments.append(
             (
@@ -330,12 +344,12 @@ async def run_corrections(
             )
         )
     for path, body in adjustments:
-        await client.request("POST", path, json=body, params={"dry_run": "true"})
+        await _call(client, "POST", path, json=body, params={"dry_run": "true"})
     if apply:
         for path, body in calls:
-            await client.request("POST", path, json=body)
+            await _call(client, "POST", path, json=body)
         for path, body in adjustments:
-            await client.request("POST", path, json=body)
+            await _call(client, "POST", path, json=body)
     return {
         "corrections": len(calls),
         "adjustments": [{"path": p, "delta": b["delta"]} for p, b in adjustments],

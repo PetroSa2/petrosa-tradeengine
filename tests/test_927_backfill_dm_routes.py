@@ -20,10 +20,29 @@ _spec.loader.exec_module(backfill)
 TODAY = "2026-12-11"
 
 
+class FakeResponse:
+    """httpx-style response: a 409 or 5xx is returned, never raised."""
+
+    def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self) -> dict[str, Any]:
+        return self._payload
+
+
 class FakeDM:
-    def __init__(self, daily: dict[str, float], fail_on: str | None = None) -> None:
+    def __init__(
+        self,
+        daily: dict[str, float],
+        fail_on: str | None = None,
+        status: int = 409,
+        dry_status: int | None = None,
+    ) -> None:
         self.daily = daily
         self.fail_on = fail_on
+        self.status = status
+        self.dry_status = dry_status
         self.calls: list[tuple[str, str, bool]] = []
         self.bodies: dict[str, dict[str, Any]] = {}
 
@@ -31,11 +50,14 @@ class FakeDM:
         dry = bool(kw.get("params"))
         self.calls.append((method, path, dry))
         self.bodies[path] = kw.get("json") or {}
-        if self.fail_on and self.fail_on in path and not dry:
-            raise RuntimeError("409 conflict")
+        if self.fail_on and self.fail_on in path:
+            if not dry:
+                return FakeResponse(self.status, {"detail": "rejected"})
+            if self.dry_status:
+                return FakeResponse(self.dry_status, {"detail": "rejected"})
         if method == "GET":
-            return {"daily_pnl": self.daily[path.rsplit("/", 1)[1]]}
-        return {"verdict": "would_apply" if dry else "applied"}
+            return FakeResponse(200, {"daily_pnl": self.daily[path.rsplit("/", 1)[1]]})
+        return FakeResponse(200, {"verdict": "would_apply" if dry else "applied"})
 
 
 def entry(
@@ -92,12 +114,30 @@ def test_apply_sends_corrections_before_adjustments() -> None:
     assert body["expected_current"] == 5.0
 
 
-def test_conflict_stops_before_adjustments() -> None:
-    dm = FakeDM({"2026-12-09": 5.0}, fail_on="p1/pnl-correction")
-    with pytest.raises(RuntimeError):
+@pytest.mark.parametrize("status", [409, 500, 503])
+def test_rejected_correction_stops_before_adjustments(status: int) -> None:
+    dm = FakeDM({"2026-12-09": 5.0}, fail_on="p1/pnl-correction", status=status)
+    with pytest.raises(RuntimeError) as exc:
         run([entry("p1", -2.0, UNKNOWN), entry("p2", 1.0, UNKNOWN)], dm, apply=True)
+    assert str(status) in str(exc.value)
     real = [c[1] for c in dm.calls if c[0] == "POST" and not c[2]]
     assert real == ["/api/v1/trading/positions/p1/pnl-correction"]
+    assert not any("adjustment" in c[1] and not c[2] for c in dm.calls)
+
+
+def test_rejected_preflight_sends_nothing_real() -> None:
+    dm = FakeDM({"2026-12-09": 5.0}, fail_on="p1/pnl-correction", dry_status=409)
+    with pytest.raises(RuntimeError) as exc:
+        run([entry("p1", -2.0, UNKNOWN)], dm, apply=True)
+    assert "409" in str(exc.value)
+    assert [c for c in dm.calls if c[0] == "POST" and not c[2]] == []
+
+
+def test_rejected_adjustment_is_an_error() -> None:
+    dm = FakeDM({"2026-12-09": 5.0}, fail_on="/adjustment")
+    with pytest.raises(RuntimeError) as exc:
+        run([entry("p1", -2.0, UNKNOWN)], dm, apply=True)
+    assert "409" in str(exc.value)
 
 
 def test_delta_is_new_net_minus_old_contribution() -> None:

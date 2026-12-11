@@ -118,5 +118,6 @@ def test_current_utc_day_refused_and_no_calls() -> None:
 def test_unknown_new_net_aborts() -> None:
     e = entry("p1", -2.0, UNKNOWN)
     e["patch"]["pnl_after_fees"] = None
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc:
         backfill.plan_daily_deltas([e], "2026-12-09", TODAY)
+    assert "unknown" in str(exc.value)

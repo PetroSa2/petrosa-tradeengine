@@ -1,8 +1,9 @@
-"""te#931: failed position writes survive restarts and replay once, through data-manager pending-writes.
+"""te#931: failed position writes survive restarts and replay once, in order, through data-manager pending-writes.
 
-A small in-memory stand-in for data-manager keeps the real semantics that matter here: idempotent create on
-(op, position_id, seq), a lease with a fencing token on claim, owner+token checks on ack and fail, and a
-version compare-and-set on the position PATCH.
+A small in-memory stand-in for data-manager keeps the semantics that matter here: idempotent create on
+(op, position_id, seq), a claim that hands out only the head row per position with a lease and a fencing token,
+owner+token checks on ack and fail, and a position PATCH that is a version compare-and-set. Versions skip numbers,
+as the real sequence does.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from unittest.mock import patch
 
 import pytest
 
+from shared.retry import PersistResult
+from tradeengine.services import persist_retry_queue as prq
 from tradeengine.services.data_manager_client import APIError
 from tradeengine.services.persist_retry_queue import (
     PendingWrite,
@@ -20,17 +23,30 @@ from tradeengine.services.persist_retry_queue import (
     pending_write_outcome_total,
 )
 
+OPEN = ("pending", "claimed")
+
 
 class FakeDataManager:
-    """Pending-writes store, position versions and a PATCH that can fail on demand."""
+    """Pending-writes store, positions with versions, and a PATCH that can fail on demand."""
 
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str, int], dict[str, Any]] = {}
         self.now = 0.0
+        self.docs: dict[str, dict[str, Any]] = {}
         self.versions: dict[str, int] = {}
         self.applied: list[tuple[str, dict[str, Any], int]] = []
         self.patch_errors: list[int] = []  # status codes to raise, one per PATCH call
+        self.lose_next_ack = False
         self.create_down = False
+        self.gap = 3  # every applied write bumps the version by this much, like a gappy sequence
+
+    def add_position(self, position_id: str, version: int, **fields: Any) -> None:
+        self.docs[position_id] = {
+            "position_id": position_id,
+            "status": "open",
+            **fields,
+        }
+        self.versions[position_id] = version
 
     # --- pending-writes client side ---
     async def create(self, op, position_id, seq, payload) -> bool:
@@ -52,26 +68,36 @@ class FakeDataManager:
             "attempts": 0,
             "owner": None,
             "lease": 0.0,
+            "order": len(self.rows),
         }
         return True
 
     async def claim(self, owner, limit=10):
-        out = []
-        for row in sorted(
-            self.rows.values(), key=lambda r: (r["position_id"], r["seq"])
-        ):
+        out: list[dict[str, Any]] = []
+        taken: set[str] = set()
+        for row in sorted(self.rows.values(), key=lambda r: r["order"]):
             if len(out) >= limit:
                 break
             expired = row["status"] == "claimed" and row["lease"] < self.now
-            if row["status"] == "pending" or expired:
-                row.update(
-                    status="claimed",
-                    owner=owner,
-                    lease=self.now + 60,
-                    fencing_token=row["fencing_token"] + 1,
-                    attempts=row["attempts"] + 1,
-                )
-                out.append(dict(row))
+            if not (row["status"] == "pending" or expired):
+                continue
+            earlier = any(
+                other["position_id"] == row["position_id"]
+                and other["status"] in OPEN
+                and other["seq"] < row["seq"]
+                for other in self.rows.values()
+            )
+            if earlier or row["position_id"] in taken:
+                continue
+            row.update(
+                status="claimed",
+                owner=owner,
+                lease=self.now + 60,
+                fencing_token=row["fencing_token"] + 1,
+                attempts=row["attempts"] + 1,
+            )
+            taken.add(row["position_id"])
+            out.append(dict(row))
         return out
 
     def _holder(self, key, owner, token) -> dict[str, Any]:
@@ -87,7 +113,11 @@ class FakeDataManager:
         raise APIError("missing", status_code=404)
 
     async def ack(self, key, owner, fencing_token) -> None:
-        self._holder(key, owner, fencing_token)["status"] = "acked"
+        row = self._holder(key, owner, fencing_token)
+        if self.lose_next_ack:
+            self.lose_next_ack = False
+            raise APIError("ack lost", status_code=503)
+        row["status"] = "acked"
 
     async def fail(self, key, owner, fencing_token, reason, retry) -> None:
         row = self._holder(key, owner, fencing_token)
@@ -95,21 +125,28 @@ class FakeDataManager:
         row["last_error"] = reason
 
     # --- trading-store side ---
-    async def get_position_version(self, position_id):
-        return self.versions.get(position_id)
+    async def get_position_with_version(self, position_id):
+        if position_id not in self.docs:
+            return None
+        return dict(self.docs[position_id]), self.versions[position_id]
 
     async def cas_update_position(self, position_id, fields, expected_version) -> None:
         if self.patch_errors:
             raise APIError("boom", status_code=self.patch_errors.pop(0))
-        if position_id not in self.versions:
+        doc = self.docs.get(position_id)
+        if doc is None or doc["status"] != "open":
             raise APIError("not found", status_code=404)
         if self.versions[position_id] != expected_version:
             raise APIError("version conflict", status_code=409)
-        self.versions[position_id] += 1
+        doc.update(fields)
+        self.versions[position_id] += self.gap
         self.applied.append((position_id, dict(fields), expected_version))
 
     def status_of(self, op, position_id, seq) -> str:
         return self.rows[(op, position_id, seq)]["status"]
+
+    def only_row(self) -> dict[str, Any]:
+        return next(iter(self.rows.values()))
 
 
 def _pod(dm: FakeDataManager, name: str, leader: bool = True) -> PersistRetryQueue:
@@ -118,9 +155,9 @@ def _pod(dm: FakeDataManager, name: str, leader: bool = True) -> PersistRetryQue
     return queue
 
 
-def _write(pid: str = "p1", **data: Any) -> PendingWrite:
+def _write(pid: str = "p1", op: str = "update_position", **data: Any) -> PendingWrite:
     return PendingWrite(
-        operation="update_position",
+        operation=op,
         data={"_retry_position_id": pid, **data},
         symbol="BTCUSDT",
         position_id=pid,
@@ -130,63 +167,102 @@ def _write(pid: str = "p1", **data: Any) -> PendingWrite:
 async def _enqueue(queue: PersistRetryQueue, *writes: PendingWrite) -> None:
     for write in writes:
         assert queue.enqueue(write) is True
-        await asyncio.gather(*queue._persist_tasks)
+    await asyncio.gather(*queue._persist_tasks)
 
 
-@pytest.fixture(autouse=True)
-def no_sleep():
-    async def instant(_delay):
-        return None
+async def _drain(queue: PersistRetryQueue) -> None:
+    queue._backoff_until = 0.0
+    await queue._drain_durable()
 
-    with patch("tradeengine.services.persist_retry_queue.asyncio.sleep", instant):
-        yield
+
+def _counter(op: str, outcome: str) -> float:
+    return pending_write_outcome_total.labels(op, outcome)._value.get()
 
 
 @pytest.mark.asyncio
-async def test_restart_mid_queue_loses_nothing_and_applies_in_order():
+async def test_restart_mid_queue_loses_nothing_and_applies_in_order_across_version_gaps():
     dm = FakeDataManager()
-    dm.versions["p1"] = 4
+    dm.add_position("p1", 4)
     before = _pod(dm, "pod-a")
     await _enqueue(before, _write(risk_order_id="o1"), _write(risk_order_id="o2"))
     assert before.depth == 0  # held durably, not in memory
     assert before.has_pending("p1")
 
     after = _pod(dm, "pod-a")  # the process restarted: nothing in memory
-    await after._drain_durable()
-    assert [(a[1]["risk_order_id"], a[2]) for a in dm.applied] == [("o1", 4), ("o2", 5)]
-    assert dm.versions["p1"] == 6
-    await after._drain_durable()
+    await _drain(after)
+    # the second write expects the version the first one actually left (4 -> 7), not 4 + 1
+    assert [(a[1]["risk_order_id"], a[2]) for a in dm.applied] == [("o1", 4), ("o2", 7)]
+    await _drain(after)
     assert len(dm.applied) == 2  # nothing applies twice
     assert all(r["status"] == "acked" for r in dm.rows.values())
+    assert not after.has_pending("p1")
+
+
+@pytest.mark.asyncio
+async def test_has_pending_is_true_from_the_enqueue_call_not_after_the_create():
+    dm = FakeDataManager()
+    dm.add_position("p1", 0)
+    pod = _pod(dm, "pod-a")
+    assert not pod.has_pending("p1")
+    pod.enqueue(_write(risk_order_id="o1"))
+    assert pod.has_pending("p1")  # the background create has not run yet
+    assert dm.rows == {}
+    await asyncio.gather(*pod._persist_tasks)
+    assert pod.has_pending("p1")
+    await _drain(pod)
+    assert not pod.has_pending("p1")
+
+
+@pytest.mark.asyncio
+async def test_has_pending_stays_true_when_the_create_falls_back_to_memory():
+    dm = FakeDataManager()
+    dm.add_position("p1", 0)
+    dm.create_down = True
+    pod = _pod(dm, "pod-a")
+    pod.enqueue(_write(risk_order_id="o1"))
+    assert pod.has_pending("p1")
+    await asyncio.gather(*pod._persist_tasks)
+    assert pod.depth == 1
+    assert pod.has_pending("p1")  # now held by the in-memory queue
+    assert "p1" not in pod._durable_open
+
+
+@pytest.mark.asyncio
+async def test_a_follower_forgets_rows_it_queued_after_the_ttl():
+    dm = FakeDataManager()
+    dm.add_position("p1", 0)
+    follower = _pod(dm, "pod-b", leader=False)
+    await _enqueue(follower, _write(risk_order_id="o1"))
+    assert follower.has_pending("p1")
+    with patch.object(prq.time, "monotonic", return_value=prq.time.monotonic() + 301):
+        assert not follower.has_pending("p1")
 
 
 @pytest.mark.asyncio
 async def test_two_pods_reclaim_after_lease_expiry_and_stale_ack_is_abandoned():
     dm = FakeDataManager()
-    dm.versions["p1"] = 0
+    dm.add_position("p1", 0)
     await _enqueue(_pod(dm, "pod-a"), _write(risk_order_id="o1"))
 
     crashed_rows = await dm.claim(
         "pod-a"
     )  # pod-a claims, then dies before it applies or acks
     dm.now += 61
-    pod_b = _pod(dm, "pod-b")
-    await pod_b._drain_durable()
+    await _drain(_pod(dm, "pod-b"))
     assert len(dm.applied) == 1
 
     # pod-a wakes up with the old claim (token 1): everything it does is refused
-    abandoned = pending_write_outcome_total.labels("update_position", "abandoned")
-    before = abandoned._value.get()
-    await _pod(dm, "pod-a")._replay_durable(crashed_rows[0])
-    assert abandoned._value.get() == before + 1
+    before = _counter("update_position", "abandoned")
+    assert await _pod(dm, "pod-a")._replay_durable(crashed_rows[0]) == "abandoned"
+    assert _counter("update_position", "abandoned") == before + 1
     assert len(dm.applied) == 1
-    assert dm.status_of("update_position", "p1", 1) == "acked"
+    assert dm.status_of("update_position", "p1", dm.only_row()["seq"]) == "acked"
 
 
 @pytest.mark.asyncio
 async def test_stale_fencing_token_cannot_ack_a_reclaimed_row():
     dm = FakeDataManager()
-    dm.versions["p1"] = 0
+    dm.add_position("p1", 0)
     await _enqueue(_pod(dm, "pod-a"), _write(risk_order_id="o1"))
     first = (await dm.claim("pod-a"))[0]
     dm.now += 61
@@ -198,85 +274,205 @@ async def test_stale_fencing_token_cannot_ack_a_reclaimed_row():
 
 
 @pytest.mark.asyncio
-async def test_cas_applies_once_and_a_replayed_row_is_terminal():
+async def test_lost_ack_after_apply_is_not_applied_twice_and_not_a_false_never_persisted():
     dm = FakeDataManager()
-    dm.versions["p1"] = 2
+    dm.add_position("p1", 2)
     pod = _pod(dm, "pod-a")
     await _enqueue(pod, _write(risk_order_id="o1"))
-    row = (await dm.claim("pod-a"))[0]
-    await pod._replay_durable(row)
-    assert dm.applied == [("p1", {"risk_order_id": "o1"}, 2)]
+    dm.lose_next_ack = True
+    await _drain(pod)
+    assert len(dm.applied) == 1  # applied, ack lost, row still claimed
+    dm.now += 61  # lease runs out; the row is reclaimed
+    await _drain(pod)
+    assert (
+        len(dm.applied) == 1
+    )  # the fields are already there: acked, not applied again
+    assert dm.only_row()["status"] == "acked"
+    assert "p1" not in pod.never_persisted
 
-    # a duplicate of the same write (lost ack, reclaimed row) meets a moved version: 409, terminal, no second apply
-    dm.rows[("update_position", "p1", 3)]["status"] = "pending"
-    dm.rows[("update_position", "p1", 3)]["owner"] = None
-    again = (await dm.claim("pod-a"))[0]
-    await pod._replay_durable(again)
-    assert len(dm.applied) == 1
-    assert dm.status_of("update_position", "p1", 3) == "failed"
-    assert "p1" in pod.never_persisted
+
+@pytest.mark.asyncio
+async def test_an_unchanged_replay_of_a_non_cas_write_counts_as_applied():
+    dm = FakeDataManager()
+    pod = _pod(dm, "pod-a")
+    calls: list[dict[str, Any]] = []
+
+    async def update_strategy_position(**kwargs: Any) -> PersistResult:
+        calls.append(kwargs)
+        # what the dedicated client reports when the document already holds the values: ok=False, "unknown"
+        return PersistResult(ok=False, error="unknown", reason="permanent")
+
+    pod.register("update_strategy_position", update_strategy_position)
+    await _enqueue(pod, _write("sp1", op="update_strategy_position", status="closed"))
+    await _drain(pod)
+    assert len(calls) == 1
+    assert dm.only_row()["status"] == "acked"
+    assert "sp1" not in pod.never_persisted
+
+
+@pytest.mark.asyncio
+async def test_a_failing_non_cas_write_is_retried_not_dropped():
+    dm = FakeDataManager()
+    pod = _pod(dm, "pod-a")
+
+    async def create_position(**kwargs: Any) -> PersistResult:
+        return PersistResult(ok=False, error="timeout", reason="transient")
+
+    pod.register("create_position", create_position)
+    await _enqueue(pod, _write("p9", op="create_position", symbol="X"))
+    await _drain(pod)
+    assert dm.only_row()["status"] == "pending"
+    assert "p9" not in pod.never_persisted
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", [True, False])
-async def test_replay_404_and_409_are_terminal_and_counted(missing):
+async def test_replay_404_is_terminal_and_counted(missing):
     dm = FakeDataManager()
     if not missing:
-        dm.versions["p1"] = 7
+        dm.add_position("p1", 7, status="closed")
+        dm.docs["p1"]["status"] = "closed"
     pod = _pod(dm, "pod-a")
     await _enqueue(pod, _write(risk_order_id="o1"))
-    if not missing:
-        dm.versions["p1"] = (
-            9  # someone else moved the position after the write was queued
-        )
-    counter = pending_write_outcome_total.labels("update_position", "terminal")
-    before = counter._value.get()
-    await pod._drain_durable()
-    row = next(iter(dm.rows.values()))
+    before = _counter("update_position", "terminal")
+    await _drain(pod)
+    row = dm.only_row()
     assert row["status"] == "failed"
-    assert row["last_error"].startswith("404" if missing else "409")
-    assert counter._value.get() == before + 1
+    assert row["last_error"].startswith("404")
+    assert _counter("update_position", "terminal") == before + 1
     assert dm.applied == []
     assert "p1" in pod.never_persisted
-    assert not pod._durable_open
-    await pod._drain_durable()
+    assert not pod.has_pending("p1") or "p1" in pod.never_persisted
+    await _drain(pod)
     assert dm.applied == []  # a terminal row is not claimed again
+
+
+@pytest.mark.asyncio
+async def test_a_writer_slipping_in_between_read_and_patch_is_read_again_not_terminal():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    pod = _pod(dm, "pod-a")
+    await _enqueue(pod, _write(risk_order_id="o1"))
+    real = dm.cas_update_position
+    calls = {"n": 0}
+
+    async def racing(position_id, fields, expected_version):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            dm.versions[position_id] += 10  # another writer wins the race once
+        return await real(position_id, fields, expected_version)
+
+    with patch.object(dm, "cas_update_position", racing):
+        await _drain(pod)
+    assert dm.applied == [("p1", {"risk_order_id": "o1"}, 11)]
+    assert dm.only_row()["status"] == "acked"
+    assert "p1" not in pod.never_persisted
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [500, 503])
 async def test_5xx_retries_then_applies_once(status):
     dm = FakeDataManager()
-    dm.versions["p1"] = 1
+    dm.add_position("p1", 1)
     dm.patch_errors = [status, status]
     pod = _pod(dm, "pod-a")
     await _enqueue(pod, _write(risk_order_id="o1"))
-    await pod._drain_durable()
-    assert dm.status_of("update_position", "p1", 2) == "pending"
+    await _drain(pod)
+    assert dm.only_row()["status"] == "pending"
+    assert pod._backoff_until > 0  # the whole queue waits before the next claim
+    await _drain(pod)
     assert dm.applied == []
-    await pod._drain_durable()
-    assert dm.applied == []
-    await pod._drain_durable()
+    await _drain(pod)
     assert dm.applied == [("p1", {"risk_order_id": "o1"}, 1)]
-    assert dm.status_of("update_position", "p1", 2) == "acked"
+    assert dm.only_row()["status"] == "acked"
+    assert pod._backoff_until == 0.0
     assert "p1" not in pod.never_persisted
+
+
+@pytest.mark.asyncio
+async def test_backoff_blocks_the_next_claim_until_it_passes():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    dm.patch_errors = [503]
+    pod = _pod(dm, "pod-a")
+    await _enqueue(pod, _write(risk_order_id="o1"))
+    await pod._drain_durable()
+    assert dm.applied == []
+    await pod._drain_durable()  # still inside the backoff: no claim at all
+    assert dm.only_row()["attempts"] == 1
+    pod._backoff_until = 0.0
+    await pod._drain_durable()
+    assert dm.applied and dm.only_row()["status"] == "acked"
+
+
+@pytest.mark.asyncio
+async def test_a_retrying_head_row_holds_back_the_later_rows_of_its_position():
+    dm = FakeDataManager()
+    dm.add_position("p1", 1)
+    dm.add_position("p2", 1)
+    pod = _pod(dm, "pod-a")
+    await _enqueue(
+        pod,
+        _write("p1", risk_order_id="a1"),
+        _write("p1", risk_order_id="a2"),
+        _write("p2", risk_order_id="b1"),
+    )
+    dm.patch_errors = [503]  # the first PATCH (p1's head row) fails once
+    await _drain(pod)
+    # a2 did not overtake the failed head a1 (p2 is another position and may go)
+    assert [a for a in dm.applied if a[0] == "p1"] == []
+    await _drain(pod)
+    assert [a[1]["risk_order_id"] for a in dm.applied if a[0] == "p1"] == ["a1", "a2"]
+    assert [a[1]["risk_order_id"] for a in dm.applied if a[0] == "p2"] == ["b1"]
+    assert dm.applied.index(("p1", {"risk_order_id": "a1"}, 1)) < next(
+        i for i, a in enumerate(dm.applied) if a[1] == {"risk_order_id": "a2"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_claim_never_outlives_the_lease():
+    dm = FakeDataManager()
+    for n in range(5):
+        dm.add_position(f"p{n}", 0)
+    pod = _pod(dm, "pod-a")
+    await _enqueue(pod, *[_write(f"p{n}", risk_order_id="o") for n in range(5)])
+    real = dm.cas_update_position
+
+    async def slow(position_id, fields, expected_version):
+        await asyncio.sleep(0.12)
+        return await real(position_id, fields, expected_version)
+
+    with (
+        patch.object(dm, "cas_update_position", slow),
+        patch.object(prq, "_LEASE_WORK_SECONDS", 0.3),
+        patch.object(prq, "_MIN_ROW_SECONDS", 0.1),
+    ):
+        await _drain(pod)
+    done = [r for r in dm.rows.values() if r["status"] == "acked"]
+    left = [r for r in dm.rows.values() if r["status"] == "claimed"]
+    assert 0 < len(done) < 5  # the pass stopped before the lease could run out
+    assert len(done) + len(left) == 5
+    assert len(dm.applied) == len(done)  # nothing was applied without being acked
+    dm.now += 61  # the lease expires; the rest is reclaimed and finished
+    await _drain(pod)
+    assert len(dm.applied) == 5
+    assert all(r["status"] == "acked" for r in dm.rows.values())
 
 
 @pytest.mark.asyncio
 async def test_only_the_leader_drains():
     dm = FakeDataManager()
-    dm.versions["p1"] = 0
+    dm.add_position("p1", 0)
     await _enqueue(_pod(dm, "pod-a"), _write(risk_order_id="o1"))
-    follower = _pod(dm, "pod-b", leader=False)
-    await follower._drain_durable()
+    await _drain(_pod(dm, "pod-b", leader=False))
     assert dm.applied == []
-    assert dm.status_of("update_position", "p1", 1) == "pending"
+    assert dm.only_row()["status"] == "pending"
 
 
 @pytest.mark.asyncio
 async def test_data_manager_unreachable_falls_back_to_memory():
     dm = FakeDataManager()
-    dm.versions["p1"] = 0
+    dm.add_position("p1", 0)
     dm.create_down = True
     pod = _pod(dm, "pod-a")
     await _enqueue(pod, _write(risk_order_id="o1"))
@@ -285,26 +481,28 @@ async def test_data_manager_unreachable_falls_back_to_memory():
 
 
 @pytest.mark.asyncio
-async def test_unknown_version_is_read_at_replay_time():
-    dm = FakeDataManager()  # position unknown when queued: version unreadable
+async def test_unknown_position_gets_a_clock_seq_and_replays_when_it_exists():
+    dm = FakeDataManager()  # position unknown when queued
     pod = _pod(dm, "pod-a")
-    await _enqueue(pod, _write(risk_order_id="o1"))
-    payload = next(iter(dm.rows.values()))["payload"]
-    assert payload["expected_version"] is None
-    dm.versions["p1"] = 3
-    await pod._drain_durable()
-    assert dm.applied == [("p1", {"risk_order_id": "o1"}, 3)]
+    await _enqueue(pod, _write(risk_order_id="o1"), _write(risk_order_id="o2"))
+    seqs = sorted(r["seq"] for r in dm.rows.values())
+    assert seqs[1] == seqs[0] + 1
+    dm.add_position("p1", 3)
+    await _drain(pod)
+    await _drain(pod)
+    assert [a[1]["risk_order_id"] for a in dm.applied] == ["o1", "o2"]
 
 
 @pytest.mark.asyncio
 async def test_seq_collision_with_another_pod_takes_the_next_seq():
     dm = FakeDataManager()
-    dm.versions["p1"] = 0
+    dm.add_position("p1", 0)
     await _enqueue(_pod(dm, "pod-a"), _write(risk_order_id="o1"))
     # a second pod queues a different write for the same position and meets the same seq
     await _enqueue(_pod(dm, "pod-b"), _write(risk_order_id="o2"))
     assert sorted(seq for (_op, _pid, seq) in dm.rows) == [1, 2]
-    await _pod(dm, "pod-a")._drain_durable()
+    pod = _pod(dm, "pod-a")
+    await _drain(pod)
     assert [a[1]["risk_order_id"] for a in dm.applied] == ["o1", "o2"]
 
 

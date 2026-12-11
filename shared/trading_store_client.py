@@ -249,8 +249,10 @@ class TradingStoreClient:
                 status_code=getattr(exc, "status_code", None),
             )
 
-    async def get_position_version(self, position_id: str) -> int | None:
-        """Durable write version of a position; None when the position does not exist (te#931)."""
+    async def get_position_with_version(
+        self, position_id: str
+    ) -> tuple[dict[str, object], int] | None:
+        """The position and its durable write version from one read; None when it does not exist (te#931)."""
         try:
             response = await self.data_manager_client._client.request(
                 "GET",
@@ -261,7 +263,9 @@ class TradingStoreClient:
             if exc.status_code == 404:
                 return None
             raise
-        return int(response.get("version") or 0)
+        document = dict(response)
+        version = int(document.pop("version", 0) or 0)
+        return document, version
 
     async def cas_update_position(
         self, position_id: str, fields: dict[str, object], expected_version: int

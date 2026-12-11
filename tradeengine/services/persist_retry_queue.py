@@ -34,10 +34,19 @@ pending_write_outcome_total = Counter(
 )
 # Ops replayed as a version compare-and-set PATCH; every other op goes through its registered handler.
 _CAS_OPS = ("update_position", "update_position_risk_orders")
-_CLAIM_LIMIT = 10
-_DURABLE_CREATE_ATTEMPTS = 5
-# Stay well under data-manager's 60 s lease so a backing-off row is not reclaimed by another pod mid-replay.
-_REPLAY_BACKOFF_CAP = 20.0
+# Rows per claim. Each row waits behind the previous one, so the whole claim must finish inside the lease.
+_CLAIM_LIMIT = 5
+_DURABLE_CREATE_ATTEMPTS = 20
+# data-manager's lease is 60 s. Stop starting rows past this age of the claim, and cut a row off at the deadline.
+_LEASE_WORK_SECONDS = 45.0
+_MIN_ROW_SECONDS = 5.0
+_CAS_READ_ATTEMPTS = 3
+# Whole-queue backoff after a retryable failure, so a data-manager outage does not burn the row attempt cap.
+_REPLAY_BACKOFF_BASE = 2.0
+_REPLAY_BACKOFF_CAP = 60.0
+_MAX_PASSES = 20
+# A follower pod never sees the leader finish a row, so it forgets its own queued rows after this long.
+_FOLLOWER_OPEN_TTL = 300.0
 
 _BACKOFF_BASE = 2.0
 _BACKOFF_CAP = 60.0
@@ -98,13 +107,19 @@ class PersistRetryQueue:
         self._store: Any = None
         self._is_leader: Callable[[], bool] = lambda: False
         self._owner = ""
-        self._seq_lock = asyncio.Lock()
-        # position_id -> (last seq handed out, the expected version that seq carries or None when unknown)
-        self._seq: dict[str, tuple[int, int | None]] = {}
-        # position_id -> number of its writes persisted by this process and not yet finished.
-        # shortcut: lost on restart, so has_pending() forgets rows persisted before the restart; upgrade by
+        # One lock per position: seq assignment and create happen together, so rows of a position are created
+        # in seq order. shortcut: the dict grows with distinct positions per process, upgrade if that matters.
+        self._pos_locks: dict[str, asyncio.Lock] = {}
+        self._seq: dict[
+            str, int
+        ] = {}  # position_id -> last seq handed out by this process
+        # position_id -> (writes accepted by this process and not finished, time of the last one). Set
+        # synchronously in enqueue, before any await, so has_pending() is true from the moment of the call.
+        # shortcut: lost on restart, so has_pending() forgets rows queued before the restart; upgrade by
         # loading open rows for the leader at start.
-        self._durable_open: dict[str, int] = {}
+        self._durable_open: dict[str, tuple[int, float]] = {}
+        self._backoff_until = 0.0
+        self._backoff_level = 0
         self._persist_tasks: set[asyncio.Task[None]] = set()
 
     def configure_durable(
@@ -125,10 +140,16 @@ class PersistRetryQueue:
         """True if a write for *position_id* is queued, draining or dropped."""
         return (
             position_id in self.never_persisted
-            or self._durable_open.get(position_id, 0) > 0
+            or self._durable_open_now(position_id)
             or any(pw.position_id == position_id for pw in self._queue._queue)  # type: ignore[attr-defined]
             or any(pw.position_id == position_id for pw in self._draining)
         )
+
+    def _durable_open_now(self, position_id: str) -> bool:
+        entry = self._durable_open.get(position_id)
+        if entry is None or entry[0] <= 0:
+            return False
+        return self._is_leader() or time.monotonic() - entry[1] < _FOLLOWER_OPEN_TTL
 
     def register(self, operation: str, fn: _WriteFn) -> None:
         """Register the async callable that handles *operation* retries."""
@@ -142,67 +163,64 @@ class PersistRetryQueue:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return self._enqueue_memory(pw)
+            # Pending from this very call, not from when the background create finishes.
+            self._mark_open(pw.position_id)
             task = loop.create_task(self._persist_durable(pw))
             self._persist_tasks.add(task)
             task.add_done_callback(self._persist_tasks.discard)
             return True
         return self._enqueue_memory(pw)
 
-    async def _next_seq(self, pw: PendingWrite) -> tuple[int, int | None]:
-        """Per-position monotonic seq taken from the durable version, and the version this write expects.
+    def _mark_open(self, position_id: str) -> None:
+        count = self._durable_open.get(position_id, (0, 0.0))[0]
+        self._durable_open[position_id] = (count + 1, time.monotonic())
 
-        The first write for a position in this process reads the version; later ones count on from it, so each
-        queued write expects the version its predecessor will leave. Without a readable version the seq comes
-        from the clock (monotonic across restarts) and the expected version is unknown.
-        """
-        async with self._seq_lock:
-            last = self._seq.get(pw.position_id)
-            if last is not None:
-                seq = last[0] + 1
-                expected = None if last[1] is None else last[1] + 1
-            else:
-                try:
-                    base = await self._store.get_position_version(pw.position_id)
-                except Exception:
-                    base = None
-                if base is None:
-                    seq, expected = time.time_ns() // 1000, None
-                else:
-                    seq, expected = base + 1, base
-            self._seq[pw.position_id] = (seq, expected)
-            return seq, expected
+    def _finish_durable(self, position_id: str) -> None:
+        count, stamp = self._durable_open.get(position_id, (0, 0.0))
+        if count > 1:
+            self._durable_open[position_id] = (count - 1, stamp)
+        else:
+            self._durable_open.pop(position_id, None)
+
+    async def _next_seq(self, position_id: str) -> int:
+        """Per-position monotonic seq: one above the position's durable version the first time, then counting on."""
+        last = self._seq.get(position_id)
+        if last is None:
+            try:
+                found = await self._store.get_position_with_version(position_id)
+            except Exception:
+                found = None
+            # Unknown position (or unreadable version): start from the clock in seconds, which only grows.
+            last = found[1] if found is not None else time.time_ns() // 1_000_000_000
+        seq = last + 1
+        self._seq[position_id] = seq
+        return seq
 
     async def _persist_durable(self, pw: PendingWrite) -> None:
+        lock = self._pos_locks.setdefault(pw.position_id, asyncio.Lock())
         try:
-            seq, expected = await self._next_seq(pw)
-            payload = {
-                "data": json.loads(json.dumps(pw.data, default=str)),
-                "symbol": pw.symbol,
-                "order_id": pw.order_id,
-                "trade_id": pw.trade_id,
-                "idempotency_key": pw.idempotency_key,
-                "last_error": pw.last_error[:200],
-                "expected_version": expected,
-            }
-            for _ in range(_DURABLE_CREATE_ATTEMPTS):
-                try:
-                    await self._pending_client.create(
-                        pw.operation, pw.position_id, seq, payload
-                    )
-                    break
-                except APIError as exc:
-                    if exc.status_code != 409:
-                        raise
-                    # Another pod or an earlier run used this seq for a different write: take the next one.
-                    seq += 1
-                    if expected is not None:
-                        expected += 1
-                        payload["expected_version"] = expected
-                    self._seq[pw.position_id] = (seq, expected)
-            else:
-                raise RuntimeError("no free seq for pending write")
-            key = pw.position_id
-            self._durable_open[key] = self._durable_open.get(key, 0) + 1
+            async with lock:
+                payload = {
+                    "data": json.loads(json.dumps(pw.data, default=str)),
+                    "symbol": pw.symbol,
+                    "order_id": pw.order_id,
+                    "trade_id": pw.trade_id,
+                    "idempotency_key": pw.idempotency_key,
+                    "last_error": pw.last_error[:200],
+                }
+                for _ in range(_DURABLE_CREATE_ATTEMPTS):
+                    seq = await self._next_seq(pw.position_id)
+                    try:
+                        await self._pending_client.create(
+                            pw.operation, pw.position_id, seq, payload
+                        )
+                        break
+                    except APIError as exc:
+                        if exc.status_code != 409:
+                            raise
+                        # Another pod or an older run used this seq for a different write: take the next one.
+                else:
+                    raise RuntimeError("no free seq for pending write")
             pending_write_outcome_total.labels(pw.operation, "persisted").inc()
         except Exception as exc:
             logger.error(
@@ -211,6 +229,7 @@ class PersistRetryQueue:
                 pw.position_id,
                 exc,
             )
+            self._finish_durable(pw.position_id)
             self._enqueue_memory(pw)
 
     def _enqueue_memory(self, pw: PendingWrite) -> bool:
@@ -260,54 +279,79 @@ class PersistRetryQueue:
             pw.last_error = str(exc)
             return False
 
-    def _finish_durable(self, position_id: str) -> None:
-        left = self._durable_open.get(position_id, 0) - 1
-        if left > 0:
-            self._durable_open[position_id] = left
-        else:
-            self._durable_open.pop(position_id, None)
+    async def _apply_cas(self, position_id: str, data: dict[str, Any]) -> None:
+        """PATCH with the version read just now. Already-applied fields (a lost ack) count as applied.
+
+        A 409 here means a writer slipped in between the read and the PATCH: read again. 404 is final.
+        """
+        for _ in range(_CAS_READ_ATTEMPTS):
+            found = await self._store.get_position_with_version(position_id)
+            if found is None:
+                raise APIError("position not found", status_code=404)
+            doc, version = found
+            if all(doc.get(key) == value for key, value in data.items()):
+                return
+            try:
+                await self._store.cas_update_position(position_id, data, version)
+                return
+            except APIError as exc:
+                if exc.status_code != 409:
+                    raise
+        raise APIError("position version kept moving", status_code=503)
 
     async def _apply_durable(
         self, op: str, position_id: str, payload: dict[str, Any]
     ) -> None:
-        """Replay one pending write. Raises APIError (404/409 are final) or another error (retryable)."""
+        """Replay one pending write. Raises APIError (404 is final) or another error (retryable)."""
         data = dict(payload.get("data") or {})
         if op in _CAS_OPS:
             data.pop("_retry_position_id", None)
-            expected = payload.get("expected_version")
-            if expected is None:
-                # The version was unreadable when the write was queued: compare against the version now.
-                expected = await self._store.get_position_version(position_id)
-                if expected is None:
-                    raise APIError("position not found", status_code=404)
-            await self._store.cas_update_position(position_id, data, int(expected))
+            await self._apply_cas(position_id, data)
             return
         fn = self._write_fns.get(op)
         if fn is None:
             raise APIError(f"no handler for operation {op}", status_code=404)
-        result = await fn(**data)
-        if not getattr(result, "ok", bool(result)):
-            raise RuntimeError(getattr(result, "error", "") or "write failed")
+        result = await fn(**dict(payload.get("data") or {}))
+        if getattr(result, "ok", bool(result)):
+            return
+        if (
+            getattr(result, "status_code", None) == 409
+            or getattr(result, "error", "") == "unknown"
+        ):
+            # 409, or a write that reports "nothing changed" without an error: it ran before (lost ack).
+            return
+        raise RuntimeError(getattr(result, "error", "") or "write failed")
 
-    async def _replay_durable(self, row: dict[str, Any]) -> None:
+    async def _replay_durable(
+        self, row: dict[str, Any], deadline: float | None = None
+    ) -> str:
+        """Replay one claimed row. Returns applied, terminal, retry or abandoned."""
         key = str(row["idempotency_key"])
         token = int(row["fencing_token"])
         op = str(row["op"])
         position_id = str(row["position_id"])
         client = self._pending_client
-        attempts = int(row.get("attempts") or 1)
-        if attempts > 1:
-            await asyncio.sleep(
-                min(_BACKOFF_BASE ** (attempts - 1), _REPLAY_BACKOFF_CAP)
-            )
         retry = False
+        reason = ""
         try:
-            await self._apply_durable(op, position_id, row.get("payload") or {})
+            timeout = (
+                None if deadline is None else max(deadline - time.monotonic(), 0.1)
+            )
+            await asyncio.wait_for(
+                self._apply_durable(op, position_id, row.get("payload") or {}),
+                timeout,
+            )
             outcome = "applied"
-            reason = ""
+        except TimeoutError:
+            # Not finished inside our lease: leave the claim to expire. A rerun is safe (see _apply_cas).
+            pending_write_outcome_total.labels(op, "abandoned").inc()
+            logger.warning(
+                "Pending write %s ran out of lease time; left for reclaim", key
+            )
+            return "abandoned"
         except APIError as exc:
             reason = f"{exc.status_code}: {exc}"
-            if exc.status_code in (404, 409):
+            if exc.status_code == 404:
                 outcome = "terminal"
             else:
                 outcome, retry = "retry", True
@@ -317,7 +361,7 @@ class PersistRetryQueue:
             if outcome == "applied":
                 await client.ack(key, self._owner, token)
             else:
-                await client.fail(key, self._owner, token, reason, retry)
+                await client.fail(key, self._owner, token, reason or "unknown", retry)
         except APIError as exc:
             if exc.status_code == 409:
                 # Our lease was taken over: the other holder owns this row now.
@@ -325,17 +369,18 @@ class PersistRetryQueue:
                 logger.warning(
                     "Pending write %s claim abandoned (stale token): %s", key, exc
                 )
-                return
+                return "abandoned"
             logger.error("Pending write %s %s not recorded: %s", key, outcome, exc)
-            return
+            return "abandoned"
         except Exception as exc:
             logger.error("Pending write %s %s not recorded: %s", key, outcome, exc)
-            return
+            return "abandoned"
         pending_write_outcome_total.labels(op, outcome).inc()
         if outcome == "applied":
             self.never_persisted.discard(position_id)
             self._finish_durable(position_id)
-        elif outcome == "terminal":
+            return outcome
+        if outcome == "terminal":
             logger.error(
                 "Pending write %s %s for position %s is final (%s); needs reconciliation",
                 key,
@@ -345,20 +390,49 @@ class PersistRetryQueue:
             )
             self.never_persisted.add(position_id)
             self._finish_durable(position_id)
+        return outcome
+
+    def _note_backoff(self, ok: bool) -> None:
+        if ok:
+            self._backoff_level = 0
+            self._backoff_until = 0.0
+            return
+        self._backoff_level += 1
+        delay = min(_REPLAY_BACKOFF_BASE**self._backoff_level, _REPLAY_BACKOFF_CAP)
+        self._backoff_until = time.monotonic() + delay
 
     async def _drain_durable(self) -> None:
-        """One leader-only pass over claimable pending writes."""
-        if self._pending_client is None or not self._is_leader():
+        """Leader-only passes over claimable pending writes; stops on empty, on a failure (with backoff) or
+        on lost leadership."""
+        if self._pending_client is None:
             return
-        try:
-            rows = await self._pending_client.claim(self._owner, _CLAIM_LIMIT)
-        except Exception as exc:
-            logger.warning("Pending write claim failed: %s", exc)
-            return
-        for row in rows:
-            if not self._is_leader():
-                return  # lost leadership mid-pass: leave the rest to lease expiry
-            await self._replay_durable(row)
+        for _ in range(_MAX_PASSES):
+            if not self._is_leader() or time.monotonic() < self._backoff_until:
+                return
+            try:
+                rows = await self._pending_client.claim(self._owner, _CLAIM_LIMIT)
+            except Exception as exc:
+                logger.warning("Pending write claim failed: %s", exc)
+                self._note_backoff(False)
+                return
+            if not rows:
+                return
+            deadline = time.monotonic() + _LEASE_WORK_SECONDS
+            outcomes: list[str] = []
+            for row in rows:
+                # Rows of one position are never in the same claim, so each can go on its own.
+                if (
+                    not self._is_leader()
+                    or deadline - time.monotonic() < _MIN_ROW_SECONDS
+                ):
+                    break  # leave the rest to lease expiry
+                outcomes.append(await self._replay_durable(row, deadline))
+            if len(outcomes) < len(rows) or any(
+                o in ("retry", "abandoned") for o in outcomes
+            ):
+                self._note_backoff(False)
+                return
+            self._note_backoff(True)
 
     async def _drain_loop(self) -> None:
         """Background task: drain the queue with back-off."""

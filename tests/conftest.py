@@ -140,6 +140,14 @@ def _restore_persist_retry_queue_mode():
     saved = (queue._pending_client, queue._store, queue._is_leader, queue._remote_known)
     yield
     (queue._pending_client, queue._store, queue._is_leader, queue._remote_known) = saved
+    # Writes a test left queued would hold later tests' live writes for the same id behind them.
+    while not queue._queue.empty():
+        queue._queue.get_nowait()
+    queue._draining = []
+    queue._inflight.clear()
+    queue._created_at.clear()
+    queue._remote_open.clear()
+    queue.never_persisted.clear()
 
 
 @pytest.fixture(autouse=True)

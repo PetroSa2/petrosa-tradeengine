@@ -190,6 +190,11 @@ class TradingStoreClient:
                 operation="upsert_position",
                 symbol=symbol,
             )
+        diverted = self._behind_queue(
+            "upsert_position", position_id, dict(position), symbol
+        )
+        if diverted is not None:
+            return diverted
         try:
             response = await self.data_manager_client._client.upsert_one(
                 database="mongodb",
@@ -225,6 +230,15 @@ class TradingStoreClient:
                 position_id=position_id,
             )
 
+    @staticmethod
+    def _behind_queue(
+        operation: str, position_id: str, data: dict[str, object], symbol: str = ""
+    ) -> PersistResult | None:
+        """See persist_retry_queue.divert_behind_queue (te#931)."""
+        from tradeengine.services import persist_retry_queue as queue_module
+
+        return queue_module.divert_behind_queue(operation, position_id, data, symbol)
+
     async def update_position(
         self, position_id: str, fields: dict[str, object]
     ) -> PersistResult:
@@ -232,6 +246,9 @@ class TradingStoreClient:
         legacy = self._legacy_override("update_position")
         if legacy is not None:
             return await legacy(position_id, fields)
+        diverted = self._behind_queue("update_position", position_id, dict(fields))
+        if diverted is not None:
+            return diverted
         try:
             await self.data_manager_client._client.request(
                 "PATCH", f"/api/v1/trading/positions/{position_id}", json=fields
@@ -248,6 +265,39 @@ class TradingStoreClient:
                 position_id=position_id,
                 status_code=getattr(exc, "status_code", None),
             )
+
+    async def get_position_with_version(
+        self, position_id: str
+    ) -> tuple[dict[str, object], int] | None:
+        """The position and its durable write version from one read; None when it does not exist (te#931)."""
+        try:
+            response = await self.data_manager_client._client.request(
+                "GET",
+                f"/api/v1/trading/positions/{position_id}",
+                params={"include_version": "true"},
+            )
+        except APIError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        document = dict(response)
+        version = int(document.pop("version", 0) or 0)
+        return document, version
+
+    async def cas_update_position(
+        self, position_id: str, fields: dict[str, object], expected_version: int
+    ) -> None:
+        """Patch only while the position's version still equals expected_version.
+
+        Raises APIError: 404 (no open position) and 409 (version moved) are final for the caller;
+        anything else is retryable.
+        """
+        await self.data_manager_client._client.request(
+            "PATCH",
+            f"/api/v1/trading/positions/{position_id}",
+            params={"expected_version": expected_version},
+            json=fields,
+        )
 
     async def update_position_risk_orders(
         self, position_id: str, fields: dict[str, object]

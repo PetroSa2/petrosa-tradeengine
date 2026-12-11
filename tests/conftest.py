@@ -131,6 +131,18 @@ def _restore_route_config_managers():
 
 
 @pytest.fixture(autouse=True)
+def _restore_persist_retry_queue_mode():
+    """te#931: the API lifespan turns on durable mode for the process-wide retry queue. Left on, every later
+    test's position and contribution writes would be held behind a queue that never loaded. Restore the
+    pre-test mode after each test."""
+    from tradeengine.services.persist_retry_queue import persist_retry_queue as queue
+
+    saved = (queue._pending_client, queue._store, queue._is_leader, queue._remote_known)
+    yield
+    (queue._pending_client, queue._store, queue._is_leader, queue._remote_known) = saved
+
+
+@pytest.fixture(autouse=True)
 def _restore_api_module_isolation():
     """Guard against sys.modules["petrosa_otel"] replacement leaking into
     tradeengine.api's module namespace and poisoning app.user_middleware

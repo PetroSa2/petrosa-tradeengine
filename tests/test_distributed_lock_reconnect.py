@@ -144,3 +144,62 @@ async def test_health_uses_cached_leader_info():
     result = await manager.health_check()
     assert result["leader_info"]["status"] == "unknown"
     await manager.close()
+
+
+def _manager(monkeypatch):
+    monkeypatch.setenv("HEARTBEAT_INTERVAL_SECONDS", "0")
+    mgr = DistributedLockManager()
+    mgr.heartbeat_interval = 0
+    return mgr
+
+
+@pytest.mark.asyncio
+async def test_acquire_stores_token_and_renew_sends_it(monkeypatch):
+    mgr = _manager(monkeypatch)
+    mgr.lease_client.acquire = AsyncMock(
+        return_value={"acquired": True, "fencing_token": 7}
+    )
+
+    async def renew(name, owner, ttl, token=None):
+        mgr.is_leader = False  # stop the loop after one renew
+        return {"renewed": True}
+
+    mgr.lease_client.renew = AsyncMock(side_effect=renew)
+    assert await mgr._try_become_leader() is True
+    assert mgr.fencing_token == 7
+    await mgr.heartbeat_task
+    assert mgr.lease_client.renew.call_args.args[3] == 7
+
+
+@pytest.mark.asyncio
+async def test_stale_token_renew_refused_drops_leadership(monkeypatch):
+    from tradeengine.services.data_manager_client import APIError
+
+    mgr = _manager(monkeypatch)
+    mgr.lease_client.acquire = AsyncMock(
+        return_value={"acquired": True, "fencing_token": 3}
+    )
+    mgr.lease_client.renew = AsyncMock(side_effect=APIError("stale", status_code=409))
+    await mgr._try_become_leader()
+    await mgr.heartbeat_task
+    assert mgr.is_leader is False
+    assert mgr.fencing_token is None
+
+
+@pytest.mark.asyncio
+async def test_reacquire_replaces_token(monkeypatch):
+    mgr = _manager(monkeypatch)
+    mgr.lease_client.acquire = AsyncMock(
+        side_effect=[
+            {"acquired": True, "fencing_token": 1},
+            {"acquired": True, "fencing_token": 2},
+        ]
+    )
+    mgr.lease_client.renew = AsyncMock(return_value={"renewed": True})
+    await mgr._try_become_leader()
+    mgr.heartbeat_task.cancel()
+    assert mgr.fencing_token == 1
+    mgr.is_leader = False
+    await mgr._try_become_leader()
+    mgr.heartbeat_task.cancel()
+    assert mgr.fencing_token == 2

@@ -256,9 +256,16 @@ def _plan_shared(
 
 
 def plan_backfill(
-    rows: list[dict[str, Any]], trades: list[dict[str, Any]]
+    rows: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    *,
+    require_open_rows: bool = False,
 ) -> list[dict[str, Any]]:
-    """Manifest entries, one per candidate row: ``matched`` with a patch, or ``skipped`` with why."""
+    """Manifest entries, one per candidate row: ``matched`` with a patch, or ``skipped`` with why.
+
+    ``require_open_rows`` (always on from the command line) refuses a shared cluster when
+    ``rows`` holds no open row, since the same-side guard can only see exported rows (#863).
+    """
     manifest: list[dict[str, Any]] = []
     for row in rows:
         if not _is_candidate(row) and row.get("backfill_source") in DONE_MARKERS:
@@ -270,7 +277,9 @@ def plan_backfill(
                 }
             )
     candidates = [r for r in rows if _is_candidate(r)]
-    has_open_rows = any(r.get("status") == "open" for r in rows)
+    has_open_rows = not require_open_rows or any(
+        r.get("status") == "open" for r in rows
+    )
     for cluster in _clusters(candidates):
         positions = [
             _as_position(r, trades if len(cluster) > 1 else None) for r in cluster
@@ -541,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     rows = json.loads(Path(args.rows).read_text())
     trades = json.loads(Path(args.trades).read_text())
-    manifest = plan_backfill(rows, trades)
+    manifest = plan_backfill(rows, trades, require_open_rows=True)
     today = datetime.now(UTC).date().isoformat()
     try:
         gaps = {

@@ -74,7 +74,7 @@ def _open_eth() -> dict[str, Any]:
 
 
 def _plan(rows: list[dict], trades: list[dict]) -> list[dict]:
-    return backfill.plan_backfill([*rows, _open_eth()], trades)
+    return backfill.plan_backfill([*rows, _open_eth()], trades, require_open_rows=True)
 
 
 SHORT_39 = ["0.001"] * 38 + ["0.003"]  # 0.038 + 0.003 = 0.041
@@ -236,7 +236,7 @@ def test_live_shape_without_entry_fills_is_refused_clearly() -> None:
 
 def test_no_open_rows_in_export_refuses_shared_cluster() -> None:
     rows, trades = _short_cluster()
-    manifest = backfill.plan_backfill(rows, trades)
+    manifest = backfill.plan_backfill(rows, trades, require_open_rows=True)
     assert {m["reason"] for m in manifest} == {"no_open_rows_in_export"}
 
 
@@ -260,3 +260,29 @@ def test_bad_gap_before_exits_cleanly(
     )
     assert code == 1
     assert "--gap-before" in capsys.readouterr().err
+
+
+def test_cli_refuses_shared_cluster_without_open_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    import json
+
+    rows, trades = _short_cluster()
+    (tmp_path / "r.json").write_text(json.dumps(rows))
+    (tmp_path / "t.json").write_text(json.dumps(trades))
+    runner = AsyncMock(return_value={"corrections": 0, "adjustments": []})
+    with patch.object(backfill, "run_against_data_manager", runner):
+        code = backfill.main(
+            [
+                "--date",
+                DAY,
+                "--rows",
+                str(tmp_path / "r.json"),
+                "--trades",
+                str(tmp_path / "t.json"),
+            ]
+        )
+    assert code == 0
+    assert "no_open_rows_in_export" in capsys.readouterr().out
+    call = runner.await_args
+    assert call is not None and call.args[0][0]["status"] == "skipped"

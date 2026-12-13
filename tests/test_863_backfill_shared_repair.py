@@ -62,6 +62,21 @@ def _fill(side: str, qty: str, price: str, pnl: str, order: int = 77) -> dict:
     }
 
 
+def _open_eth() -> dict[str, Any]:
+    """An open row elsewhere: the export carries open rows, so the same-side guard can see them."""
+    return {
+        "position_id": "eth-open",
+        "symbol": "ETHUSDT",
+        "position_side": "LONG",
+        "status": "open",
+        "entry_time": ENTRY_MS,
+    }
+
+
+def _plan(rows: list[dict], trades: list[dict]) -> list[dict]:
+    return backfill.plan_backfill([*rows, _open_eth()], trades)
+
+
 SHORT_39 = ["0.001"] * 38 + ["0.003"]  # 0.038 + 0.003 = 0.041
 
 
@@ -71,7 +86,7 @@ def _short_cluster() -> tuple[list[dict], list[dict]]:
 
 def test_39_row_cluster_allocates_exactly() -> None:
     rows, trades = _short_cluster()
-    manifest = backfill.plan_backfill(rows, trades)
+    manifest = _plan(rows, trades)
     assert len(manifest) == 39 and all(m["status"] == "matched" for m in manifest)
     gross = sum(Decimal(str(m["patch"]["pnl"])) for m in manifest)
     assert abs(gross - Decimal("106.29573")) < Decimal("1e-9")
@@ -86,7 +101,7 @@ def test_39_row_cluster_allocates_exactly() -> None:
 
 def test_daily_total_is_net_of_fee_and_gap_closes() -> None:
     rows, trades = _short_cluster()
-    manifest = backfill.plan_backfill(rows, trades)
+    manifest = _plan(rows, trades)
     days = backfill.plan_daily_deltas(manifest, DAY, "2026-12-13")
     assert float(days[DAY]["delta"]) == pytest.approx(106.29573 - 1.5)
 
@@ -102,7 +117,7 @@ def test_small_long_clusters(
     side: str, sizes: list[str], price: str, pnl: str, qty: str
 ) -> None:
     rows = _rows(side, sizes)
-    manifest = backfill.plan_backfill(rows, [_fill(side, qty, price, pnl)])
+    manifest = _plan(rows, [_fill(side, qty, price, pnl)])
     assert [m["status"] for m in manifest] == ["matched"] * len(sizes)
     gross = sum(Decimal(str(m["patch"]["pnl"])) for m in manifest)
     assert abs(gross - Decimal(pnl)) < Decimal("1e-9")
@@ -118,27 +133,27 @@ def test_extra_open_row_refuses_whole_cluster() -> None:
             "exit_order_id": None,
         }
     )
-    manifest = backfill.plan_backfill(rows, trades)
+    manifest = _plan(rows, trades)
     assert {m["status"] for m in manifest} == {"skipped"}
     assert {m["reason"] for m in manifest} == {"other_open_rows"}
 
 
 def test_over_tolerance_refuses_whole_cluster() -> None:
     rows, _ = _short_cluster()
-    manifest = backfill.plan_backfill(rows, [_fill("SHORT", "0.041", "97407.5", "150")])
+    manifest = _plan(rows, [_fill("SHORT", "0.041", "97407.5", "150")])
     assert {m["status"] for m in manifest} == {"skipped"}
     assert {m["reason"] for m in manifest} == {"shared_pnl_mismatch"}
 
 
 def test_quantity_mismatch_refuses_whole_cluster() -> None:
     rows, _ = _short_cluster()
-    manifest = backfill.plan_backfill(rows, [_fill("SHORT", "0.040", "97407.5", "100")])
+    manifest = _plan(rows, [_fill("SHORT", "0.040", "97407.5", "100")])
     assert {m["reason"] for m in manifest} == {"shared_quantity_mismatch"}
 
 
 def test_dry_run_writes_nothing() -> None:
     rows, trades = _short_cluster()
-    manifest = backfill.plan_backfill(rows, trades)
+    manifest = _plan(rows, trades)
     dm = AsyncMock()
     dm.request.return_value = {"daily_pnl": 0.0, "verdict": "would_apply"}
     result = asyncio.run(
@@ -155,7 +170,7 @@ def test_dry_run_writes_nothing() -> None:
 
 def test_apply_writes_only_corrections_and_one_adjustment() -> None:
     rows, trades = _short_cluster()
-    manifest = backfill.plan_backfill(rows, trades)
+    manifest = _plan(rows, trades)
     dm = AsyncMock()
     dm.request.return_value = {"daily_pnl": 0.0}
     asyncio.run(
@@ -184,3 +199,64 @@ def test_apply_without_owner_approved_refuses(capsys: pytest.CaptureFixture) -> 
 def test_already_backfilled_rows_are_not_candidates() -> None:
     row = {**_rows("SHORT", ["0.001"])[0], "backfill_source": "backfill_927"}
     assert backfill._is_candidate(row) is False
+
+
+def _live_shape_rows(sizes: list[str]) -> tuple[list[dict], list[dict]]:
+    """The live 12-10 shape: quantity 0, no entry_quantity or original_quantity."""
+    rows = _rows("SHORT", sizes)
+    entries = []
+    for row, size in zip(rows, sizes, strict=True):
+        del row["entry_quantity"]
+        entries.append(
+            {
+                **_fill("SHORT", size, "100000", "0", order=0),
+                "orderId": row["entry_order_id"],
+                "side": "SELL",
+                "time": ENTRY_MS + 1,
+            }
+        )
+    close = _fill("SHORT", "0.041", "97407.5", "106.29573")
+    return rows, [*entries, close]
+
+
+def test_live_shape_rows_take_quantity_from_entry_fills() -> None:
+    rows, trades = _live_shape_rows(SHORT_39)
+    assert len(rows) == 39 and "entry_quantity" not in rows[0]
+    manifest = _plan(rows, trades)
+    assert [m["status"] for m in manifest] == ["matched"] * 39
+    gross = sum(Decimal(str(m["patch"]["pnl"])) for m in manifest)
+    assert abs(gross - Decimal("106.29573")) < Decimal("1e-9")
+
+
+def test_live_shape_without_entry_fills_is_refused_clearly() -> None:
+    rows, trades = _live_shape_rows(SHORT_39)
+    manifest = _plan(rows, trades[-1:])
+    assert {m["reason"] for m in manifest} == {"entry_quantity_unproven"}
+
+
+def test_no_open_rows_in_export_refuses_shared_cluster() -> None:
+    rows, trades = _short_cluster()
+    manifest = backfill.plan_backfill(rows, trades)
+    assert {m["reason"] for m in manifest} == {"no_open_rows_in_export"}
+
+
+def test_bad_gap_before_exits_cleanly(
+    tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    rows, trades = _short_cluster()
+    (tmp_path / "r.json").write_text(__import__("json").dumps(rows))
+    (tmp_path / "t.json").write_text(__import__("json").dumps(trades))
+    code = backfill.main(
+        [
+            "--date",
+            DAY,
+            "--rows",
+            str(tmp_path / "r.json"),
+            "--trades",
+            str(tmp_path / "t.json"),
+            "--gap-before",
+            "x=abc",
+        ]
+    )
+    assert code == 1
+    assert "--gap-before" in capsys.readouterr().err

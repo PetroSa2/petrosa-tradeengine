@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tradeengine.external_close_fills import (  # noqa: E402
     PNL_SOURCE_EXCHANGE_FILLS,
     _dec,
+    _entry_fill_quantity,
     _to_ms,
     attribute_closing_fills,
     attribute_shared_closing_fills,
@@ -60,8 +61,21 @@ def _is_candidate(row: dict[str, Any]) -> bool:
     )
 
 
-def _as_position(row: dict[str, Any]) -> dict[str, Any]:
+def _as_position(
+    row: dict[str, Any], trades: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Position view of a row. With ``trades``, a row that records no entry quantity (the live
+    rows closed by a reconcile pass have ``quantity`` 0 only) takes it from the exchange fills of
+    its own entry order; ``None`` when those fills are not in the export (#863)."""
     qty = row.get("entry_quantity", row.get("original_quantity"))
+    if (_dec(qty) or Decimal("0")) <= 0 and trades is not None:
+        qty = _entry_fill_quantity(
+            {
+                "entry_order_id": row.get("entry_order_id") or row.get("order_id"),
+                "side": str(row.get("position_side", "")).upper(),
+            },
+            trades,
+        )
     return {
         "strategy_position_id": str(row.get("position_id")),
         "symbol": row.get("symbol"),
@@ -183,8 +197,8 @@ def _plan_shared(
     cluster: list[dict[str, Any]],
     positions: list[dict[str, Any]],
     others: list[dict[str, Any]],
-    rows: list[dict[str, Any]],
     trades: list[dict[str, Any]],
+    has_open_rows: bool,
 ) -> list[dict[str, Any]]:
     """One shared exit split over a cluster by the te#938 allocator, all rows or none (#863)."""
 
@@ -198,6 +212,11 @@ def _plan_shared(
             for r in cluster
         ]
 
+    if not has_open_rows:
+        # The same-side guard can only see rows in the export; none open means it proves nothing.
+        return skip("no_open_rows_in_export")
+    if any(_dec(p.get("entry_quantity")) in (None, Decimal("0")) for p in positions):
+        return skip("entry_quantity_unproven")
     if others:
         # A same-side row still open shares the fills; nothing here proves its part.
         return skip("other_open_rows")
@@ -251,8 +270,11 @@ def plan_backfill(
                 }
             )
     candidates = [r for r in rows if _is_candidate(r)]
+    has_open_rows = any(r.get("status") == "open" for r in rows)
     for cluster in _clusters(candidates):
-        positions = [_as_position(r) for r in cluster]
+        positions = [
+            _as_position(r, trades if len(cluster) > 1 else None) for r in cluster
+        ]
         others = [_as_position(r) for r in _concurrent_others(cluster, rows)]
         booked = [r for r in cluster if _dec(r.get("pnl")) not in (None, Decimal("0"))]
         if booked or _closing_orders(positions, trades) > 1:
@@ -271,7 +293,9 @@ def plan_backfill(
             )
             continue
         if len(cluster) > 1:
-            manifest.extend(_plan_shared(cluster, positions, others, rows, trades))
+            manifest.extend(
+                _plan_shared(cluster, positions, others, trades, has_open_rows)
+            )
             continue
         for row, position in zip(cluster, positions, strict=True):
             # Another position open on the same symbol and side shares the fills unless it
@@ -492,7 +516,15 @@ async def run_against_data_manager(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", required=True, help="UTC day, YYYY-MM-DD")
-    parser.add_argument("--rows", required=True, help="JSON list of closed rows")
+    parser.add_argument(
+        "--rows",
+        required=True,
+        help=(
+            "JSON list of position rows: the closed rows to repair AND the open rows on the "
+            "same symbols (the same-side guard sees only these; a shared cluster is refused "
+            "when the export holds no open row)"
+        ),
+    )
     parser.add_argument("--trades", required=True, help="JSON list of userTrades")
     parser.add_argument("--apply", action="store_true", help="write (default: dry run)")
     parser.add_argument("--owner-approved", action="store_true")
@@ -512,7 +544,17 @@ def main(argv: list[str] | None = None) -> int:
     manifest = plan_backfill(rows, trades)
     today = datetime.now(UTC).date().isoformat()
     try:
-        gaps = dict(g.split("=", 1) for g in args.gap_before)
+        gaps = {
+            day: Decimal(value)
+            for day, value in (g.split("=", 1) for g in args.gap_before)
+        }
+    except (ValueError, ArithmeticError):
+        print(
+            "stopped: --gap-before needs DAY=USD, e.g. 2026-12-10=-105.50",
+            file=sys.stderr,
+        )
+        return 1
+    try:
         days = plan_daily_deltas(manifest, args.date, today)
     except ValueError as exc:
         print(f"stopped: {exc}", file=sys.stderr)
@@ -521,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
         day: {
             "adjustment": float(item["delta"]),
             **(
-                {"expected_gap_after_apply": float(Decimal(gaps[day]) + item["delta"])}
+                {"expected_gap_after_apply": float(gaps[day] + item["delta"])}
                 if day in gaps
                 else {}
             ),

@@ -1,0 +1,186 @@
+"""The backfill script repairs shared external closes with the te#938 allocator (#863)."""
+
+import asyncio
+import importlib.util
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location(
+    "backfill_863",
+    Path(__file__).resolve().parent.parent
+    / "scripts"
+    / "backfill_external_close_pnl.py",
+)
+assert _spec and _spec.loader
+backfill = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(backfill)
+
+ENTRY_MS = 1_765_000_000_000  # 2025-12-06
+CLOSE_MS = ENTRY_MS + 3_600_000
+DAY = "2026-12-10"
+
+
+def _rows(side: str, sizes: list[str], stamp: str = "111") -> list[dict[str, Any]]:
+    return [
+        {
+            "position_id": f"p{stamp}-{i}",
+            "symbol": "BTCUSDT",
+            "position_side": side,
+            "status": "closed",
+            "pnl_unknown": True,
+            "pnl": None,
+            "exit_price": None,
+            "quantity": 0,
+            "entry_quantity": q,
+            "entry_price": "100000",
+            "entry_time": ENTRY_MS,
+            "entry_order_id": f"e{stamp}-{i}",
+            "exit_time": f"{DAY}T10:00:00+00:00",
+            "exit_order_id": f"reconcile-BTCUSDT-{side}-x-{stamp}",
+        }
+        for i, q in enumerate(sizes)
+    ]
+
+
+def _fill(side: str, qty: str, price: str, pnl: str, order: int = 77) -> dict:
+    return {
+        "symbol": "BTCUSDT",
+        "id": order,
+        "orderId": order,
+        "side": "BUY" if side == "SHORT" else "SELL",
+        "positionSide": side,
+        "price": price,
+        "qty": qty,
+        "realizedPnl": pnl,
+        "commission": "1.5",
+        "commissionAsset": "USDT",
+        "time": CLOSE_MS,
+    }
+
+
+SHORT_39 = ["0.001"] * 38 + ["0.003"]  # 0.038 + 0.003 = 0.041
+
+
+def _short_cluster() -> tuple[list[dict], list[dict]]:
+    return _rows("SHORT", SHORT_39), [_fill("SHORT", "0.041", "97407.5", "106.29573")]
+
+
+def test_39_row_cluster_allocates_exactly() -> None:
+    rows, trades = _short_cluster()
+    manifest = backfill.plan_backfill(rows, trades)
+    assert len(manifest) == 39 and all(m["status"] == "matched" for m in manifest)
+    gross = sum(Decimal(str(m["patch"]["pnl"])) for m in manifest)
+    assert abs(gross - Decimal("106.29573")) < Decimal("1e-9")
+    assert {m["patch"]["backfill_source"] for m in manifest} == {"backfill_863"}
+    (cluster,) = backfill.cluster_report(manifest, DAY)
+    assert cluster["rows"] == 39
+    assert cluster["exchange_order_ids"] == ["77"]
+    assert cluster["exchange_realized_pnl"] == pytest.approx(106.29573)
+    assert cluster["fee"] == pytest.approx(1.5)
+    assert abs(cluster["residual"]) < 1e-9
+
+
+def test_daily_total_is_net_of_fee_and_gap_closes() -> None:
+    rows, trades = _short_cluster()
+    manifest = backfill.plan_backfill(rows, trades)
+    days = backfill.plan_daily_deltas(manifest, DAY, "2026-12-13")
+    assert float(days[DAY]["delta"]) == pytest.approx(106.29573 - 1.5)
+
+
+@pytest.mark.parametrize(
+    ("side", "sizes", "price", "pnl", "qty"),
+    [
+        ("LONG", ["0.001"] * 4, "100050", "0.2", "0.004"),
+        ("LONG", ["0.002", "0.001", "0.001"], "99950", "-0.2", "0.004"),
+    ],
+)
+def test_small_long_clusters(
+    side: str, sizes: list[str], price: str, pnl: str, qty: str
+) -> None:
+    rows = _rows(side, sizes)
+    manifest = backfill.plan_backfill(rows, [_fill(side, qty, price, pnl)])
+    assert [m["status"] for m in manifest] == ["matched"] * len(sizes)
+    gross = sum(Decimal(str(m["patch"]["pnl"])) for m in manifest)
+    assert abs(gross - Decimal(pnl)) < Decimal("1e-9")
+
+
+def test_extra_open_row_refuses_whole_cluster() -> None:
+    rows, trades = _short_cluster()
+    rows.append(
+        {
+            **_rows("SHORT", ["0.002"], "999")[0],
+            "status": "open",
+            "exit_time": None,
+            "exit_order_id": None,
+        }
+    )
+    manifest = backfill.plan_backfill(rows, trades)
+    assert {m["status"] for m in manifest} == {"skipped"}
+    assert {m["reason"] for m in manifest} == {"other_open_rows"}
+
+
+def test_over_tolerance_refuses_whole_cluster() -> None:
+    rows, _ = _short_cluster()
+    manifest = backfill.plan_backfill(rows, [_fill("SHORT", "0.041", "97407.5", "150")])
+    assert {m["status"] for m in manifest} == {"skipped"}
+    assert {m["reason"] for m in manifest} == {"shared_pnl_mismatch"}
+
+
+def test_quantity_mismatch_refuses_whole_cluster() -> None:
+    rows, _ = _short_cluster()
+    manifest = backfill.plan_backfill(rows, [_fill("SHORT", "0.040", "97407.5", "100")])
+    assert {m["reason"] for m in manifest} == {"shared_quantity_mismatch"}
+
+
+def test_dry_run_writes_nothing() -> None:
+    rows, trades = _short_cluster()
+    manifest = backfill.plan_backfill(rows, trades)
+    dm = AsyncMock()
+    dm.request.return_value = {"daily_pnl": 0.0, "verdict": "would_apply"}
+    result = asyncio.run(
+        backfill.run_corrections(
+            manifest, dm, apply=False, fallback_day=DAY, today="2026-12-13"
+        )
+    )
+    posts = [c for c in dm.request.call_args_list if c.args[0] == "POST"]
+    assert posts and all(c.kwargs.get("params") == {"dry_run": "true"} for c in posts)
+    assert result["adjustments"][0]["path"].endswith(f"/{DAY}/adjustment")
+    body = [c for c in posts if c.args[1].endswith("adjustment")][0].kwargs["json"]
+    assert body["adjustment_id"] == f"backfill_863:{DAY}"
+
+
+def test_apply_writes_only_corrections_and_one_adjustment() -> None:
+    rows, trades = _short_cluster()
+    manifest = backfill.plan_backfill(rows, trades)
+    dm = AsyncMock()
+    dm.request.return_value = {"daily_pnl": 0.0}
+    asyncio.run(
+        backfill.run_corrections(
+            manifest, dm, apply=True, fallback_day=DAY, today="2026-12-13"
+        )
+    )
+    real = [
+        c.args[1]
+        for c in dm.request.call_args_list
+        if c.args[0] == "POST" and not c.kwargs.get("params")
+    ]
+    assert len(real) == 40
+    assert sum(p.endswith("/pnl-correction") for p in real) == 39
+    assert real[-1].endswith("/adjustment")
+
+
+def test_apply_without_owner_approved_refuses(capsys: pytest.CaptureFixture) -> None:
+    with patch.object(backfill, "plan_backfill") as plan:
+        code = backfill.main(["--date", DAY, "--rows", "r", "--trades", "t", "--apply"])
+    assert code == 2
+    plan.assert_not_called()
+    assert "owner-approved" in capsys.readouterr().err
+
+
+def test_already_backfilled_rows_are_not_candidates() -> None:
+    row = {**_rows("SHORT", ["0.001"])[0], "backfill_source": "backfill_927"}
+    assert backfill._is_candidate(row) is False

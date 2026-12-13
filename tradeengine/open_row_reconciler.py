@@ -336,6 +336,14 @@ class OpenRowReconciler:
             realized_pnl: Decimal | None = None
             closure = closures.get(action.position_id)
             if closure is not None:
+                if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+                    logger.warning(
+                        "EXTERNAL_CLOSE_REFUSED %s/%s row=%s reason=%s",
+                        plan.symbol,
+                        plan.side,
+                        action.position_id,
+                        closure.get("reason"),
+                    )
                 strategy_position_external_close_total.labels(
                     ledger="positions",
                     pnl_source=str(closure.get("pnl_source")),
@@ -465,6 +473,13 @@ class OpenRowReconciler:
         for action in plan.actions:
             record = records.get(action.position_id) or {}
             raw_original = record.get("entry_quantity")
+            if (
+                raw_original is None
+                and str(record.get("status", "open")).lower() == "open"
+            ):
+                # #863: a never-reduced row's open quantity is its entry quantity, so the
+                # exit quantity is 0 and the entry-fill repair (#927) can run.
+                raw_original = record.get("quantity")
             try:
                 original_quantity = (
                     float(raw_original) if raw_original is not None else None

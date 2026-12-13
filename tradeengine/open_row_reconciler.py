@@ -336,6 +336,14 @@ class OpenRowReconciler:
             realized_pnl: Decimal | None = None
             closure = closures.get(action.position_id)
             if closure is not None:
+                if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+                    logger.warning(
+                        "EXTERNAL_CLOSE_REFUSED %s/%s row=%s reason=%s",
+                        plan.symbol,
+                        plan.side,
+                        action.position_id,
+                        closure.get("reason"),
+                    )
                 strategy_position_external_close_total.labels(
                     ledger="positions",
                     pnl_source=str(closure.get("pnl_source")),
@@ -351,7 +359,7 @@ class OpenRowReconciler:
                     trade_id = ",".join(
                         str(fill.get("trade_id")) for fill in closure.get("fills", [])
                     )
-                    if closure.get("reason") == "pro_rata_shared":
+                    if closure.get("reason") in ("pro_rata_shared", "dust_residual"):
                         # Every member shares the exit order and carries no fills, so give
                         # each its own fill key, or record_position_close drops all but the
                         # first as a duplicate (review of #864).
@@ -458,6 +466,8 @@ class OpenRowReconciler:
             if str(record.get("status", "open")).lower() in ("open", "partially_closed")
             and record.get("symbol") == plan.symbol
             and normalise_side(record.get("position_side")) == plan.side
+            # #863: dust the planner already ignores (_open_rows) must not block the group.
+            and float(record.get("quantity") or 0.0) > _EPS
         ]
         cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
         closures: dict[str, dict[str, Any]] = {}
@@ -465,6 +475,16 @@ class OpenRowReconciler:
         for action in plan.actions:
             record = records.get(action.position_id) or {}
             raw_original = record.get("entry_quantity")
+            if (
+                raw_original is None
+                and str(record.get("status", "open")).lower() == "open"
+                and not record.get("exit_order_id")
+                and not record.get("exit_time")
+            ):
+                # #863: a never-reduced row (no exit recorded) has its open quantity as entry
+                # quantity, so the exit quantity is 0 and the #927 entry-fill repair can run.
+                # A partly closed row stays "open" with the remainder, so it is left None.
+                raw_original = record.get("quantity")
             try:
                 original_quantity = (
                     float(raw_original) if raw_original is not None else None

@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from shared.constants import UTC
@@ -242,6 +242,14 @@ def attribute_closing_fills(
     }
 
 
+def _quantize_quantity(value: Decimal, member: dict[str, Any]) -> Decimal:
+    """Round a quantity to the member's ``step_size``, else to 8 decimal places (#863)."""
+    step = _dec(member.get("step_size"))
+    unit = step if step is not None and step > 0 else Decimal("1E-8")
+    rounded = (value / unit).quantize(Decimal("1"), rounding=ROUND_HALF_UP) * unit
+    return value if rounded == value else rounded  # keep the recorded scale when exact
+
+
 def _entry_fill_quantity(
     member: dict[str, Any], trades: list[dict[str, Any]]
 ) -> Decimal | None:
@@ -340,8 +348,22 @@ def attribute_shared_closing_fills(
             "candidate_fills": summaries,
         }
 
-    remaining_by_member = {
+    # #863: float residue (3e-17) must not break the exact group compare. Quantities are put on the
+    # symbol step (a member's ``step_size``, else 8 places); a row that rounds to 0 is dust and
+    # leaves the sum.
+    raw_remaining = {
         str(m.get("strategy_position_id")): remaining_quantity(m) for m in group
+    }
+    remaining_by_member = {
+        str(m.get("strategy_position_id")): _quantize_quantity(
+            raw_remaining[str(m.get("strategy_position_id"))], m
+        )
+        for m in group
+    }
+    dust = {
+        mid
+        for mid, raw in raw_remaining.items()
+        if raw > 0 and remaining_by_member[mid] == 0
     }
     group_remaining = sum(remaining_by_member.values(), Decimal("0"))
     total_qty = sum((_dec(t["qty"]) or Decimal("0")) for t in candidates)
@@ -369,9 +391,15 @@ def attribute_shared_closing_fills(
             "closing_quantity": str(total_qty),
             "candidate_fills": summaries,
         }
-    entries = [_dec(m.get("entry_price")) for m in group]
+    entries = [
+        _dec(m.get("entry_price"))
+        for m in group
+        if str(m.get("strategy_position_id")) not in dust
+    ]
     own_remaining = remaining_by_member.get(spid, remaining_quantity(position))
-    if any(e is None or e <= 0 for e in entries) or own_remaining <= 0:
+    if any(e is None or e <= 0 for e in entries) or (
+        own_remaining <= 0 and spid not in dust
+    ):
         return {
             **refused,
             "reason": "shared_entry_unknown",
@@ -436,6 +464,33 @@ def attribute_shared_closing_fills(
             "candidate_fills": summaries,
         }
 
+    residual = exchange_gross - group_gross
+    if spid in dust:
+        # No quantity left to attribute: no P&L, and no price made up (the fills' own exit price).
+        logger.info(
+            "SHARED_EXCHANGE_CLOSE_DUST %s/%s spid=%s dust_quantity=%s group=%s",
+            symbol,
+            side,
+            spid,
+            raw_remaining[spid],
+            members,
+        )
+        return {
+            "pnl_source": PNL_SOURCE_EXCHANGE_FILLS,
+            "reason": "dust_residual",
+            "sharing_positions": [m for m in members if m != spid],
+            "exit_price": exit_price,
+            "exit_quantity": raw_remaining[spid],
+            "realized_pnl": Decimal("0"),
+            "commission_by_asset": {},
+            "exit_time": datetime.fromtimestamp(
+                max(_to_ms(t.get("time")) or 0 for t in candidates) / 1000, tz=UTC
+            ),
+            "exit_order_ids": list(
+                dict.fromkeys(str(t.get("orderId")) for t in candidates)
+            ),
+            "fills": [],
+        }
     share = own_remaining / total_qty
     own_entry = _dec(position.get("entry_price")) or Decimal("0")
     commission_by_asset: dict[str, Decimal] = {}
@@ -454,12 +509,16 @@ def attribute_shared_closing_fills(
         if order_id not in order_ids:
             order_ids.append(order_id)
     logger.info(
-        "SHARED_EXCHANGE_CLOSE_ALLOCATED %s/%s spid=%s share=%s exit_price=%s group=%s",
+        "SHARED_EXCHANGE_CLOSE_ALLOCATED %s/%s spid=%s share=%s exit_price=%s "
+        "own_entry_gross=%s exchange_gross=%s residual=%s group=%s",
         symbol,
         side,
         spid,
         share,
         exit_price,
+        group_gross,
+        exchange_gross,
+        residual,
         members,
     )
     return {

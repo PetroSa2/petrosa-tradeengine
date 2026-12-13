@@ -359,7 +359,7 @@ class OpenRowReconciler:
                     trade_id = ",".join(
                         str(fill.get("trade_id")) for fill in closure.get("fills", [])
                     )
-                    if closure.get("reason") == "pro_rata_shared":
+                    if closure.get("reason") in ("pro_rata_shared", "dust_residual"):
                         # Every member shares the exit order and carries no fills, so give
                         # each its own fill key, or record_position_close drops all but the
                         # first as a duplicate (review of #864).
@@ -466,6 +466,8 @@ class OpenRowReconciler:
             if str(record.get("status", "open")).lower() in ("open", "partially_closed")
             and record.get("symbol") == plan.symbol
             and normalise_side(record.get("position_side")) == plan.side
+            # #863: dust the planner already ignores (_open_rows) must not block the group.
+            and float(record.get("quantity") or 0.0) > _EPS
         ]
         cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
         closures: dict[str, dict[str, Any]] = {}
@@ -476,9 +478,12 @@ class OpenRowReconciler:
             if (
                 raw_original is None
                 and str(record.get("status", "open")).lower() == "open"
+                and not record.get("exit_order_id")
+                and not record.get("exit_time")
             ):
-                # #863: a never-reduced row's open quantity is its entry quantity, so the
-                # exit quantity is 0 and the entry-fill repair (#927) can run.
+                # #863: a never-reduced row (no exit recorded) has its open quantity as entry
+                # quantity, so the exit quantity is 0 and the #927 entry-fill repair can run.
+                # A partly closed row stays "open" with the remainder, so it is left None.
                 raw_original = record.get("quantity")
             try:
                 original_quantity = (

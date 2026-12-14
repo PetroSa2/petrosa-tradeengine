@@ -286,3 +286,54 @@ def test_cli_refuses_shared_cluster_without_open_rows(
     assert "no_open_rows_in_export" in capsys.readouterr().out
     call = runner.await_args
     assert call is not None and call.args[0][0]["status"] == "skipped"
+
+
+# --- a later closing order of another cluster must not skip an earlier cluster (#863) ---
+
+LATER_MS = 1_797_033_600_000  # 2026-12-12, after the group exit_time (2026-12-10)
+
+
+def _later_fill(side: str, qty: str, order: int) -> dict:
+    return {**_fill(side, qty, "100100", "0.33", order=order), "time": LATER_MS}
+
+
+def test_later_closing_order_of_another_cluster_does_not_skip_the_group() -> None:
+    """The real 12-11 shape: 4 LONG rows of 0.0011, one closing order, and a later order."""
+    rows = _rows("LONG", ["0.0011"] * 4, stamp="222")
+    close = _fill("LONG", "0.0044", "99000", "-4.4", order=28725230048)
+    later = _later_fill("LONG", "0.0033", order=28726756618)
+    manifest = _plan(rows, [close, later])
+    assert [m["status"] for m in manifest] == ["matched"] * 4
+    (cluster,) = backfill.cluster_report(manifest, DAY)
+    assert cluster["exchange_order_ids"] == ["28725230048"]
+    assert cluster["allocated_sum"] == pytest.approx(-4.4)
+    assert abs(cluster["residual"]) < 1e-9
+
+
+def test_two_closing_orders_before_the_exit_time_are_still_refused() -> None:
+    rows = _rows("LONG", ["0.0011"] * 4, stamp="333")
+    first = _fill("LONG", "0.0022", "99000", "-2.2", order=1)
+    second = _fill("LONG", "0.0022", "99000", "-2.2", order=2)
+    manifest = _plan(rows, [first, second])
+    assert {m["reason"] for m in manifest} == {"multiple_closing_orders"}
+
+
+def test_two_clusters_each_take_only_their_own_closing_order() -> None:
+    day11 = _rows("LONG", ["0.0011"] * 4, stamp="222")
+    day12 = [
+        {
+            **r,
+            "exit_time": "2026-12-20T10:00:00+00:00",
+            "entry_time": 1_796_947_200_000,
+        }  # 2026-12-11
+        for r in _rows("LONG", ["0.0011"] * 3, stamp="444")
+    ]
+    close11 = _fill("LONG", "0.0044", "99000", "-4.4", order=11)
+    close12 = {**_fill("LONG", "0.0033", "100100", "0.33", order=12), "time": LATER_MS}
+    manifest = _plan([*day11, *day12], [close11, close12])
+    assert [m["status"] for m in manifest] == ["matched"] * 7
+    ids = {
+        c["cluster"]: c["exchange_order_ids"]
+        for c in backfill.cluster_report(manifest, DAY)
+    }
+    assert sorted(map(tuple, ids.values())) == [("11",), ("12",)]

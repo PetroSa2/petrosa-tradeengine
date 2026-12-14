@@ -157,6 +157,20 @@ def _patch(closure: dict[str, Any], spid: str) -> dict[str, Any]:
     return patch
 
 
+def _fills_until_exit(
+    cluster: list[dict[str, Any]], trades: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Fills at or before the group's latest exit_time (the reconcile stamp) (#863).
+
+    shortcut: a row without a parsable exit_time leaves the fills unbounded, as before.
+    """
+    exits = [_to_ms(r.get("exit_time")) for r in cluster]
+    if not exits or any(e is None for e in exits):
+        return trades
+    limit = max(e for e in exits if e is not None)
+    return [t for t in trades if (_to_ms(t.get("time")) or 0) <= limit]
+
+
 def _closing_orders(
     positions: list[dict[str, Any]], trades: list[dict[str, Any]]
 ) -> int:
@@ -267,6 +281,7 @@ def plan_backfill(
     ``rows`` holds no open row, since the same-side guard can only see exported rows (#863).
     """
     manifest: list[dict[str, Any]] = []
+    all_trades = trades
     for row in rows:
         if not _is_candidate(row) and row.get("backfill_source") in DONE_MARKERS:
             manifest.append(
@@ -281,6 +296,8 @@ def plan_backfill(
         r.get("status") == "open" for r in rows
     )
     for cluster in _clusters(candidates):
+        # #863: a fill after the group closed cannot be its close (a later cluster's order).
+        trades = _fills_until_exit(cluster, all_trades)
         positions = [
             _as_position(r, trades if len(cluster) > 1 else None) for r in cluster
         ]

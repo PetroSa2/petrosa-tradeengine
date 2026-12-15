@@ -488,10 +488,9 @@ class StopFloorProvider:
                 body = await self.client.request("GET", RISK_INPUTS_URL)
                 if isinstance(body, dict):
                     self._read_risk_inputs(body)
+                    self._risk_inputs_done_at = self._clock()
             except Exception as exc:
                 logger.warning("Stop contract warmup failed for %s: %s", symbol, exc)
-            finally:
-                self._risk_inputs_done_at = self._clock()
 
     async def resolve_stop(
         self,

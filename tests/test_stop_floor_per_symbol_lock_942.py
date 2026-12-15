@@ -89,3 +89,47 @@ async def test_cold_symbols_share_one_risk_inputs_get():
     await asyncio.gather(*tasks)
     assert len(reads) == 5
     assert provider.client.request.await_count == 1
+
+
+async def _two_waiters(first_get):
+    """Start two cold symbols; the first GET runs ``first_get``, later GETs succeed."""
+    provider = _provider([], {})
+    gate = asyncio.Event()
+    calls = []
+
+    async def request(*_args: object) -> dict:
+        calls.append(1)
+        if len(calls) == 1:
+            await gate.wait()
+            return first_get()
+        return {}
+
+    provider.client.request = AsyncMock(side_effect=request)
+    a = asyncio.create_task(provider.resolve_stop("AAAUSDT", "LONG"))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    b = asyncio.create_task(provider.resolve_stop("BBBUSDT", "LONG"))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    return provider, gate, a, b, calls
+
+
+@pytest.mark.asyncio
+async def test_failed_get_is_not_reused_by_the_waiting_caller():
+    def boom() -> dict:
+        raise RuntimeError("data-manager down")
+
+    _, gate, a, b, calls = await _two_waiters(boom)
+    gate.set()
+    await asyncio.gather(a, b)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_cancelled_get_is_not_reused_by_the_waiting_caller():
+    provider, gate, a, b, calls = await _two_waiters(dict)
+    a.cancel()
+    await asyncio.gather(a, return_exceptions=True)
+    await b
+    assert len(calls) == 2
+    assert provider._risk_inputs_done_at > 0

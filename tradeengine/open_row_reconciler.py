@@ -323,8 +323,14 @@ class OpenRowReconciler:
         except (TypeError, ValueError):
             mark_price = None
         closures = await self._closures(plan) if actor == "reconciler" else {}
+        # #946: a younger open row of a flat side that the group split proves is closed with the rest.
+        extras = [
+            a
+            for a in (self._flat_side_extras(plan) if actor == "reconciler" else [])
+            if _valid_exchange_closure(closures.get(a.position_id) or {}) is not None
+        ]
         ok = True
-        for action in plan.actions:
+        for action in [*plan.actions, *extras]:
             exit_price = mark_price
             exit_order_id = (
                 f"reconcile-{plan.symbol}-{plan.side}-{action.position_id}-{stamp}"
@@ -337,12 +343,17 @@ class OpenRowReconciler:
             closure = closures.get(action.position_id)
             if closure is not None:
                 if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+                    # #946: name the group and both quantities so a repair can find the rows.
                     logger.warning(
-                        "EXTERNAL_CLOSE_REFUSED %s/%s row=%s reason=%s",
+                        "EXTERNAL_CLOSE_REFUSED %s/%s row=%s reason=%s group=%s "
+                        "remaining_quantity=%s closing_quantity=%s",
                         plan.symbol,
                         plan.side,
                         action.position_id,
                         closure.get("reason"),
+                        closure.get("sharing_positions"),
+                        closure.get("remaining_quantity"),
+                        closure.get("closing_quantity"),
                     )
                 strategy_position_external_close_total.labels(
                     ledger="positions",
@@ -446,6 +457,41 @@ class OpenRowReconciler:
                 )
         return ok
 
+    @staticmethod
+    def _flat_and_closed_in_full(plan: RowPlan) -> bool:
+        return plan.exchange_quantity == 0 and all(
+            action.action == "close" for action in plan.actions
+        )
+
+    def _flat_side_extras(self, plan: RowPlan) -> list[RowAction]:
+        """Open same-side rows the plan skipped, when the exchange side is flat (#946).
+
+        They stay open unless the group split proves their share (see ``_apply``).
+        """
+        if not self._flat_and_closed_in_full(plan):
+            return []
+        planned = {a.position_id for a in plan.actions}
+        records = getattr(self._pm, "position_records", {}) or {}
+        extras: list[RowAction] = []
+        for pid, record in list(records.items()):
+            quantity = float(record.get("quantity") or 0.0)
+            if (
+                str(pid) in planned
+                or str(record.get("position_id", pid)) in planned
+                or str(record.get("status", "open")).lower()
+                not in ("open", "partially_closed")
+                or record.get("symbol") != plan.symbol
+                or normalise_side(record.get("position_side")) != plan.side
+                or quantity <= _EPS
+            ):
+                continue
+            extras.append(
+                RowAction(
+                    str(record.get("position_id", pid)), "close", quantity, quantity
+                )
+            )
+        return extras
+
     async def _closures(self, plan: RowPlan) -> dict[str, dict[str, Any]]:
         """#831: the closing-fills closure for every row this plan takes off.
 
@@ -472,7 +518,8 @@ class OpenRowReconciler:
         cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
         closures: dict[str, dict[str, Any]] = {}
         rows: list[dict[str, Any]] = []
-        for action in plan.actions:
+        extras = self._flat_side_extras(plan)
+        for action in [*plan.actions, *extras]:
             record = records.get(action.position_id) or {}
             raw_original = record.get("entry_quantity")
             if (
@@ -515,12 +562,9 @@ class OpenRowReconciler:
                 }
             )
         # Only a fully flat side closed in full is a shared close the fills can be split for.
-        closing_group = (
-            rows
-            if plan.exchange_quantity == 0
-            and all(action.action == "close" for action in plan.actions)
-            else None
-        )
+        # #946: open rows of the side that the planner skipped (younger than the grace period) are
+        # part of the group too: the stop that flattened the side closed them as well.
+        closing_group = rows if self._flat_and_closed_in_full(plan) else None
         for row in rows:
             closures[str(row["strategy_position_id"])] = await fetch_closure(
                 self._fills_fetcher, row, same_side, cache, closing_group=closing_group

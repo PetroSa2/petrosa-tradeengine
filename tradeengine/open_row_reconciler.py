@@ -622,7 +622,9 @@ class OpenRowReconciler:
 
         A stop that flattens a side can close one row by its own path (stop_loss) before this
         pass; the group then no longer equals the fill and the split is refused. A closed row
-        joins only when its exit order is one of the closing fills; it is never booked again,
+        joins only when its exit order is the order whose fill flattened the side (the last
+        closing fill since the earliest open member's entry) and it exited at or after that
+        entry; it is never booked again,
         only given its missing exit fee share (``_apply``). Its quantity comes from its record or
         its own entry fills (#927 repair: exit quantity 0). shortcut: only closed rows still in
         memory join; a row pruned or lost to a restart keeps the group refused for the repair.
@@ -641,12 +643,24 @@ class OpenRowReconciler:
         ]
         if not closed or self._fills_fetcher is None:
             return set()
-        opens = [
-            o for o in (position_open_ms(m) for m in [*rows, *closed]) if o is not None
-        ]
-        if not opens:
+        # The window and the flattening order come from the OPEN members only (review of
+        # #947): a row an older order closed stays in memory and must never join.
+        open_starts = [o for o in (position_open_ms(m) for m in rows) if o is not None]
+        if not open_starts:
             return set()
-        start = min(opens)
+        open_start = min(open_starts)
+        closed = [
+            record
+            for record in closed
+            if (position_open_ms({"entry_time": record.get("exit_time")}) or 0)
+            >= open_start
+        ]
+        if not closed:
+            return set()
+        # Read from the closed rows' entries too, so their own entry fills are in the read.
+        start = min(
+            [open_start, *(o for o in map(position_open_ms, closed) if o is not None)]
+        )
         try:
             trades = await self._fills_fetcher(plan.symbol, start)
         except Exception as exc:
@@ -658,13 +672,16 @@ class OpenRowReconciler:
             return set()
         # One read covers every member: fetch_closure reuses it for later starts.
         cache[plan.symbol] = (start, trades)
-        earliest = {"symbol": plan.symbol, "side": plan.side, "entry_time": start}
-        closing_orders = {
-            str(t.get("orderId")) for t in closing_fill_candidates(earliest, trades)
-        }
+        earliest = {"symbol": plan.symbol, "side": plan.side, "entry_time": open_start}
+        candidates = closing_fill_candidates(earliest, trades)
+        if not candidates:
+            return set()
+        # The order that flattened the side: the one with the last closing fill.
+        last = max(candidates, key=lambda t: int(t.get("time") or 0))
+        flattening_order = str(last.get("orderId"))
         joined: set[str] = set()
         for record in closed:
-            if str(record.get("exit_order_id")) not in closing_orders:
+            if str(record.get("exit_order_id")) != flattening_order:
                 continue
             pid = str(record.get("position_id"))
             raw = record.get("entry_quantity", record.get("original_quantity"))

@@ -130,6 +130,7 @@ def _closed_by_stop(pid, entry, side, price, order_id, entry_order_id, fee=0.0):
         status="closed",
         close_reason="stop_loss",
         exit_order_id=str(order_id),
+        exit_time=FILL_TIME,
         final_commission=fee,
         pnl=-1.0,
         pnl_after_fees=-1.0,
@@ -251,3 +252,68 @@ async def test_row_booked_with_its_fee_gets_no_second_fee():
     )
     assert result is None
     assert manager.position_records["52819570"]["final_commission"] == 0.0199
+
+
+# ---- review of #947: an order that closed an older row before the flatten ----
+
+OLD_ENTRY = AGED_ENTRY - timedelta(hours=2)
+OLD_EXIT = AGED_ENTRY - timedelta(hours=1)
+
+
+def _prior_stop_case(with_same_order_row: bool):
+    entry = 46000.0
+    old = _closed_by_stop("old1", OLD_ENTRY, "LONG", entry, 111, "e-old")
+    old["exit_time"] = OLD_EXIT
+    rows = [old, *(_rec(f"n{i}", 0.002, AGED_ENTRY, "LONG", entry) for i in range(2))]
+    old_close = _fill("0.002", "-3.0", "0.04", side="SELL")
+    old_close.update(orderId=111, time=int(OLD_EXIT.timestamp() * 1000))
+    trades = [_entry_fill("e-old", "0.002", entry), old_close]
+    qty = 0.004
+    if with_same_order_row:
+        rows.append(_closed_by_stop("late", AGED_ENTRY, "LONG", entry, 222, "e-late"))
+        trades.append(_entry_fill("e-late", "0.002", entry))
+        qty = 0.006
+    gross = -1.5 * qty / 0.002
+    flat = _fill(f"{qty:.3f}", str(gross), str(0.04 * qty / 0.002), side="SELL")
+    flat.update(orderId=222, price=str(entry + gross / qty))
+    trades.append(flat)
+    return rows, trades
+
+
+@pytest.mark.asyncio
+async def test_row_closed_by_an_older_order_does_not_join_and_new_rows_book():
+    rows, trades = _prior_stop_case(with_same_order_row=False)
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"n0", "n1"}
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    gross, fees, _ = _net(calls)
+    assert round(gross, 8) == Decimal("-3.0")
+    assert round(fees, 8) == Decimal("0.08")
+    assert LAST["pm"].record_close_fee_share.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_with_an_older_order_present_the_same_order_row_still_joins():
+    rows, trades = _prior_stop_case(with_same_order_row=True)
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"n0", "n1"}
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    gross, fees, _ = _net(calls)
+    assert round(gross, 8) == Decimal("-3.0")
+    fee_call = LAST["pm"].record_close_fee_share.await_args
+    assert LAST["pm"].record_close_fee_share.await_count == 1
+    assert fee_call.kwargs["position_id"] == "late"
+    assert fee_call.kwargs["exit_order_id"] == "222"
+    assert round(fees + Decimal(str(fee_call.kwargs["commission"])), 8) == Decimal(
+        "0.12"
+    )
+
+
+@pytest.mark.asyncio
+async def test_row_closed_by_the_flattening_order_before_the_open_rows_entered_is_ignored():
+    rows, trades = _prior_stop_case(with_same_order_row=False)
+    rows[0]["exit_order_id"] = "222"  # same order id, but it exited before n0/n1 opened
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"n0", "n1"}
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    assert LAST["pm"].record_close_fee_share.await_count == 0

@@ -257,7 +257,7 @@ class StopFloorProvider:
         self._inputs: dict[str, _SymbolInputs] = {}
         self._holding_hours: dict[str, float] = {}
         self._clock = time.monotonic
-        self._warm_lock = asyncio.Lock()
+        self._warm_locks: dict[str, asyncio.Lock] = {}
         self._warm_attempts: dict[str, float] = {}
 
     def configure(self, client: Any, exchange: Any, symbols: list[str]) -> None:
@@ -485,7 +485,8 @@ class StopFloorProvider:
                 raise ValueError("stop inputs must be finite and positive")
         if stop_loss_pct is not None and stop_loss_pct >= 1:
             raise ValueError("stop fraction must be less than one")
-        async with self._warm_lock:
+        # One lock per symbol: single-flight warm-up per symbol, and a slow symbol never blocks another.
+        async with self._warm_locks.setdefault(symbol, asyncio.Lock()):
             entry = self._inputs.get(symbol)
             cold = (
                 self._missing(entry) is not None

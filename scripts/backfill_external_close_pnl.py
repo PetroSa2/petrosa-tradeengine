@@ -13,6 +13,12 @@ adjustment per UTC day. Both phases are preflighted with ``dry_run=true`` before
 guards the live reconciler uses; anything else is left untouched and listed with a reason.
 Re-running is safe: a row that already carries a price and known P&L, or this tool's marker, is
 skipped.
+
+#863: a cluster of more than one row with no other open row on the symbol and side is split by
+the shared-close allocator (``attribute_shared_closing_fills``) with its own guards, all or
+nothing: one refused member skips the whole cluster. The dry run prints, per cluster, the row
+count, exchange order ids, the exchange realizedPnl, the fee, the allocated sum and the residual,
+and per day the total adjustment (and, with ``--gap-before DAY=USD``, the expected tie-out gap).
 """
 
 from __future__ import annotations
@@ -33,17 +39,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tradeengine.external_close_fills import (  # noqa: E402
     PNL_SOURCE_EXCHANGE_FILLS,
     _dec,
+    _entry_fill_quantity,
     _to_ms,
     attribute_closing_fills,
+    attribute_shared_closing_fills,
     closing_fill_candidates,
     net_realized_pnl,
 )
 
-MARKER = "backfill_927"
+MARKER = "backfill_863"
+# Markers of every run of this tool: rows they corrected are never candidates again.
+DONE_MARKERS = {"backfill_927", MARKER}
 
 
 def _is_candidate(row: dict[str, Any]) -> bool:
-    if row.get("backfill_source") == MARKER:
+    if row.get("backfill_source") in DONE_MARKERS:
         return False
     no_price = row.get("exit_price") in (None, 0, "")
     return row.get("status") == "closed" and (
@@ -51,8 +61,21 @@ def _is_candidate(row: dict[str, Any]) -> bool:
     )
 
 
-def _as_position(row: dict[str, Any]) -> dict[str, Any]:
+def _as_position(
+    row: dict[str, Any], trades: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Position view of a row. With ``trades``, a row that records no entry quantity (the live
+    rows closed by a reconcile pass have ``quantity`` 0 only) takes it from the exchange fills of
+    its own entry order; ``None`` when those fills are not in the export (#863)."""
     qty = row.get("entry_quantity", row.get("original_quantity"))
+    if (_dec(qty) or Decimal("0")) <= 0 and trades is not None:
+        qty = _entry_fill_quantity(
+            {
+                "entry_order_id": row.get("entry_order_id") or row.get("order_id"),
+                "side": str(row.get("position_side", "")).upper(),
+            },
+            trades,
+        )
     return {
         "strategy_position_id": str(row.get("position_id")),
         "symbol": row.get("symbol"),
@@ -134,6 +157,20 @@ def _patch(closure: dict[str, Any], spid: str) -> dict[str, Any]:
     return patch
 
 
+def _fills_until_exit(
+    cluster: list[dict[str, Any]], trades: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Fills at or before the group's latest exit_time (the reconcile stamp) (#863).
+
+    shortcut: a row without a parsable exit_time leaves the fills unbounded, as before.
+    """
+    exits = [_to_ms(r.get("exit_time")) for r in cluster]
+    if not exits or any(e is None for e in exits):
+        return trades
+    limit = max(e for e in exits if e is not None)
+    return [t for t in trades if (_to_ms(t.get("time")) or 0) <= limit]
+
+
 def _closing_orders(
     positions: list[dict[str, Any]], trades: list[dict[str, Any]]
 ) -> int:
@@ -154,13 +191,99 @@ def _closing_orders(
     )
 
 
-def plan_backfill(
-    rows: list[dict[str, Any]], trades: list[dict[str, Any]]
+def _exchange_realized(
+    trades: list[dict[str, Any]], order_ids: list[str], side: str
+) -> Decimal:
+    """Sum of realizedPnl over the closing-side fills of the given exit orders."""
+    closing = "BUY" if side == "SHORT" else "SELL"
+    return sum(
+        (
+            _dec(t.get("realizedPnl")) or Decimal("0")
+            for t in trades
+            if str(t.get("orderId")) in order_ids
+            and str(t.get("side", "")).upper() == closing
+        ),
+        Decimal("0"),
+    )
+
+
+def _plan_shared(
+    cluster: list[dict[str, Any]],
+    positions: list[dict[str, Any]],
+    others: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    has_open_rows: bool,
 ) -> list[dict[str, Any]]:
-    """Manifest entries, one per candidate row: ``matched`` with a patch, or ``skipped`` with why."""
+    """One shared exit split over a cluster by the te#938 allocator, all rows or none (#863)."""
+
+    def skip(reason: Any) -> list[dict[str, Any]]:
+        return [
+            {
+                "position_id": str(r.get("position_id")),
+                "status": "skipped",
+                "reason": reason,
+            }
+            for r in cluster
+        ]
+
+    if not has_open_rows:
+        # The same-side guard can only see rows in the export; none open means it proves nothing.
+        return skip("no_open_rows_in_export")
+    if any(_dec(p.get("entry_quantity")) in (None, Decimal("0")) for p in positions):
+        return skip("entry_quantity_unproven")
+    if others:
+        # A same-side row still open shares the fills; nothing here proves its part.
+        return skip("other_open_rows")
+    closures = [
+        attribute_shared_closing_fills(p, trades, positions, positions)
+        for p in positions
+    ]
+    for closure in closures:
+        if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+            return skip(closure.get("reason") or closure.get("pnl_source"))
+    order_ids = [str(i) for i in closures[0].get("exit_order_ids") or []]
+    side = positions[0]["side"]
+    realized = _exchange_realized(trades, order_ids, side)
+    key = "|".join(map(str, _close_event(cluster[0])))
+    entries = []
+    for row, closure in zip(cluster, closures, strict=True):
+        spid = str(row.get("position_id"))
+        entries.append(
+            {
+                "position_id": spid,
+                "symbol": row.get("symbol"),
+                "status": "matched",
+                "cluster": key,
+                "exchange_order_ids": order_ids,
+                "exchange_realized_pnl": float(realized),
+                "exit_time": row.get("exit_time"),
+                "before": {
+                    "exit_price": row.get("exit_price"),
+                    "pnl": row.get("pnl"),
+                    "pnl_after_fees": row.get("pnl_after_fees"),
+                    "pnl_unknown": bool(row.get("pnl_unknown")),
+                },
+                "patch": _patch(closure, spid),
+            }
+        )
+    return entries
+
+
+def plan_backfill(
+    rows: list[dict[str, Any]],
+    trades: list[dict[str, Any]],
+    *,
+    require_open_rows: bool = False,
+) -> list[dict[str, Any]]:
+    """Manifest entries, one per candidate row: ``matched`` with a patch, or ``skipped`` with why.
+
+    ``require_open_rows`` (always on from the command line) refuses a shared cluster when
+    ``rows`` holds no open row, since the same-side guard can only see exported rows (#863).
+    """
     manifest: list[dict[str, Any]] = []
+    all_trades = trades
     for row in rows:
-        if not _is_candidate(row) and row.get("backfill_source") == MARKER:
+        if not _is_candidate(row) and row.get("backfill_source") in DONE_MARKERS:
             manifest.append(
                 {
                     "position_id": row.get("position_id"),
@@ -169,8 +292,15 @@ def plan_backfill(
                 }
             )
     candidates = [r for r in rows if _is_candidate(r)]
+    has_open_rows = not require_open_rows or any(
+        r.get("status") == "open" for r in rows
+    )
     for cluster in _clusters(candidates):
-        positions = [_as_position(r) for r in cluster]
+        # #863: a fill after the group closed cannot be its close (a later cluster's order).
+        trades = _fills_until_exit(cluster, all_trades)
+        positions = [
+            _as_position(r, trades if len(cluster) > 1 else None) for r in cluster
+        ]
         others = [_as_position(r) for r in _concurrent_others(cluster, rows)]
         booked = [r for r in cluster if _dec(r.get("pnl")) not in (None, Decimal("0"))]
         if booked or _closing_orders(positions, trades) > 1:
@@ -188,6 +318,11 @@ def plan_backfill(
                 for r in cluster
             )
             continue
+        if len(cluster) > 1:
+            manifest.extend(
+                _plan_shared(cluster, positions, others, trades, has_open_rows)
+            )
+            continue
         for row, position in zip(cluster, positions, strict=True):
             # Another position open on the same symbol and side shares the fills unless it
             # closed in this same event, in which case the group is split under the guards.
@@ -195,7 +330,7 @@ def plan_backfill(
                 position,
                 trades,
                 [*positions, *others],
-                closing_group=positions if len(positions) > 1 and not others else None,
+                closing_group=None,
             )
             spid = str(row.get("position_id"))
             if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
@@ -225,6 +360,34 @@ def plan_backfill(
     return manifest
 
 
+def cluster_report(
+    manifest: list[dict[str, Any]], fallback_day: str
+) -> list[dict[str, Any]]:
+    """Per shared cluster: rows, exchange order ids, realizedPnl, fee, allocated sum, residual."""
+    out: dict[str, dict[str, Any]] = {}
+    for e in manifest:
+        if e["status"] != "matched" or "cluster" not in e:
+            continue
+        c = out.setdefault(
+            e["cluster"],
+            {
+                "cluster": e["cluster"],
+                "day": _utc_day(e, fallback_day),
+                "rows": 0,
+                "exchange_order_ids": e["exchange_order_ids"],
+                "exchange_realized_pnl": e["exchange_realized_pnl"],
+                "fee": 0.0,
+                "allocated_sum": 0.0,
+            },
+        )
+        c["rows"] += 1
+        c["fee"] += e["patch"].get("final_commission", 0.0)
+        c["allocated_sum"] += e["patch"]["pnl"]
+    for c in out.values():
+        c["residual"] = round(c["exchange_realized_pnl"] - c["allocated_sum"], 8)
+    return list(out.values())
+
+
 def summarize(manifest: list[dict[str, Any]]) -> dict[str, Any]:
     matched = [m for m in manifest if m["status"] == "matched"]
     return {
@@ -247,7 +410,7 @@ def _correction_call(entry: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "fee_asset",
     )
     body = {k: patch[k] for k in keys if patch.get(k) is not None}
-    body["correction_source"] = MARKER
+    body["correction_source"] = patch.get("backfill_source", MARKER)
     body["evidence"] = {
         "trade_id": patch["trade_id"],
         "backfill_source": patch["backfill_source"],
@@ -321,6 +484,8 @@ async def run_corrections(
     today = today or datetime.now(UTC).date().isoformat()
     days = plan_daily_deltas(manifest, fallback_day, today)
     matched = [e for e in manifest if e["status"] == "matched"]
+    # The audit id carries the marker the manifest was planned with (a te#927 manifest keeps its own).
+    marker = matched[0]["patch"].get("backfill_source", MARKER) if matched else MARKER
     calls = [_correction_call(e) for e in matched]
     for path, body in calls:
         await _call(client, "POST", path, json=body, params={"dry_run": "true"})
@@ -332,12 +497,12 @@ async def run_corrections(
             (
                 f"/api/v1/trading/daily-pnl/{day}/adjustment",
                 {
-                    "adjustment_id": f"{MARKER}:{day}",
+                    "adjustment_id": f"{marker}:{day}",
                     "delta": float(days[day]["delta"]),
                     "expected_current": current,
-                    "reason": f"{MARKER}: exchange P&L for rows closed without a price (#927)",
+                    "reason": f"{marker}: exchange P&L for rows closed without a price",
                     "evidence": {
-                        "backfill_source": MARKER,
+                        "backfill_source": marker,
                         "position_ids": sorted(days[day]["rows"]),
                     },
                 },
@@ -377,17 +542,67 @@ async def run_against_data_manager(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", required=True, help="UTC day, YYYY-MM-DD")
-    parser.add_argument("--rows", required=True, help="JSON list of closed rows")
+    parser.add_argument(
+        "--rows",
+        required=True,
+        help=(
+            "JSON list of position rows: the closed rows to repair AND the open rows on the "
+            "same symbols (the same-side guard sees only these; a shared cluster is refused "
+            "when the export holds no open row)"
+        ),
+    )
     parser.add_argument("--trades", required=True, help="JSON list of userTrades")
     parser.add_argument("--apply", action="store_true", help="write (default: dry run)")
     parser.add_argument("--owner-approved", action="store_true")
+    parser.add_argument(
+        "--gap-before",
+        action="append",
+        default=[],
+        metavar="DAY=USD",
+        help="ledger minus exchange tie-out gap of a UTC day; prints the expected gap after apply",
+    )
     args = parser.parse_args(argv)
     if args.apply and not args.owner_approved:
         print("refusing --apply without --owner-approved", file=sys.stderr)
         return 2
     rows = json.loads(Path(args.rows).read_text())
     trades = json.loads(Path(args.trades).read_text())
-    manifest = plan_backfill(rows, trades)
+    manifest = plan_backfill(rows, trades, require_open_rows=True)
+    today = datetime.now(UTC).date().isoformat()
+    try:
+        gaps = {
+            day: Decimal(value)
+            for day, value in (g.split("=", 1) for g in args.gap_before)
+        }
+    except (ValueError, ArithmeticError):
+        print(
+            "stopped: --gap-before needs DAY=USD, e.g. 2026-12-10=-105.50",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        days = plan_daily_deltas(manifest, args.date, today)
+    except ValueError as exc:
+        print(f"stopped: {exc}", file=sys.stderr)
+        return 1
+    per_day = {
+        day: {
+            "adjustment": float(item["delta"]),
+            **(
+                {"expected_gap_after_apply": float(gaps[day] + item["delta"])}
+                if day in gaps
+                else {}
+            ),
+        }
+        for day, item in sorted(days.items())
+    }
+    print(
+        json.dumps(
+            {"clusters": cluster_report(manifest, args.date), "days": per_day},
+            indent=2,
+            default=str,
+        )
+    )
     print(
         json.dumps(
             {

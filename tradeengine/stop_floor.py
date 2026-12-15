@@ -27,6 +27,8 @@ import math
 import os
 import time
 from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -257,7 +259,10 @@ class StopFloorProvider:
         self._inputs: dict[str, _SymbolInputs] = {}
         self._holding_hours: dict[str, float] = {}
         self._clock = time.monotonic
-        self._warm_lock = asyncio.Lock()
+        # symbol -> [lock, users]; an entry is dropped when its last user leaves, so the dict stays bounded.
+        self._warm_locks: dict[str, list[Any]] = {}
+        self._risk_inputs_lock = asyncio.Lock()
+        self._risk_inputs_done_at = -math.inf
         self._warm_attempts: dict[str, float] = {}
 
     def configure(self, client: Any, exchange: Any, symbols: list[str]) -> None:
@@ -462,6 +467,31 @@ class StopFloorProvider:
             return self._holding_hours[strategy_id], "median_holding_time"
         return fallback_horizon_hours(), "fallback"
 
+    @asynccontextmanager
+    async def _symbol_lock(self, symbol: str) -> AsyncIterator[None]:
+        slot = self._warm_locks.setdefault(symbol, [asyncio.Lock(), 0])
+        slot[1] += 1
+        try:
+            async with slot[0]:
+                yield
+        finally:
+            slot[1] -= 1
+            if slot[1] == 0:
+                self._warm_locks.pop(symbol, None)
+
+    async def _warm_risk_inputs(self, symbol: str, started: float) -> None:
+        """One risk-inputs GET at a time. A caller that started before a GET finished reuses it."""
+        async with self._risk_inputs_lock:
+            if self._risk_inputs_done_at >= started:
+                return
+            try:
+                body = await self.client.request("GET", RISK_INPUTS_URL)
+                if isinstance(body, dict):
+                    self._read_risk_inputs(body)
+                    self._risk_inputs_done_at = self._clock()
+            except Exception as exc:
+                logger.warning("Stop contract warmup failed for %s: %s", symbol, exc)
+
     async def resolve_stop(
         self,
         symbol: str,
@@ -485,7 +515,8 @@ class StopFloorProvider:
                 raise ValueError("stop inputs must be finite and positive")
         if stop_loss_pct is not None and stop_loss_pct >= 1:
             raise ValueError("stop fraction must be less than one")
-        async with self._warm_lock:
+        # One lock per symbol: single-flight warm-up per symbol, and a slow symbol never blocks another.
+        async with self._symbol_lock(symbol):
             entry = self._inputs.get(symbol)
             cold = (
                 self._missing(entry) is not None
@@ -497,14 +528,7 @@ class StopFloorProvider:
                 and self._clock() - self._warm_attempts.get(symbol, -math.inf) >= 15
             ):
                 self._warm_attempts[symbol] = self._clock()
-                try:
-                    body = await self.client.request("GET", RISK_INPUTS_URL)
-                    if isinstance(body, dict):
-                        self._read_risk_inputs(body)
-                except Exception as exc:
-                    logger.warning(
-                        "Stop contract warmup failed for %s: %s", symbol, exc
-                    )
+                await self._warm_risk_inputs(symbol, self._clock())
                 await self._read_exchange(symbol)
         entry = self._inputs.get(symbol)
         if (

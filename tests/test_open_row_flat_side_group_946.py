@@ -115,3 +115,41 @@ async def test_true_mismatch_stays_refused_and_names_the_rows(caplog):
     assert "EXTERNAL_CLOSE_REFUSED" in text
     assert "closing_quantity=0.005" in text
     assert "young" in text
+
+
+def _sell_stop():
+    # 12-14: SELL stop 28730573767, 0.0033 at 45240.0, realizedPnl -4.33807, fee 0.05972.
+    fill = _fill("0.0033", "-4.33807", "0.05972", side="SELL")
+    fill.update(orderId=28730573767, price="45240.0")
+    return fill
+
+
+@pytest.mark.asyncio
+async def test_3_row_long_stop_splits_the_exit_fee_pro_rata():
+    # own-entry gross: 0.0033 * (45240 - entry) = -4.33807 -> entry = 46554.6...
+    entry = 45240.0 + 4.33807 / 0.0033
+    rows = [_rec(f"ice{i}", 0.0011, AGED_ENTRY, "LONG", entry) for i in range(3)]
+    calls = await _run(rows, [_sell_stop()], side="LONG")
+    assert set(calls) == {"ice0", "ice1", "ice2"}
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    assert {round(Decimal(str(c["commission"])), 8) for c in calls.values()} == {
+        Decimal("0.01990667")
+    }
+    gross, fees, _ = _net(calls)
+    assert round(gross, 5) == Decimal("-4.33807")
+    assert round(fees, 8) == Decimal("0.05972")
+
+
+@pytest.mark.asyncio
+async def test_row_already_booked_is_not_booked_twice_and_group_is_refused():
+    entry = 45240.0 + 4.33807 / 0.0033
+    booked = _rec("ice0", 0.0011, AGED_ENTRY, "LONG", entry)
+    booked.update(status="closed", close_reason="stop_loss", final_commission=0.0)
+    rows = [booked] + [
+        _rec(f"ice{i}", 0.0011, AGED_ENTRY, "LONG", entry) for i in (1, 2)
+    ]
+    calls = await _run(rows, [_sell_stop()], side="LONG")
+    # the closed row is never touched; the other two cannot be split (0.0022 vs 0.0033)
+    assert "ice0" not in calls
+    assert all(c["pnl_unknown"] is True for c in calls.values())
+    assert {c["closure_reason"] for c in calls.values()} == {"shared_quantity_mismatch"}

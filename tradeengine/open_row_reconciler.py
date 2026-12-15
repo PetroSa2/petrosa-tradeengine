@@ -652,8 +652,10 @@ class OpenRowReconciler:
         closed = [
             record
             for record in closed
+            # Strict: a row that exited in the same millisecond as the entry cannot be proven
+            # to have closed after it (review of #947).
             if (position_open_ms({"entry_time": record.get("exit_time")}) or 0)
-            >= open_start
+            > open_start
         ]
         if not closed:
             return set()
@@ -676,8 +678,9 @@ class OpenRowReconciler:
         candidates = closing_fill_candidates(earliest, trades)
         if not candidates:
             return set()
-        # The order that flattened the side: the one with the last closing fill.
-        last = max(candidates, key=lambda t: int(t.get("time") or 0))
+        # The order that flattened the side: the one with the last closing fill. Candidates are
+        # sorted by (time, trade id), so a same-millisecond tie goes to the higher trade id.
+        last = candidates[-1]
         flattening_order = str(last.get("orderId"))
         joined: set[str] = set()
         for record in closed:

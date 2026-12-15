@@ -317,3 +317,40 @@ async def test_row_closed_by_the_flattening_order_before_the_open_rows_entered_i
     assert set(calls) == {"n0", "n1"}
     assert all(c["pnl_unknown"] is False for c in calls.values())
     assert LAST["pm"].record_close_fee_share.await_count == 0
+
+
+# ---- review of #947: same-millisecond ties ----
+
+
+@pytest.mark.asyncio
+async def test_same_millisecond_older_order_loses_the_tie_to_the_higher_trade_id():
+    entry = 46000.0
+    fill_ms = int(FILL_TIME.timestamp() * 1000)
+    # old1 was closed by order 111 in the same millisecond as the flattening order 222.
+    old = _closed_by_stop("old1", AGED_ENTRY, "LONG", entry, 111, "e-old")
+    rows = [old, *(_rec(f"n{i}", 0.002, AGED_ENTRY, "LONG", entry) for i in range(2))]
+    older = _fill("0.002", "-1.5", "0.04", side="SELL")
+    older.update(orderId=111, id=10, time=fill_ms, price=str(entry - 750))
+    flat = _fill("0.004", "-3.0", "0.08", side="SELL")
+    flat.update(orderId=222, id=11, time=fill_ms, price=str(entry - 750))
+    # Listed with the flattening fill first, so a plain max on time would pick 111.
+    trades = [_entry_fill("e-old", "0.002", entry), flat, older]
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"n0", "n1"}
+    # old1 must not join: 111 is not the flattening order, so its fee is never booked.
+    assert LAST["pm"].record_close_fee_share.await_count == 0
+    # 111's fill is still inside the window, so the group cannot be proven: refused.
+    assert all(c["pnl_unknown"] is True for c in calls.values())
+
+
+@pytest.mark.asyncio
+async def test_row_that_exited_in_the_entry_millisecond_does_not_join():
+    rows, trades = _prior_stop_case(with_same_order_row=False)
+    tie = _closed_by_stop("tie", OLD_ENTRY, "LONG", 46000.0, 222, "e-tie")
+    tie["exit_time"] = AGED_ENTRY  # same millisecond as the earliest open entry
+    rows.append(tie)
+    trades.insert(0, _entry_fill("e-tie", "0.002", 46000.0))
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"n0", "n1"}
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    assert LAST["pm"].record_close_fee_share.await_count == 0

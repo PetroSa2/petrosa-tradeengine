@@ -58,3 +58,34 @@ async def test_same_symbol_cold_calls_do_one_fetch():
     await asyncio.gather(first, second)
     assert reads == [SLOW]
     assert provider.client.request.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_locks_are_dropped_when_no_caller_holds_them():
+    provider = _provider([], {})
+    for index in range(20):
+        await provider.resolve_stop(f"JUNK{index}USDT", "LONG")
+    assert provider._warm_locks == {}
+
+
+@pytest.mark.asyncio
+async def test_cold_symbols_share_one_risk_inputs_get():
+    reads: list[str] = []
+    provider = _provider(reads, {})
+    gate = asyncio.Event()
+
+    async def request(*_args: object) -> dict:
+        await gate.wait()
+        return {}
+
+    provider.client.request = AsyncMock(side_effect=request)
+    tasks = [
+        asyncio.create_task(provider.resolve_stop(f"S{i}USDT", "LONG"))
+        for i in range(5)
+    ]
+    for _ in range(20):
+        await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(*tasks)
+    assert len(reads) == 5
+    assert provider.client.request.await_count == 1

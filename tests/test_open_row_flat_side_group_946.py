@@ -11,6 +11,7 @@ import pytest
 
 from tradeengine.open_row_reconciler import OpenRowReconciler
 
+LAST: dict = {}
 NOW = datetime(2026, 12, 15, 4, 8, 44, tzinfo=UTC)
 FILL_TIME = NOW - timedelta(seconds=100)
 YOUNG_ENTRY = NOW - timedelta(seconds=130)  # inside the 300 s grace, before the fill
@@ -51,6 +52,7 @@ async def _run(rows, fills, side="SHORT"):
     pm.position_records = {r["position_id"]: r for r in rows}
     pm.record_position_close = AsyncMock(return_value={})
     pm.publish_unattributed_exchange_close = AsyncMock()
+    pm.record_close_fee_share = AsyncMock(return_value={})
     rec = OpenRowReconciler(
         pm,
         mode="close",
@@ -60,6 +62,7 @@ async def _run(rows, fills, side="SHORT"):
     )
     flat = {("BTCUSDT", side): {"positionAmt": "0.0", "markPrice": "45000"}}
     await rec.reconcile(flat)
+    LAST["pm"] = pm
     return {
         c.kwargs["position_id"]: c.kwargs
         for c in pm.record_position_close.await_args_list
@@ -87,19 +90,6 @@ async def test_44_row_stop_books_the_whole_fill_including_the_young_row():
 
 
 @pytest.mark.asyncio
-async def test_4_row_long_stop_books_all_four():
-    rows = [_rec(f"l{i}", 0.002, AGED_ENTRY, "LONG", 46000.0) for i in range(3)]
-    rows.append(_rec("late", 0.001, YOUNG_ENTRY, "LONG", 46100.0))
-    fill = _fill("0.007", "-6.9", "0.126", side="SELL")
-    calls = await _run(rows, [fill], side="LONG")
-    assert set(calls) == {"l0", "l1", "l2", "late"}
-    assert all(c["pnl_unknown"] is False for c in calls.values())
-    gross, fees, _ = _net(calls)
-    assert round(gross, 8) == Decimal("-6.9")
-    assert round(fees, 8) == Decimal("0.126")
-
-
-@pytest.mark.asyncio
 async def test_true_mismatch_stays_refused_and_names_the_rows(caplog):
     rows = [_rec(f"r{i}", 0.001, AGED_ENTRY) for i in range(3)]
     rows.append(_rec("young", 0.001, YOUNG_ENTRY))
@@ -117,6 +107,40 @@ async def test_true_mismatch_stays_refused_and_names_the_rows(caplog):
     assert "young" in text
 
 
+def _entry_fill(order_id, qty, price, side="BUY"):
+    return {
+        "symbol": "BTCUSDT",
+        "id": 2,
+        "orderId": order_id,
+        "side": side,
+        "positionSide": "BOTH",
+        "price": str(price),
+        "qty": qty,
+        "realizedPnl": "0",
+        "commission": "0.02",
+        "commissionAsset": "USDT",
+        "time": int(AGED_ENTRY.timestamp() * 1000),
+    }
+
+
+def _closed_by_stop(pid, entry, side, price, order_id, entry_order_id, fee=0.0):
+    # Live shape of a row the stop_loss path closed first: quantity 0, no entry_quantity.
+    row = _rec(pid, 0.0, entry, side, price)
+    row.update(
+        status="closed",
+        close_reason="stop_loss",
+        exit_order_id=str(order_id),
+        final_commission=fee,
+        pnl=-1.0,
+        pnl_after_fees=-1.0,
+        entry_order_id=entry_order_id,
+    )
+    return row
+
+
+ICE_ENTRY = 45240.0 + 4.33807 / 0.0033  # own-entry gross of the 3 rows sums to -4.33807
+
+
 def _sell_stop():
     # 12-14: SELL stop 28730573767, 0.0033 at 45240.0, realizedPnl -4.33807, fee 0.05972.
     fill = _fill("0.0033", "-4.33807", "0.05972", side="SELL")
@@ -124,32 +148,106 @@ def _sell_stop():
     return fill
 
 
+def _ice_rows(booked_fee=0.0):
+    booked = _closed_by_stop(
+        "52819570", AGED_ENTRY, "LONG", ICE_ENTRY, 28730573767, "e1", booked_fee
+    )
+    rows = [_rec(f"ice{i}", 0.0011, AGED_ENTRY, "LONG", ICE_ENTRY) for i in (1, 2)]
+    trades = [_entry_fill("e1", "0.0011", ICE_ENTRY), _sell_stop()]
+    return [booked, *rows], trades
+
+
 @pytest.mark.asyncio
-async def test_3_row_long_stop_splits_the_exit_fee_pro_rata():
-    # own-entry gross: 0.0033 * (45240 - entry) = -4.33807 -> entry = 46554.6...
-    entry = 45240.0 + 4.33807 / 0.0033
-    rows = [_rec(f"ice{i}", 0.0011, AGED_ENTRY, "LONG", entry) for i in range(3)]
-    calls = await _run(rows, [_sell_stop()], side="LONG")
-    assert set(calls) == {"ice0", "ice1", "ice2"}
+async def test_1214_stop_books_the_two_open_rows_and_the_booked_rows_fee():
+    rows, trades = _ice_rows()
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"ice1", "ice2"}  # the booked row is not re-booked
     assert all(c["pnl_unknown"] is False for c in calls.values())
-    assert {round(Decimal(str(c["commission"])), 8) for c in calls.values()} == {
-        Decimal("0.01990667")
-    }
     gross, fees, _ = _net(calls)
-    assert round(gross, 5) == Decimal("-4.33807")
-    assert round(fees, 8) == Decimal("0.05972")
+    assert round(gross, 5) == round(Decimal("-4.33807") * 2 / 3, 5)
+    fee_call = LAST["pm"].record_close_fee_share.await_args
+    assert fee_call.kwargs["position_id"] == "52819570"
+    share = Decimal(str(fee_call.kwargs["commission"]))
+    assert round(share, 8) == Decimal("0.01990667")
+    assert round(fees + share, 8) == Decimal("0.05972")
+    assert fee_call.kwargs["exit_order_id"] == "28730573767"
 
 
 @pytest.mark.asyncio
-async def test_row_already_booked_is_not_booked_twice_and_group_is_refused():
-    entry = 45240.0 + 4.33807 / 0.0033
-    booked = _rec("ice0", 0.0011, AGED_ENTRY, "LONG", entry)
-    booked.update(status="closed", close_reason="stop_loss", final_commission=0.0)
+async def test_0649_long_stop_with_one_row_closed_early_books_the_other_three():
+    entry = 46000.0
+    booked = _closed_by_stop("early", AGED_ENTRY, "LONG", entry, 555, "e9")
     rows = [booked] + [
-        _rec(f"ice{i}", 0.0011, AGED_ENTRY, "LONG", entry) for i in (1, 2)
+        _rec(f"l{i}", 0.002, AGED_ENTRY, "LONG", entry) for i in range(3)
     ]
-    calls = await _run(rows, [_sell_stop()], side="LONG")
-    # the closed row is never touched; the other two cannot be split (0.0022 vs 0.0033)
-    assert "ice0" not in calls
+    fill = _fill("0.008", "-7.89", "0.144", side="SELL")
+    fill.update(orderId=555, price=str(entry - 7.89 / 0.008))
+    calls = await _run(rows, [_entry_fill("e9", "0.002", entry), fill], side="LONG")
+    assert set(calls) == {"l0", "l1", "l2"}
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    gross, fees, _ = _net(calls)
+    assert round(gross, 6) == round(Decimal("-7.89") * 3 / 4, 6)
+    assert round(fees, 8) == round(Decimal("0.144") * 3 / 4, 8)
+    assert LAST["pm"].record_close_fee_share.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_closed_row_of_another_order_does_not_join_and_group_stays_refused():
+    rows, trades = _ice_rows()
+    rows[0]["exit_order_id"] = "999"  # closed by some other order
+    calls = await _run(rows, trades, side="LONG")
+    assert set(calls) == {"ice1", "ice2"}
     assert all(c["pnl_unknown"] is True for c in calls.values())
     assert {c["closure_reason"] for c in calls.values()} == {"shared_quantity_mismatch"}
+    assert LAST["pm"].record_close_fee_share.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_fee_share_is_booked_once_and_never_rebooks_gross():
+    from unittest.mock import patch
+
+    from tradeengine.position_manager import PositionManager
+
+    manager = PositionManager()
+    rows, _ = _ice_rows()
+    manager.position_records = {"52819570": dict(rows[0])}
+    day = FILL_TIME.date().isoformat()
+    manager._seed_ledger(day, 0)
+    with (
+        patch(
+            "shared.mysql_client.position_client.update_position",
+            new_callable=AsyncMock,
+        ) as update,
+        patch(
+            "tradeengine.position_manager.trading_store.update_daily_pnl",
+            new_callable=AsyncMock,
+        ),
+    ):
+        first = await manager.record_close_fee_share(
+            "52819570", 0.01990667, "USDT", "28730573767", FILL_TIME
+        )
+        second = await manager.record_close_fee_share(
+            "52819570", 0.01990667, "USDT", "28730573767", FILL_TIME
+        )
+    assert first is not None and second is None
+    assert update.await_count == 1
+    assert "pnl" not in update.await_args.args[1]
+    record = manager.position_records["52819570"]
+    assert record["pnl"] == -1.0
+    assert record["final_commission"] == pytest.approx(0.01990667)
+    assert record["pnl_after_fees"] == pytest.approx(-1.01990667)
+    assert manager._fill_ledger[day] == round(Decimal("-0.01990667"), 8)
+
+
+@pytest.mark.asyncio
+async def test_row_booked_with_its_fee_gets_no_second_fee():
+    from tradeengine.position_manager import PositionManager
+
+    manager = PositionManager()
+    rows, _ = _ice_rows(booked_fee=0.0199)
+    manager.position_records = {"52819570": dict(rows[0])}
+    result = await manager.record_close_fee_share(
+        "52819570", 0.01990667, "USDT", "28730573767", FILL_TIME
+    )
+    assert result is None
+    assert manager.position_records["52819570"]["final_commission"] == 0.0199

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.4
 # Enable BuildKit for advanced caching features
 # Multi-stage Dockerfile for Petrosa Trading Engine
-FROM python:3.11-alpine AS builder
+FROM public.ecr.aws/docker/library/python:3.11-alpine AS builder
 
 # Build tools stay in this stage only: a locked package without a musllinux
 # wheel (nats-py is a source distribution) can still build here.
@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-install-project
 
 # Shipped stage: runtime libraries, the locked venv and the runtime code only
-FROM python:3.11-alpine AS production
+FROM public.ecr.aws/docker/library/python:3.11-alpine AS production
 
 # Build arguments
 ARG VERSION=dev

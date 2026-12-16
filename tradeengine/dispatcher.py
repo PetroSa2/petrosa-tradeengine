@@ -101,6 +101,7 @@ from tradeengine.stop_floor import (
     order_stop_contract,
     stop_contract_tolerance,
     stop_floor,
+    stop_moved_beyond_tolerance,
 )
 from tradeengine.strategy_position_manager import strategy_position_manager
 from tradeengine.strategy_position_reconciler import (
@@ -4451,7 +4452,9 @@ class Dispatcher:
                 tolerance = stop_contract_tolerance(
                     stop_floor.exchange, order.symbol, contract["stop_price"]
                 )
-                if abs(refreshed["stop_price"] - contract["stop_price"]) > tolerance:
+                if stop_moved_beyond_tolerance(
+                    contract["stop_price"], refreshed["stop_price"], tolerance
+                ):
                     raise ValueError(
                         f"stop contract moved beyond tolerance (original={contract['stop_price']} "
                         f"refreshed={refreshed['stop_price']} tolerance={tolerance})"

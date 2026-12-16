@@ -102,6 +102,15 @@ def order_stop_contract(order: Any) -> dict[str, Any] | None:
     return contract
 
 
+def stop_moved_beyond_tolerance(
+    original: float, refreshed: float, tolerance: float
+) -> bool:
+    """True when the stops differ by more than the tolerance, compared in Decimal so one tick passes."""
+    return abs(Decimal(str(refreshed)) - Decimal(str(original))) > Decimal(
+        str(tolerance)
+    )
+
+
 def stop_contract_tolerance(exchange: Any, symbol: str, price: float) -> float:
     """Return one exchange tick, or a labelled precision fallback when filters are absent."""
     for item in (
@@ -566,11 +575,19 @@ class StopFloorProvider:
         else:
             fraction = derived.fraction
             source, reason = derived.source, derived.reason
+        # An explicit stop that is already wide enough is quantized as given: re-deriving it from the
+        # float fraction moved a tick-exact stop one tick (petrosa-tradeengine stop refresh).
+        keep_exact = stop_loss is not None and fraction >= technical
         fraction = max(fraction, technical)
-        price = Decimal(str(reference)) * (
-            Decimal(1) - Decimal(str(fraction))
-            if side == "LONG"
-            else Decimal(1) + Decimal(str(fraction))
+        price = (
+            Decimal(str(stop_loss))
+            if keep_exact
+            else Decimal(str(reference))
+            * (
+                Decimal(1) - Decimal(str(fraction))
+                if side == "LONG"
+                else Decimal(1) + Decimal(str(fraction))
+            )
         )
         tick = Decimal(str(entry.tick))
         price = (price / tick).to_integral_value(

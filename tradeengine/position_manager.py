@@ -1813,6 +1813,67 @@ class PositionManager:
             logger.error("Error recording position close %s: %s", position_id, e)
             return None
 
+    async def record_close_fee_share(
+        self,
+        position_id: str,
+        commission: float,
+        fee_asset: str,
+        exit_order_id: str,
+        exit_time: datetime | None,
+    ) -> dict[str, Any] | None:
+        """Book the missing exit fee of a row another path already closed (#946).
+
+        Only the fee is booked: the row's gross P&L stays as it was. Refused (None) unless the
+        row is closed with no exit fee yet, so the share is never booked twice.
+        """
+        try:
+            record = self.position_records.get(position_id)
+            fill_key = (str(exit_order_id), f"fee:{position_id}")
+            if (
+                not record
+                or str(record.get("status")).lower() != "closed"
+                or _decimal(record.get("final_commission") or 0.0) != 0
+                or fill_key in self._recorded_exit_fill_keys
+            ):
+                return None
+            fee = _decimal(commission)
+            if not fee.is_finite() or fee <= 0:
+                return None
+            after_fees = record.get("pnl_after_fees")
+            update_data: dict[str, Any] = {
+                "final_commission": float(fee),
+                "fee_status": "known",
+                "fee_asset": fee_asset,
+                "pnl_after_fees": None
+                if after_fees is None
+                else float(
+                    _decimal(after_fees) - fee_cost_usdt(fee, fee_asset, "exit")
+                ),
+            }
+            record.update(update_data)
+            self._recorded_exit_fill_keys.add(fill_key)
+            result: Any
+            try:
+                result = await position_client.update_position(position_id, update_data)
+            except Exception as persist_error:
+                result = SimpleNamespace(ok=False, error=str(persist_error))
+            if getattr(result, "ok", True) is False:
+                self._queue_close_retry(position_id, record, update_data, result)
+            booking_day = (
+                (exit_time or datetime.now(UTC)).astimezone(UTC).date().isoformat()
+            )
+            seeded = await self._apply_to_ledger(
+                booking_day, -fee_cost_usdt(fee, fee_asset, f"day={booking_day}")
+            )
+            if seeded:
+                await self._write_daily_pnl(
+                    booking_day, float(self._fill_ledger[booking_day])
+                )
+            return update_data
+        except Exception as e:
+            logger.error("Error booking exit fee share for %s: %s", position_id, e)
+            return None
+
     @staticmethod
     def _close_actor_for_reason(close_reason: str) -> str:
         if close_reason in {"stop_loss", "take_profit"}:

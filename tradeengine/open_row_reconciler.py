@@ -31,7 +31,9 @@ from prometheus_client import Counter, Gauge
 from tradeengine.external_close_fills import (
     PNL_SOURCE_EXCHANGE_FILLS,
     FillsFetcher,
+    closing_fill_candidates,
     fetch_closure,
+    position_open_ms,
 )
 from tradeengine.metrics import strategy_position_external_close_total
 
@@ -323,8 +325,14 @@ class OpenRowReconciler:
         except (TypeError, ValueError):
             mark_price = None
         closures = await self._closures(plan) if actor == "reconciler" else {}
+        # #946: a younger open row of a flat side that the group split proves is closed with the rest.
+        extras = [
+            a
+            for a in (self._flat_side_extras(plan) if actor == "reconciler" else [])
+            if _valid_exchange_closure(closures.get(a.position_id) or {}) is not None
+        ]
         ok = True
-        for action in plan.actions:
+        for action in [*plan.actions, *extras]:
             exit_price = mark_price
             exit_order_id = (
                 f"reconcile-{plan.symbol}-{plan.side}-{action.position_id}-{stamp}"
@@ -337,12 +345,17 @@ class OpenRowReconciler:
             closure = closures.get(action.position_id)
             if closure is not None:
                 if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
+                    # #946: name the group and both quantities so a repair can find the rows.
                     logger.warning(
-                        "EXTERNAL_CLOSE_REFUSED %s/%s row=%s reason=%s",
+                        "EXTERNAL_CLOSE_REFUSED %s/%s row=%s reason=%s group=%s "
+                        "remaining_quantity=%s closing_quantity=%s",
                         plan.symbol,
                         plan.side,
                         action.position_id,
                         closure.get("reason"),
+                        closure.get("sharing_positions"),
+                        closure.get("remaining_quantity"),
+                        closure.get("closing_quantity"),
                     )
                 strategy_position_external_close_total.labels(
                     ledger="positions",
@@ -444,7 +457,72 @@ class OpenRowReconciler:
                     action.action,
                     action.position_id,
                 )
+        await self._book_missing_fee_shares(closures)
         return ok
+
+    async def _book_missing_fee_shares(
+        self, closures: dict[str, dict[str, Any]]
+    ) -> None:
+        """#946: a row another path closed keeps its gross; only its USDT exit fee share is added."""
+        book = getattr(self._pm, "record_close_fee_share", None)
+        if book is None:
+            return
+        for pid, closure in closures.items():
+            if not closure.get("already_closed"):
+                continue
+            if _valid_exchange_closure(closure) is None:
+                continue
+            by_asset = closure.get("commission_by_asset") or {}
+            if set(by_asset) != {"USDT"}:
+                continue
+            order_ids = closure.get("exit_order_ids") or []
+            try:
+                await book(
+                    position_id=pid,
+                    commission=float(by_asset["USDT"]),
+                    fee_asset="USDT",
+                    exit_order_id=str(order_ids[-1]) if order_ids else "",
+                    exit_time=closure.get("exit_time"),
+                )
+            except Exception:
+                logger.exception(
+                    "OpenRowReconciler: could not book fee share for %s", pid
+                )
+
+    @staticmethod
+    def _flat_and_closed_in_full(plan: RowPlan) -> bool:
+        return plan.exchange_quantity == 0 and all(
+            action.action == "close" for action in plan.actions
+        )
+
+    def _flat_side_extras(self, plan: RowPlan) -> list[RowAction]:
+        """Open same-side rows the plan skipped, when the exchange side is flat (#946).
+
+        They stay open unless the group split proves their share (see ``_apply``).
+        """
+        if not self._flat_and_closed_in_full(plan):
+            return []
+        planned = {a.position_id for a in plan.actions}
+        records = getattr(self._pm, "position_records", {}) or {}
+        extras: list[RowAction] = []
+        for pid, record in list(records.items()):
+            quantity = float(record.get("quantity") or 0.0)
+            if (
+                str(pid) in planned
+                or str(record.get("position_id", pid)) in planned
+                or str(record.get("status", "open")).lower()
+                not in ("open", "partially_closed")
+                or record.get("symbol") != plan.symbol
+                or normalise_side(record.get("position_side")) != plan.side
+                or quantity <= _EPS
+            ):
+                continue
+            extras.append(
+                RowAction(
+                    str(record.get("position_id", pid)), "close", quantity, quantity
+                )
+            )
+        return extras
 
     async def _closures(self, plan: RowPlan) -> dict[str, dict[str, Any]]:
         """#831: the closing-fills closure for every row this plan takes off.
@@ -472,7 +550,8 @@ class OpenRowReconciler:
         cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
         closures: dict[str, dict[str, Any]] = {}
         rows: list[dict[str, Any]] = []
-        for action in plan.actions:
+        extras = self._flat_side_extras(plan)
+        for action in [*plan.actions, *extras]:
             record = records.get(action.position_id) or {}
             raw_original = record.get("entry_quantity")
             if (
@@ -515,14 +594,116 @@ class OpenRowReconciler:
                 }
             )
         # Only a fully flat side closed in full is a shared close the fills can be split for.
-        closing_group = (
-            rows
-            if plan.exchange_quantity == 0
-            and all(action.action == "close" for action in plan.actions)
-            else None
-        )
+        # #946: open rows of the side that the planner skipped (younger than the grace period) are
+        # part of the group too: the stop that flattened the side closed them as well.
+        closing_group = rows if self._flat_and_closed_in_full(plan) else None
+        already_closed: set[str] = set()
+        if closing_group is not None:
+            already_closed = await self._join_closed_members(plan, rows, cache)
         for row in rows:
-            closures[str(row["strategy_position_id"])] = await fetch_closure(
+            closure = await fetch_closure(
                 self._fills_fetcher, row, same_side, cache, closing_group=closing_group
             )
+            spid = str(row["strategy_position_id"])
+            closures[spid] = (
+                {**closure, "already_closed": True}
+                if spid in already_closed
+                else closure
+            )
         return closures
+
+    async def _join_closed_members(
+        self,
+        plan: RowPlan,
+        rows: list[dict[str, Any]],
+        cache: dict[str, tuple[int, list[dict[str, Any]] | str]],
+    ) -> set[str]:
+        """Add to ``rows`` the same-side rows another path closed by the flattening order (#946).
+
+        A stop that flattens a side can close one row by its own path (stop_loss) before this
+        pass; the group then no longer equals the fill and the split is refused. A closed row
+        joins only when its exit order is the order whose fill flattened the side (the last
+        closing fill since the earliest open member's entry) and it exited at or after that
+        entry; it is never booked again,
+        only given its missing exit fee share (``_apply``). Its quantity comes from its record or
+        its own entry fills (#927 repair: exit quantity 0). shortcut: only closed rows still in
+        memory join; a row pruned or lost to a restart keeps the group refused for the repair.
+        """
+        records = getattr(self._pm, "position_records", {}) or {}
+        member_ids = {str(r["strategy_position_id"]) for r in rows}
+        closed = [
+            record
+            for record in list(records.values())
+            if str(record.get("status", "")).lower() == "closed"
+            and record.get("symbol") == plan.symbol
+            and normalise_side(record.get("position_side")) == plan.side
+            and str(record.get("position_id")) not in member_ids
+            and record.get("exit_order_id")
+            and not str(record.get("exit_order_id")).startswith("reconcile-")
+        ]
+        if not closed or self._fills_fetcher is None:
+            return set()
+        # The window and the flattening order come from the OPEN members only (review of
+        # #947): a row an older order closed stays in memory and must never join.
+        open_starts = [o for o in (position_open_ms(m) for m in rows) if o is not None]
+        if not open_starts:
+            return set()
+        open_start = min(open_starts)
+        closed = [
+            record
+            for record in closed
+            # Strict: a row that exited in the same millisecond as the entry cannot be proven
+            # to have closed after it (review of #947).
+            if (position_open_ms({"entry_time": record.get("exit_time")}) or 0)
+            > open_start
+        ]
+        if not closed:
+            return set()
+        # Read from the closed rows' entries too, so their own entry fills are in the read.
+        start = min(
+            [open_start, *(o for o in map(position_open_ms, closed) if o is not None)]
+        )
+        try:
+            trades = await self._fills_fetcher(plan.symbol, start)
+        except Exception as exc:
+            logger.warning(
+                "OpenRowReconciler: fills read failed for %s: %s", plan.symbol, exc
+            )
+            return set()
+        if not isinstance(trades, list):
+            return set()
+        # One read covers every member: fetch_closure reuses it for later starts.
+        cache[plan.symbol] = (start, trades)
+        earliest = {"symbol": plan.symbol, "side": plan.side, "entry_time": open_start}
+        candidates = closing_fill_candidates(earliest, trades)
+        if not candidates:
+            return set()
+        # The order that flattened the side: the one with the last closing fill. Candidates are
+        # sorted by (time, trade id), so a same-millisecond tie goes to the higher trade id.
+        last = candidates[-1]
+        flattening_order = str(last.get("orderId"))
+        joined: set[str] = set()
+        for record in closed:
+            if str(record.get("exit_order_id")) != flattening_order:
+                continue
+            pid = str(record.get("position_id"))
+            raw = record.get("entry_quantity", record.get("original_quantity"))
+            try:
+                entry_quantity = float(raw) if raw is not None else 0.0
+            except (TypeError, ValueError):
+                entry_quantity = 0.0
+            rows.append(
+                {
+                    "strategy_position_id": pid,
+                    "symbol": plan.symbol,
+                    "side": plan.side,
+                    "entry_time": record.get("entry_time"),
+                    "entry_quantity": entry_quantity,
+                    "exit_quantity": 0,
+                    "entry_price": record.get("entry_price", record.get("avg_price")),
+                    "entry_order_id": record.get("entry_order_id")
+                    or record.get("order_id"),
+                }
+            )
+            joined.add(pid)
+        return joined

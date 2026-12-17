@@ -87,6 +87,11 @@ from tradeengine.services.persist_retry_queue import PendingWrite, persist_retry
 logger = logging.getLogger(__name__)
 position_client = trading_store
 
+# A closed record stays in memory this long after its exit, so the open-row reconciler can join the
+# row a stop closed by itself to the group that stop flattened (#951). The reconcile apply runs
+# about 100 s after the stop; one hour leaves room for a missed pass.
+CLOSED_RECORD_RETENTION_S = 3600
+
 
 def _decimal(value: Any, default: str = "0") -> Decimal:
     try:
@@ -614,6 +619,10 @@ class PositionManager:
             # No open row. Keep the record only while its create is still queued.
             if persist_retry_queue.has_queued(str(position_id)):
                 return "deferred"
+            if str(record.get("status", "")).lower() == "closed":
+                # data-manager patches open rows only, so a closed row always answers 404. The
+                # reconciler's flat-side group join needs this record (#951); it ages out below.
+                return "success"
             self.position_records.pop(str(position_id), None)
             return "success"
         if status == 409:
@@ -650,11 +659,38 @@ class PositionManager:
             if not self._store_sync_pending:
                 return
 
+    def _drop_aged_closed_records(self) -> None:
+        """Forget closed records once the reconcile window has passed (#951).
+
+        A closed record stays in ``position_records`` so the open-row reconciler can join the row a
+        stop closed by itself to the group that the same stop flattened. It is dropped
+        ``CLOSED_RECORD_RETENTION_S`` after its exit, or at once when it has no readable exit time
+        (the join cannot use it), so the dict stays bounded by about one hour of closes.
+        """
+        now = datetime.now(UTC)
+        for position_id, record in list(self.position_records.items()):
+            if str(record.get("status", "")).lower() != "closed":
+                continue
+            exit_time = record.get("exit_time")
+            if isinstance(exit_time, str):
+                try:
+                    exit_time = datetime.fromisoformat(exit_time.replace("Z", "+00:00"))
+                except ValueError:
+                    exit_time = None
+            if not isinstance(exit_time, datetime):
+                self.position_records.pop(position_id, None)
+                continue
+            if exit_time.tzinfo is None:
+                exit_time = exit_time.replace(tzinfo=UTC)
+            if (now - exit_time).total_seconds() > CLOSED_RECORD_RETENTION_S:
+                self.position_records.pop(position_id, None)
+
     async def _sync_positions_to_store(self) -> None:
         """Sync mutable position fields to the MongoDB-backed trading store."""
         async with self.sync_lock:
             try:
                 rolled_over = await self._roll_daily_pnl_if_new_day()
+                self._drop_aged_closed_records()
                 records = list(getattr(self, "position_records", {}).values())
                 if not records:
                     records = [

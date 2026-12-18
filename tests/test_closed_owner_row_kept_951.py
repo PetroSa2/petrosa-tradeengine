@@ -243,6 +243,7 @@ async def test_closed_records_age_out_after_the_retention_window():
     records["old-owner"] = old
     records["no-exit-time"] = no_time
     pm = _manager(records)
+    pm.last_reconcile_ok_at = NOW  # a pass finished after the old row's exit
     await _sync(pm, 404)
     assert (
         OWNER_ID in pm.position_records
@@ -250,3 +251,34 @@ async def test_closed_records_age_out_after_the_retention_window():
     assert "old-owner" not in pm.position_records
     assert "no-exit-time" not in pm.position_records
     assert "open-0" in pm.position_records
+
+
+@pytest.mark.asyncio
+async def test_closed_record_kept_past_window_until_a_reconcile_pass_finishes():
+    old = _owner_row()
+    old.update(position_id="old-owner", exit_time=NOW - timedelta(hours=3))
+    ancient = _owner_row()
+    ancient.update(position_id="ancient", exit_time=NOW - timedelta(hours=25))
+    records = _records()
+    records["old-owner"] = old
+    records["ancient"] = ancient
+    pm = _manager(records)
+    await _sync(pm, 404)  # no pass has run: the reconciler is delayed
+    assert "old-owner" in pm.position_records
+    assert "ancient" not in pm.position_records  # the hard upper bound still prunes
+    pm.last_reconcile_ok_at = NOW - timedelta(hours=4)  # a pass before the exit
+    await _sync(pm, 404)
+    assert "old-owner" in pm.position_records
+    pm.last_reconcile_ok_at = NOW
+    await _sync(pm, 404)
+    assert "old-owner" not in pm.position_records
+
+
+@pytest.mark.asyncio
+async def test_reconcile_pass_marks_the_manager():
+    pm = MagicMock()
+    pm.position_records = {}
+    pm.last_reconcile_ok_at = None
+    rec = OpenRowReconciler(pm, mode="close")
+    await rec.reconcile({})
+    assert pm.last_reconcile_ok_at is not None

@@ -244,6 +244,7 @@ class OpenRowReconciler:
     ) -> list[dict[str, Any]]:
         """One pass against the exchange positions of ``reconcile_once``; returns the plans with an excess."""
         if self.mode == "off":
+            self._pm.last_reconcile_ok_at = datetime.now(UTC)
             return []
         results: list[dict[str, Any]] = []
         grouped = self._open_rows()
@@ -296,6 +297,8 @@ class OpenRowReconciler:
                     self._seen.pop((symbol, side), None)
             results.append(record)
         self.last_plans = results
+        # A completed pass has seen every closed record that exists now (#951 follow-up).
+        self._pm.last_reconcile_ok_at = datetime.now(UTC)
         return results
 
     def _rejection_reason(self, plan: RowPlan) -> str | None:

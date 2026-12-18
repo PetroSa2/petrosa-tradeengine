@@ -91,6 +91,9 @@ position_client = trading_store
 # row a stop closed by itself to the group that stop flattened (#951). The reconcile apply runs
 # about 100 s after the stop; one hour leaves room for a missed pass.
 CLOSED_RECORD_RETENTION_S = 3600
+# A closed record is kept past the window until a reconcile pass has finished after its exit (a
+# delayed or failing reconciler must not lose it); this hard bound keeps memory bounded.
+CLOSED_RECORD_MAX_RETENTION_S = 24 * 3600
 
 
 def _decimal(value: Any, default: str = "0") -> Decimal:
@@ -169,6 +172,8 @@ class PositionManager:
     def __init__(self, exchange: Any = None) -> None:
         self.positions: dict[tuple[str, str], dict[str, Any]] = {}
         self.position_records: dict[str, dict[str, Any]] = {}
+        # Set by the open-row reconciler when a pass completes; gates pruning of closed records.
+        self.last_reconcile_ok_at: datetime | None = None
         self.daily_pnl: float = 0.0
         self._daily_pnl_date: date = datetime.now(UTC).date()
         self._daily_pnl_rollover_lock = asyncio.Lock()
@@ -664,7 +669,8 @@ class PositionManager:
 
         A closed record stays in ``position_records`` so the open-row reconciler can join the row a
         stop closed by itself to the group that the same stop flattened. It is dropped
-        ``CLOSED_RECORD_RETENTION_S`` after its exit, or at once when it has no readable exit time
+        ``CLOSED_RECORD_RETENTION_S`` after its exit once a reconcile pass has finished since the exit
+        (never later than ``CLOSED_RECORD_MAX_RETENTION_S``), or at once when it has no readable exit time
         (the join cannot use it), so the dict stays bounded by about one hour of closes.
         """
         now = datetime.now(UTC)
@@ -682,7 +688,14 @@ class PositionManager:
                 continue
             if exit_time.tzinfo is None:
                 exit_time = exit_time.replace(tzinfo=UTC)
-            if (now - exit_time).total_seconds() > CLOSED_RECORD_RETENTION_S:
+            age = (now - exit_time).total_seconds()
+            reconciled = (
+                self.last_reconcile_ok_at is not None
+                and self.last_reconcile_ok_at >= exit_time
+            )
+            if age > CLOSED_RECORD_MAX_RETENTION_S or (
+                age > CLOSED_RECORD_RETENTION_S and reconciled
+            ):
                 self.position_records.pop(position_id, None)
 
     async def _sync_positions_to_store(self) -> None:

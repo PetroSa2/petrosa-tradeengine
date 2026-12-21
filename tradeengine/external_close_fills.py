@@ -344,17 +344,32 @@ def attribute_shared_closing_fills(
         # quantity check below.
         flattening_order = str(candidates[-1].get("orderId"))
         last_open = max(open_times)
-        kept = [
+        opening_side = "BUY" if side == "LONG" else "SELL"
+        members_known = all(m.get("entry_order_id") for m in group)
+
+        def _foreign_cycle(old: dict[str, Any]) -> bool:
+            # The old fill is another position's own close only if an opening fill of the same
+            # size, from an order that is no known entry, precedes it. Without that proof it may
+            # be a member's early close, and the concurrency check below must see it.
+            old_ms = _to_ms(old.get("time")) or 0
+            return members_known and any(
+                str(t.get("side", "")).upper() == opening_side
+                and str(t.get("orderId")) not in entry_orders
+                and str(t.get("orderId")) != str(old.get("orderId"))
+                and (_to_ms(t.get("time")) or 0) < old_ms
+                and (_to_ms(t.get("time")) or 0) >= min(open_times)
+                and _dec(t.get("qty")) == _dec(old.get("qty"))
+                for t in trades
+                if isinstance(t, dict)
+            )
+
+        candidates = [
             t
             for t in candidates
             if str(t.get("orderId")) == flattening_order
             or (_to_ms(t.get("time")) or 0) >= last_open
+            or not _foreign_cycle(t)
         ]
-        # If every fill, old ones included, adds up to the group exactly, the old fills are the
-        # members' own earlier closes: keep them so the concurrency check below refuses.
-        all_qty = sum((_dec(t["qty"]) or Decimal("0")) for t in candidates)
-        if all_qty != sum((remaining_quantity(m) for m in group), Decimal("0")):
-            candidates = kept
     summaries = [_fill_summary(t) for t in candidates]
     if not candidates:
         return {**refused, "reason": "shared_quantity_mismatch", "candidate_fills": []}

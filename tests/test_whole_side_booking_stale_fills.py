@@ -136,12 +136,62 @@ def test_old_plus_last_equal_to_group_is_refused() -> None:
     assert result["reason"] == "shared_not_concurrent"
 
 
-def test_old_fill_with_proven_foreign_cycle_is_ignored() -> None:
-    group = _two()
-    foreign_open = _sell(110, "0.0011", T0 + 1400, 3)
-    old = _buy(111, "0.0011", T0 + 1500, 1)
-    last = _buy(222, "0.0022", T0 + 60_000, 2)
+def _priced(fill: dict[str, Any], price: str, pnl: str) -> dict[str, Any]:
+    fill["price"] = price
+    fill["realizedPnl"] = pnl
+    return fill
+
+
+def test_probe3_coincident_foreign_sell_and_early_close_is_refused() -> None:
+    # A (entry 45000) closes early at 45500; an unrelated same-size SELL came before it; B (entry
+    # 45200) opens later; the stop fills both at 45800. The exchange's own pnl for the stop is
+    # (45000 - 45800) * 0.0011 + (45200 - 45800) * 0.0011 = -1.54, so the P&L check cannot refuse.
+    a = _member("a", T0, 0.0011, entry_order_id="900")
+    b = _member("b", T0 + 2000, 0.0011, entry_order_id="901", entry_price=45200.0)
+    foreign_open = _priced(_sell(110, "0.0011", T0 + 500, 3), "45000.0", "0")
+    early = _priced(_buy(111, "0.0011", T0 + 1500, 1), "45500.0", "-0.55")
+    stop = _priced(_buy(222, "0.0022", T0 + 60_000, 2), "45800.0", "-1.54")
     result = attribute_shared_closing_fills(
-        group[0], [foreign_open, old, last], group, None
+        a, [foreign_open, early, stop], [a, b], None
     )
+    assert result["reason"] == "shared_not_concurrent"
+
+
+def test_probe3_equal_prices_with_fees_is_refused() -> None:
+    group = _two()
+    trades = [
+        _sell(110, "0.0011", T0 + 500, 3),
+        _buy(111, "0.0011", T0 + 1500, 1),
+        _buy(222, "0.0022", T0 + 60_000, 2),
+    ]
+    result = attribute_shared_closing_fills(group[0], trades, group, None)
+    assert result["reason"] == "shared_not_concurrent"
+
+
+def test_live_shape_with_many_members_and_foreign_cycle_is_booked() -> None:
+    group = [
+        _member(f"m{i}", T0 + i * 1000, 0.0011, entry_order_id=str(900 + i))
+        for i in range(4)
+    ]
+    trades = [
+        _sell(110, "0.0011", T0 + 2400, 3),
+        _buy(111, "0.0011", T0 + 2500, 1),
+        _buy(222, "0.0044", T0 + 60_000, 2),
+    ]
+    result = attribute_shared_closing_fills(group[0], trades, group, None)
     assert result["exit_order_ids"] == ["222"]
+
+
+def test_one_opener_justifies_only_one_old_fill() -> None:
+    group = [
+        _member(f"m{i}", T0 + i * 1000, 0.0011, entry_order_id=str(900 + i))
+        for i in range(4)
+    ]
+    trades = [
+        _sell(110, "0.0011", T0 + 2400, 3),
+        _buy(111, "0.0011", T0 + 2500, 1),
+        _buy(112, "0.0011", T0 + 2600, 4),
+        _buy(222, "0.0044", T0 + 60_000, 2),
+    ]
+    result = attribute_shared_closing_fills(group[0], trades, group, None)
+    assert result["reason"] == "shared_not_concurrent"

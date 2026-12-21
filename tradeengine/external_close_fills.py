@@ -337,6 +337,50 @@ def attribute_shared_closing_fills(
         for t in closing_fill_candidates(earliest, trades)
         if str(t.get("orderId")) not in entry_orders
     ]
+    if candidates:
+        # An older, already booked closing fill inside the look-back window is not part of this
+        # flattening: only the order of the last closing fill may start before the last member
+        # opened (the same rule _join_closed_members uses). A split flattening still fails the
+        # quantity check below.
+        flattening_order = str(candidates[-1].get("orderId"))
+        last_open = max(open_times)
+        opening_side = "BUY" if side == "LONG" else "SELL"
+        members_known = all(m.get("entry_order_id") for m in group)
+
+        used_openers: set[int] = set()
+
+        def _foreign_cycle(old: dict[str, Any]) -> bool:
+            # The old fill is another position's own close only if an opening fill of the same
+            # size, from an order that is no known entry, precedes it, and each such opener
+            # justifies one old fill only. Without that proof it may be a member's early close,
+            # and the concurrency check below must see it.
+            old_ms = _to_ms(old.get("time")) or 0
+            # A single member open before the old fill makes its early close the natural reading
+            # (fills alone cannot tell it from a foreign cycle). shortcut: with two or more
+            # earlier members the foreign cycle is accepted, as in the live BTC SHORT group.
+            if not members_known or sum(1 for o in open_times if o < old_ms) < 2:
+                return False
+            for t in trades:
+                if (
+                    isinstance(t, dict)
+                    and id(t) not in used_openers
+                    and str(t.get("side", "")).upper() == opening_side
+                    and str(t.get("orderId")) not in entry_orders
+                    and str(t.get("orderId")) != str(old.get("orderId"))
+                    and min(open_times) <= (_to_ms(t.get("time")) or 0) < old_ms
+                    and _dec(t.get("qty")) == _dec(old.get("qty"))
+                ):
+                    used_openers.add(id(t))
+                    return True
+            return False
+
+        candidates = [
+            t
+            for t in candidates
+            if str(t.get("orderId")) == flattening_order
+            or (_to_ms(t.get("time")) or 0) >= last_open
+            or not _foreign_cycle(t)
+        ]
     summaries = [_fill_summary(t) for t in candidates]
     if not candidates:
         return {**refused, "reason": "shared_quantity_mismatch", "candidate_fills": []}

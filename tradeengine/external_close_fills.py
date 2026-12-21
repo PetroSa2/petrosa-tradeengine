@@ -344,12 +344,17 @@ def attribute_shared_closing_fills(
         # quantity check below.
         flattening_order = str(candidates[-1].get("orderId"))
         last_open = max(open_times)
-        candidates = [
+        kept = [
             t
             for t in candidates
             if str(t.get("orderId")) == flattening_order
             or (_to_ms(t.get("time")) or 0) >= last_open
         ]
+        # If every fill, old ones included, adds up to the group exactly, the old fills are the
+        # members' own earlier closes: keep them so the concurrency check below refuses.
+        all_qty = sum((_dec(t["qty"]) or Decimal("0")) for t in candidates)
+        if all_qty != sum((remaining_quantity(m) for m in group), Decimal("0")):
+            candidates = kept
     summaries = [_fill_summary(t) for t in candidates]
     if not candidates:
         return {**refused, "reason": "shared_quantity_mismatch", "candidate_fills": []}

@@ -337,6 +337,19 @@ def attribute_shared_closing_fills(
         for t in closing_fill_candidates(earliest, trades)
         if str(t.get("orderId")) not in entry_orders
     ]
+    if candidates:
+        # An older, already booked closing fill inside the look-back window is not part of this
+        # flattening: only the order of the last closing fill may start before the last member
+        # opened (the same rule _join_closed_members uses). A split flattening still fails the
+        # quantity check below.
+        flattening_order = str(candidates[-1].get("orderId"))
+        last_open = max(open_times)
+        candidates = [
+            t
+            for t in candidates
+            if str(t.get("orderId")) == flattening_order
+            or (_to_ms(t.get("time")) or 0) >= last_open
+        ]
     summaries = [_fill_summary(t) for t in candidates]
     if not candidates:
         return {**refused, "reason": "shared_quantity_mismatch", "candidate_fills": []}

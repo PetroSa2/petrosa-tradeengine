@@ -174,6 +174,30 @@ def plan_rows(
     return plan
 
 
+_ALGO_JOIN_WINDOW_MS = 60_000
+
+
+def _closed_by_unresolved_algo_leg(
+    record: dict[str, Any], trades: list[dict[str, Any]], last_fill: dict[str, Any]
+) -> bool:
+    """te#955: a protective leg closed the row but its fill order id was never resolved.
+
+    The row then carries the conditional (algo) id as ``exit_order_id`` and no price. It joins the
+    group only if that id is no order of any fill, and it closed 0 to 60 s after the flattening
+    fill. shortcut: a time window, not an id link; replace by storing the resolved order id.
+    """
+    if not record.get("pnl_unknown") or record.get("close_reason") not in (
+        "stop_loss",
+        "take_profit",
+    ):
+        return False
+    if str(record.get("exit_order_id")) in {str(t.get("orderId")) for t in trades}:
+        return False
+    fill_ms = position_open_ms({"entry_time": last_fill.get("time")}) or 0
+    exit_ms = position_open_ms({"entry_time": record.get("exit_time")}) or 0
+    return 0 <= exit_ms - fill_ms <= _ALGO_JOIN_WINDOW_MS if fill_ms else False
+
+
 class OpenRowReconciler:
     """Plans (and in ``close`` mode applies) the row allocation for every (symbol, side) on each pass."""
 
@@ -687,7 +711,9 @@ class OpenRowReconciler:
         flattening_order = str(last.get("orderId"))
         joined: set[str] = set()
         for record in closed:
-            if str(record.get("exit_order_id")) != flattening_order:
+            if str(record.get("exit_order_id")) != flattening_order and not (
+                _closed_by_unresolved_algo_leg(record, trades, last)
+            ):
                 continue
             pid = str(record.get("position_id"))
             raw = record.get("entry_quantity", record.get("original_quantity"))

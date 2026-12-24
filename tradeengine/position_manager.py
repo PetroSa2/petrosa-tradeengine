@@ -1638,6 +1638,7 @@ class PositionManager:
         realized_pnl: Decimal | float | str | None = None,
         closure_reason: str | None = None,
         candidate_fills: list[dict[str, Any]] | None = None,
+        commission_by_asset: dict[str, float] | None = None,
     ) -> dict[str, Any] | None:
         """Record a full or partial exchange fill against a position row.
 
@@ -1778,6 +1779,25 @@ class PositionManager:
                 "trade_id": trade_id,
             }
             update_data["final_commission"] = float(cumulative_commission)
+            fee_parts: Any = record.get("exit_commission_by_asset")
+            if commission_by_asset or fee_parts:
+                # #977: ``commission`` holds one asset; the row also keeps every part, over all closes.
+                parts = dict(
+                    fee_parts
+                    or (
+                        {record.get("fee_asset") or "USDT": float(previous_commission)}
+                        if previous_commission
+                        else {}
+                    )
+                )
+                added = commission_by_asset or (
+                    {fee_asset or "USDT": float(commission_decimal)}
+                    if fee_known
+                    else {}
+                )
+                for asset, amount in added.items():
+                    parts[asset] = parts.get(asset, 0.0) + amount
+                update_data["exit_commission_by_asset"] = parts
             if pnl_unknown and not close_reason:
                 update_data["close_reason"] = "pnl_unavailable"
 

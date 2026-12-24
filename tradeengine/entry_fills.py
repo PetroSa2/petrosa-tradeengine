@@ -66,6 +66,11 @@ class EntryFillAggregator:
         notional = sum(t["price"] * t["quantity"] for t in trades.values())
         fees = [t for t in trades.values() if t["fee"] is not None]
         asset = next((t["fee_asset"] for t in fees if t["fee_asset"]), None)
+        by_asset: dict[str, float] = {}
+        for t in fees:
+            name = t["fee_asset"] or asset
+            if name and t["fee"]:
+                by_asset[name] = by_asset.get(name, 0.0) + t["fee"]
         return {
             "entry_price": notional / quantity,
             "quantity": quantity,
@@ -76,5 +81,6 @@ class EntryFillAggregator:
             if fees
             else None,
             "commission_asset": asset,
+            "commission_by_asset": by_asset,  # nothing left out (#977)
             "trade_ids": [t["trade_id"] for t in trades.values() if t["trade_id"]],
         }

@@ -2042,8 +2042,14 @@ class OCOManager:
         # lock, so a concurrent leg resize (cancel + re-place = new algoId)
         # is never observed half-done and mistaken for a fill.
         for exchange_position_key in list(self.active_oco_pairs.keys()):
-            async with self.side_lock(exchange_position_key):
-                await self._monitor_position_key(exchange_position_key)
+            try:
+                async with self.side_lock(exchange_position_key):
+                    await self._monitor_position_key(exchange_position_key)
+            except Exception as side_err:
+                # One bad reply must not delay the other sides.
+                self.logger.error(
+                    f"OCO monitor skipped {exchange_position_key}: {side_err}"
+                )
 
         # Clean up completed OCO pairs
         for exchange_position_key in list(self.active_oco_pairs.keys()):

@@ -736,10 +736,10 @@ async def test_reconcile_once_no_unhedged_when_orders_match():
 
 
 @pytest.mark.asyncio
-async def test_reconcile_once_unhedged_check_fails_open_on_order_fetch_error():
-    """AC5: when get_open_algo_orders raises for a symbol, treat it as
-    "no orders found" → position flagged unhedged (fail-conservative).
-    Failing silently would mask real incidents."""
+async def test_reconcile_once_unhedged_check_skips_symbol_on_order_fetch_error():
+    """AC5 / #962: when get_open_algo_orders raises for a symbol the open
+    orders are UNKNOWN, so the symbol is left out of the unhedged check
+    (a false unhedged would make the remediator arm a second stop)."""
     binance_raw = [_binance_pos("BTCUSDT", "LONG", 1.0)]
     local = {("BTCUSDT", "LONG"): _local_pos("BTCUSDT", "LONG", 1.0)}
     reconciler = _make_reconciler(binance_raw, local)
@@ -754,7 +754,7 @@ async def test_reconcile_once_unhedged_check_fails_open_on_order_fetch_error():
         divergences = await reconciler.reconcile_once()
 
     categories = [d["category"] for d in divergences]
-    assert "unhedged" in categories
+    assert "unhedged" not in categories
 
 
 # ---------------------------------------------------------------------------

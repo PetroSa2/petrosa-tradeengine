@@ -932,6 +932,12 @@ algo_orders_open = Gauge(
     ["symbol"],
 )
 
+open_orders_bad_reply_total = Counter(
+    "tradeengine_open_orders_bad_reply_total",
+    "Open-orders replies that were not a list of objects (treated as unknown)",
+    ["endpoint"],
+)
+
 oco_exit_pnl_unknown_total = Counter(
     "tradeengine_oco_exit_pnl_unknown_total",
     "OCO exits whose exchange fill could not be resolved for P&L",

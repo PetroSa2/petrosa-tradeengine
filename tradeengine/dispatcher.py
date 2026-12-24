@@ -2368,12 +2368,14 @@ class OCOManager:
         rp: Any,
         side_key: str | None = None,
         trade_id: Any = None,
+        partial: bool = False,
     ) -> None:
         """Add one trade's exchange realized profit (``rp``) to its exit order (#891, #893).
 
         An exit can fill in several trades: ``rp`` and ``t`` of one update belong to one trade, so the
         order keeps the sum of its trades and every trade id, each counted once.
         Also indexed by exchange side ("SYMBOL_LONG") for the fallback in ``exit_rp``.
+        ``partial``: the order still has quantity to fill, so ``exit_rp`` does not answer with it (#973).
         shortcut: in-memory, 512 orders, lost on restart (the OCO event then keeps a null pnl).
         """
         try:
@@ -2392,6 +2394,7 @@ class OCOManager:
                 self.__dict__.get("_exit_rp_by_side", {}).get(old["side"], {}).pop(
                     old_id, None
                 )
+        entry["partial"] = partial and entry.get("partial", True)  # filled stays filled
         if tid is None:
             if entry["rp"] or entry["ids"]:
                 return  # no trade id: cannot tell a repeat from a new trade
@@ -2411,6 +2414,44 @@ class OCOManager:
             if not entry.get("claimed"):
                 sides.setdefault(oid, [now, False])
 
+    def note_exit_trade(self, order_obj: dict[str, Any]) -> None:
+        """Add one trade of an exit order: its ``rp``, quantity, price and fee, each trade id once (#973)."""
+        order_id = str(order_obj.get("i", ""))
+        self.note_exit_rp(
+            order_id,
+            order_obj.get("rp"),
+            f"{order_obj.get('s', '')}_{position_side_of(order_obj.get('ps'))}",
+            order_obj.get("t"),
+            partial=order_obj.get("X") == "PARTIALLY_FILLED",
+        )
+        fills = self.__dict__.setdefault("_exit_fills", EntryFillAggregator(512))
+        fills.record(
+            order_id,
+            order_obj.get("t"),
+            order_obj.get("L"),
+            order_obj.get("l"),
+            order_obj.get("n"),
+            order_obj.get("N"),
+        )
+
+    def exit_fill_totals(
+        self, order_id: Any, filled_quantity: float | None
+    ) -> dict[str, Any] | None:
+        """Quantity, average price, fee and trade ids over every trade of an exit order (#973).
+
+        None when no trade was seen, or when the trades do not add up to ``filled_quantity`` (the order's
+        cumulative quantity): a lost stream message must not turn a part of the exit into its total.
+        """
+        fills: EntryFillAggregator | None = self.__dict__.get("_exit_fills")
+        totals = fills.aggregate(order_id) if fills is not None else None
+        if totals is None:
+            return None
+        if filled_quantity and not math.isclose(
+            totals["quantity"], filled_quantity, rel_tol=1e-6
+        ):
+            return None
+        return totals
+
     def claim_exit_rp(self, order_id: Any) -> None:
         """Mark an exit as published, so no other exit takes its ``rp`` by side (#893)."""
         entry = self.__dict__.get("_exit_rp", {}).get(str(order_id))
@@ -2429,6 +2470,7 @@ class OCOManager:
         An order id match is exact. The side fallback (the stream reports the actual order id, an algo leg
         is polled under its algo id) answers only when exactly one unclaimed exit of that side was seen in
         the last 120 s; with two or none it returns None, so no exit takes another exit's ``rp`` (#893).
+        An exit that is still partially filled is never returned: its sum is not the exit's result (#973).
         """
         store = self.__dict__.get("_exit_rp", {})
         found = next(
@@ -2447,6 +2489,8 @@ class OCOManager:
                 return None
             found = open_ids[0]
         entry = store[found]
+        if entry.get("partial"):
+            return None
         self.claim_exit_rp(found)
         ids = list(entry["ids"])
         return entry["rp"], found, (ids[-1] if ids else None), ids
@@ -2632,15 +2676,22 @@ class OCOManager:
                     # PnL) fetched from futures_get_order. Best-effort: a NATS or
                     # publisher failure must never propagate into the close path.
                     # #891: a failed fetch leaves pnl None; the stream's rp fills the event only.
-                    stream_rp = (
-                        None
-                        if pnl is not None
-                        else self.exit_rp(
-                            exit_order_id,
-                            filled_order_id,
-                            side_key=exchange_position_key,
-                        )
+                    # #973: a fetched order has no trade ids and no fee; the stream has them, by exact order id.
+                    stream_rp = self.exit_rp(
+                        exit_order_id,
+                        filled_order_id,
+                        side_key=exchange_position_key if pnl is None else None,
                     )
+                    stream_fills = (
+                        self.exit_fill_totals(stream_rp[1], filled_quantity)
+                        if stream_rp
+                        else None
+                    )
+                    exit_fee = order_details.get("commission")
+                    exit_fee_asset = order_details.get("commission_asset")
+                    if exit_fee is None and stream_fills:
+                        exit_fee = stream_fills["commission_total"]
+                        exit_fee_asset = stream_fills["commission_asset"]
                     await self._emit_oco_exit_filled_event(
                         closure=closure or {},
                         strategy_id=strategy_id,
@@ -2649,7 +2700,11 @@ class OCOManager:
                         filled_quantity=filled_quantity,
                         pnl=pnl if pnl is not None else (stream_rp or (None,))[0],
                         exit_key_order_id=(stream_rp or (None, None))[1],
-                        stream_trade_ids=(stream_rp or (None, None, None, None))[3],
+                        stream_trade_ids=(
+                            stream_rp[3]
+                            if stream_rp and (pnl is None or stream_fills)
+                            else None
+                        ),
                         pnl_unavailable_reason=(
                             "no_exact_exit_rp"
                             if pnl is None and stream_rp is None
@@ -2657,8 +2712,8 @@ class OCOManager:
                         ),
                         filled_order_id=exit_order_id or filled_order_id,
                         close_reason=close_reason,
-                        fee=order_details.get("commission"),
-                        fee_asset=order_details.get("commission_asset"),
+                        fee=exit_fee,
+                        fee_asset=exit_fee_asset,
                         trade_id=str(order_details.get("trade_id", "")) or None,
                         closed_by_strategy_id=known_strategy(strategy_id),
                         trigger_price=(
@@ -6069,12 +6124,7 @@ class Dispatcher:
             ):
                 # #893: an exit fills in several trades; each adds its rp and trade id.
                 if getattr(self, "oco_manager", None) is not None:
-                    self.oco_manager.note_exit_rp(
-                        str(order_obj.get("i", "")),
-                        order_obj.get("rp"),
-                        f"{order_obj.get('s', '')}_{position_side_of(order_obj.get('ps'))}",
-                        order_obj.get("t"),
-                    )
+                    self.oco_manager.note_exit_trade(order_obj)
                 return
             fills = getattr(self.position_manager, "entry_fills", None)
             if isinstance(fills, EntryFillAggregator):
@@ -6193,6 +6243,43 @@ class Dispatcher:
                     exc,
                 )
 
+    def _exit_fill_values(
+        self, order_obj: dict[str, Any]
+    ) -> tuple[float | None, float | None, float | None, str | None]:
+        """``(quantity, average price, fee, fee asset)`` of a filled exit order, over all its trades (#973).
+
+        ``l``, ``L`` and ``n`` of the FILLED update belong to the last trade only. When the trades seen do not
+        cover the order's cumulative quantity (a lost message), the exchange's own cumulative quantity and
+        average price are used and the fee is None: unknown, not the part that was seen.
+        """
+
+        def _number(value: Any) -> float | None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        cumulative = _number(order_obj.get("z"))
+        last = _number(order_obj.get("l"))
+        totals_of = getattr(
+            getattr(self, "oco_manager", None), "exit_fill_totals", None
+        )
+        totals = totals_of(order_obj.get("i"), cumulative) if totals_of else None
+        if isinstance(totals, dict):
+            return (
+                totals["quantity"],
+                totals["entry_price"],
+                totals["commission_total"],
+                totals["commission_asset"] or order_obj.get("N"),
+            )
+        one_trade = not cumulative or not last or math.isclose(last, cumulative)
+        return (
+            cumulative or last,
+            _number(order_obj.get("ap")) or _number(order_obj.get("L")),
+            _number(order_obj.get("n")) if one_trade else None,
+            order_obj.get("N"),
+        )
+
     async def _record_reduce_only_fill(self, order_obj: dict[str, Any]) -> None:
         """Persist a conditional/reduce-only FILLED event immediately.
 
@@ -6221,12 +6308,9 @@ class Dispatcher:
         if not pair_match or not pair_match.get("position_id"):
             return
 
-        def _number(value: Any, fallback: float = 0.0) -> float:
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                return fallback
-
+        quantity, price, fee, fee_asset = self._exit_fill_values(order_obj)
+        if fee is None and order_obj.get("n") is None:
+            fee = 0.0  # the exchange leaves ``n`` out when it charged no commission
         order_type = str(order_obj.get("o", "")).upper()
         close_reason = "take_profit" if "TAKE_PROFIT" in order_type else "stop_loss"
         timestamp = order_obj.get("T")
@@ -6237,14 +6321,14 @@ class Dispatcher:
             )
         await manager.record_position_close(
             position_id=str(pair_match["position_id"]),
-            exit_price=_number(order_obj.get("L"), _number(order_obj.get("ap"))),
-            exit_qty=_number(order_obj.get("z"), _number(order_obj.get("q"))),
+            exit_price=price,
+            exit_qty=quantity or float(order_obj.get("q") or 0.0),
             exit_order_id=order_id,
             exit_time=exit_time,
             close_reason=close_reason,
-            commission=_number(order_obj.get("n")),
+            commission=fee,
             trade_id=str(order_obj.get("t", "")) or None,
-            fee_asset=order_obj.get("N"),
+            fee_asset=fee_asset,
         )
 
     async def _emit_untracked_protective_fill(
@@ -6281,11 +6365,9 @@ class Dispatcher:
             except (TypeError, ValueError):
                 return None
 
-        fill_price = _number(order_obj.get("L")) or _number(order_obj.get("ap"))
-        quantity = _number(order_obj.get("l")) or _number(order_obj.get("z"))
+        quantity, fill_price, fee, fee_asset = self._exit_fill_values(order_obj)
         if fill_price is None or quantity is None:
             return
-        fee = _number(order_obj.get("n"))
         timestamp = order_obj.get("T")
         fill_time = datetime.now(UTC)
         if isinstance(timestamp, int | float):
@@ -6312,7 +6394,7 @@ class Dispatcher:
                 "fill_quantity": quantity,
                 "fill_qty": quantity,
                 "fee": fee,
-                "fee_asset": order_obj.get("N"),
+                "fee_asset": fee_asset,
                 "fee_status": "known" if fee is not None else "unknown",
                 "trade_id": (
                     (exit_rp[2] if exit_rp else None)
@@ -6366,12 +6448,7 @@ class Dispatcher:
             ):
                 # #891: keep the exchange realized profit so the OCO exit event can use it.
                 if getattr(self, "oco_manager", None) is not None:
-                    self.oco_manager.note_exit_rp(
-                        order_id,
-                        order_obj.get("rp"),
-                        f"{symbol}_{position_side_of(order_obj.get('ps'))}",
-                        order_obj.get("t"),
-                    )
+                    self.oco_manager.note_exit_trade(order_obj)
                 if (
                     is_reduce_only
                     and order_type == "MARKET"

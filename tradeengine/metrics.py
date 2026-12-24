@@ -400,6 +400,12 @@ entry_fill_unknown_fee_total = Counter(
     ["symbol"],
 )
 
+unattributed_entry_fills_total = Counter(
+    "tradeengine_unattributed_entry_fills_total",
+    "Entry fills with no decision_id after every lookup (#961), once per fill",
+    ["origin"],
+)
+
 close_fill_unknown_fee_total = Counter(
     "tradeengine_close_fill_unknown_fee_total",
     "Close fills persisted without an exchange commission",

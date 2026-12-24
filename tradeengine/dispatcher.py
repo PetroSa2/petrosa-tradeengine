@@ -72,6 +72,7 @@ from tradeengine.metrics import (
     signal_outcomes_total,
     sizing_cap_total,
     strategy_close_blocked_no_exchange_position_total,
+    unattributed_entry_fills_total,
 )
 from tradeengine.minimum_order import (
     FALLBACK_MARGIN,
@@ -6437,6 +6438,26 @@ class Dispatcher:
                     return None
                 return (pos.get("strategy_id", "unknown"), pos.get("decision_id"))
 
+            def _pending_entry() -> dict[str, Any] | None:
+                return getattr(self, "pending_entry_by_client_id", {}).get(
+                    str(order_obj.get("c") or "")
+                )
+
+            def _resolve_from_pending_entry() -> tuple[str, str | None] | None:
+                # #961: registered under the client order id BEFORE the order is sent, so it is there even
+                # when the fill beats the REST reply. Not consumed: the deferred pass resolves it again.
+                sig = (_pending_entry() or {}).get("signal")
+                if sig is None or not getattr(sig, "decision_id", None):
+                    return None
+                intended_hint.setdefault(
+                    "price",
+                    getattr(sig, "target_price", None)
+                    if str(order_type).upper() == "LIMIT"
+                    and getattr(sig, "target_price", None)
+                    else getattr(sig, "current_price", None),
+                )
+                return (sig.strategy_id or "unknown", sig.decision_id)
+
             def _best_resolution() -> tuple[str, str | None] | None:
                 # Prefer whichever source has a non-None decision_id; a tuple
                 # with decision_id=None is still "truthy" in Python, so a
@@ -6447,6 +6468,9 @@ class Dispatcher:
                 from_position = _resolve_from_strategy_position()
                 if from_position is not None and from_position[1] is not None:
                     return from_position
+                from_pending = _resolve_from_pending_entry()
+                if from_pending is not None:
+                    return from_pending
                 return from_signal or from_position
 
             strategy_id = "unknown"
@@ -6465,13 +6489,25 @@ class Dispatcher:
             if resolved is not None:
                 strategy_id, decision_id = resolved
 
+            attribution_origin: str | None = None
             if not decision_id:
-                self.logger.warning(
-                    "#531: entry fill for order %s (%s) has no decision_id — the "
-                    "`filled` event will be dropped by the data-manager consumer.",
-                    order_id,
-                    strategy_id,
+                # #961: once per fill (the deferred pass repeats the lookup, not the report).
+                attribution_origin = (
+                    "pending_entry_without_signal"
+                    if _pending_entry() is not None
+                    else "unregistered"
                 )
+                if not _deferred:
+                    unattributed_entry_fills_total.labels(
+                        origin=attribution_origin
+                    ).inc()
+                    self.logger.warning(
+                        "#531: entry fill for order %s (%s) has no decision_id (%s) — the "
+                        "`filled` event will be dropped by the data-manager consumer.",
+                        order_id,
+                        strategy_id,
+                        attribution_origin,
+                    )
 
             # Binance ORDER_TRADE_UPDATE fill fields:
             #   L = last filled price, z = cumulative filled qty,
@@ -6530,8 +6566,12 @@ class Dispatcher:
                     self.position_manager.persist_entry_fill(
                         {
                             "position_id": position_id,
-                            "strategy_id": strategy_id,
-                            "decision_id": decision_id,
+                            # #961: an unresolved fill must not overwrite the row's strategy with "unknown"
+                            **(
+                                {"strategy_id": strategy_id, "decision_id": decision_id}
+                                if decision_id
+                                else {}
+                            ),
                             "symbol": symbol,
                             "position_side": (
                                 entry_position.get("side")
@@ -6627,6 +6667,8 @@ class Dispatcher:
             if fill_time is not None:
                 extra["fill_time"] = fill_time
             extra["pnl"] = pnl  # entry fills usually have rp=0; keep explicit
+            if attribution_origin:
+                extra["attribution_origin"] = attribution_origin  # #961
             # Cost telemetry of the fill (#561): slippage against the price the signal carried. The live
             # entries are user-data-stream fills, so this is where it has to be emitted.
             telemetry = fill_cost_fields(

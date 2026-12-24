@@ -112,6 +112,18 @@ from tradeengine.strategy_position_reconciler import (
 )
 from tradeengine.thrash_guard import ThrashCircuitBreaker
 
+
+def _mixed_fee(field: str, by_asset: dict[str, float] | None) -> dict[str, Any]:
+    """``{field: fee per asset}`` when an exit paid in several assets, else nothing (#977)."""
+    return {field: dict(by_asset)} if by_asset and len(by_asset) > 1 else {}
+
+
+def _mixed_fee_fields(by_asset: dict[str, float] | None) -> dict[str, Any]:
+    """Event fields of a fee paid in several assets: ``fee`` is one part, not the whole (#977)."""
+    fields = _mixed_fee("fee_by_asset", by_asset)
+    return {**fields, "fee_status": "needs_conversion"} if fields else {}
+
+
 # Prometheus metrics for signal flow tracking
 signals_received = Counter(
     "tradeengine_signals_received_total",
@@ -2329,6 +2341,11 @@ class OCOManager:
         if not cls._leg_is_algo(owning_oco, leg_kind):
             return str(filled_order_id), None
         resolved = (order_details or {}).get("orderId")
+        if (
+            not resolved
+        ):  # #977: the algo read named the order, only the order read failed
+            leg_id, actual_id = owning_oco.get("exit_actual_order", (None, None))
+            resolved = actual_id if leg_id == str(filled_order_id) else None
         return (str(resolved) if resolved else None), str(filled_order_id)
 
     def _fetch_oco_exit_details(
@@ -2360,6 +2377,8 @@ class OCOManager:
         actual_order_id = algo_order.get("actualOrderId")
         if not actual_order_id:
             raise LookupError(f"algo order {filled_order_id} has no actualOrderId")
+        # #977: kept, so a failed read of the order itself does not lose the exact order id.
+        owning_oco["exit_actual_order"] = (str(filled_order_id), str(actual_order_id))
         return client.futures_get_order(symbol=symbol, orderId=actual_order_id)
 
     def note_exit_rp(
@@ -2457,6 +2476,8 @@ class OCOManager:
 
         None when no trade was seen, or when the trades do not add up to ``filled_quantity`` (the order's
         cumulative quantity): a lost stream message must not turn a part of the exit into its total.
+        With fees in several assets, the fee is the USDT part (the only one P&L sums count) and
+        ``commission_by_asset`` holds every part (#977).
         """
         fills: EntryFillAggregator | None = self.__dict__.get("_exit_fills")
         totals = fills.aggregate(order_id) if fills is not None else None
@@ -2466,7 +2487,25 @@ class OCOManager:
             totals["quantity"], filled_quantity, rel_tol=1e-6
         ):
             return None
+        by_asset = totals["commission_by_asset"]
+        if "USDT" in by_asset:
+            totals["commission_total"] = by_asset["USDT"]
+            totals["commission_asset"] = "USDT"
         return totals
+
+    def exact_exit_fill_totals(
+        self, order_id: Any, fetched_quantity: float | None
+    ) -> dict[str, Any] | None:
+        """The totals of one exit order by its exact id (#977).
+
+        Without a fetched quantity, the stream's own cumulative quantity decides whether a trade is missing.
+        """
+        if fetched_quantity is None:
+            entry = self.__dict__.get("_exit_rp", {}).get(str(order_id)) or {}
+            fetched_quantity = entry.get("cumulative")
+            if not fetched_quantity:
+                return None  # nothing to check the trades against
+        return self.exit_fill_totals(order_id, fetched_quantity)
 
     def claim_exit_rp(self, order_id: Any) -> None:
         """Mark an exit as published, so no other exit takes its ``rp`` by side (#893)."""
@@ -2665,11 +2704,16 @@ class OCOManager:
                     # #975: a fetched order carries no fee; the stream has it, by exact order id.
                     exit_fee = order_details.get("commission")
                     exit_fee_asset = order_details.get("commission_asset")
+                    exit_fee_by_asset: dict[str, float] | None = None
+                    fetched_quantity = None if pnl_unknown else filled_quantity
                     if exit_fee is None and exit_order_id:
-                        seen = self.exit_fill_totals(exit_order_id, filled_quantity)
+                        seen = self.exact_exit_fill_totals(
+                            exit_order_id, fetched_quantity
+                        )
                         if seen:
                             exit_fee = seen["commission_total"]
                             exit_fee_asset = seen["commission_asset"]
+                            exit_fee_by_asset = seen["commission_by_asset"]
                     closure = await strategy_position_manager.close_strategy_position(
                         strategy_position_id=strategy_position_id,
                         exit_price=exit_price,
@@ -2711,12 +2755,21 @@ class OCOManager:
                         if stream_rp
                         else None
                     )
+                    if stream_rp and stream_rp[1] in (exit_order_id, filled_order_id):
+                        # The last trade can arrive during the close: read again, by exact order id only.
+                        seen = self.exact_exit_fill_totals(
+                            stream_rp[1], fetched_quantity
+                        )
+                        if exit_fee is None and seen:  # the row books it too
+                            exit_fee = seen["commission_total"]
+                            exit_fee_asset = seen["commission_asset"]
+                            exit_fee_by_asset = seen["commission_by_asset"]
                     event_fee, event_fee_asset = exit_fee, exit_fee_asset
+                    event_fee_by_asset = exit_fee_by_asset
                     if event_fee is None and stream_fills:
                         event_fee = stream_fills["commission_total"]
                         event_fee_asset = stream_fills["commission_asset"]
-                        if pnl is not None:  # exact order id: the row books it too
-                            exit_fee, exit_fee_asset = event_fee, event_fee_asset
+                        event_fee_by_asset = stream_fills["commission_by_asset"]
                     # #975: a lost message leaves a part of the rp, which is not the exit's result.
                     trades_missing = (
                         pnl is None
@@ -2752,6 +2805,7 @@ class OCOManager:
                         close_reason=close_reason,
                         fee=event_fee,
                         fee_asset=event_fee_asset,
+                        fee_by_asset=event_fee_by_asset,
                         trade_id=str(order_details.get("trade_id", "")) or None,
                         closed_by_strategy_id=known_strategy(strategy_id),
                         trigger_price=(
@@ -2783,6 +2837,7 @@ class OCOManager:
                             fee_asset=exit_fee_asset,
                             closed_by_strategy_id=known_strategy(strategy_id),
                             pnl_unknown=pnl_unknown,
+                            **_mixed_fee("commission_by_asset", exit_fee_by_asset),
                         )
 
             # Step 4: Cancel the paired order (TP if SL filled, SL if TP filled)
@@ -2903,6 +2958,7 @@ class OCOManager:
         close_reason: str,
         fee: float | None = None,
         fee_asset: str | None = None,
+        fee_by_asset: dict[str, float] | None = None,
         trade_id: str | None = None,
         closed_by_strategy_id: str | None = None,
         trigger_price: float | None = None,
@@ -2999,6 +3055,7 @@ class OCOManager:
                     "exchange_trade_time": closure.get("trade_time"),
                     "close_reason": close_reason,
                     **telemetry,
+                    **_mixed_fee_fields(fee_by_asset),
                     # petrosa_k8s#1130: an SL/TP trigger is always a full,
                     # reduce_only exit of the strategy position — lets CIO's
                     # execution.events.> listener call
@@ -6283,11 +6340,18 @@ class Dispatcher:
 
     def _exit_fill_values(
         self, order_obj: dict[str, Any]
-    ) -> tuple[float | None, float | None, float | None, str | None, bool]:
-        """``(quantity, average price, fee, fee asset, complete)`` of a filled exit, over all its trades (#973).
+    ) -> tuple[
+        float | None,
+        float | None,
+        float | None,
+        str | None,
+        bool,
+        dict[str, float] | None,
+    ]:
+        """``(quantity, average price, fee, fee asset, complete, fee by asset)`` of a filled exit (#973).
 
-        ``l``, ``L`` and ``n`` of the FILLED update belong to the last trade only. When the trades seen do not
-        cover the order's cumulative quantity (a lost message), the exchange's own cumulative quantity and
+        All its trades count: ``l``, ``L`` and ``n`` of the FILLED update belong to the last trade only.
+        When the trades seen do not cover the order's cumulative quantity (a lost message), the exchange's own cumulative quantity and
         average price are used and the fee is None: unknown, not the part that was seen.
         """
 
@@ -6310,6 +6374,7 @@ class Dispatcher:
                 totals["commission_total"],
                 totals["commission_asset"] or order_obj.get("N"),
                 True,
+                totals["commission_by_asset"],
             )
         one_trade = not cumulative or not last or math.isclose(last, cumulative)
         return (
@@ -6318,6 +6383,7 @@ class Dispatcher:
             _number(order_obj.get("n")) if one_trade else None,
             order_obj.get("N"),
             one_trade,
+            None,
         )
 
     async def _record_reduce_only_fill(self, order_obj: dict[str, Any]) -> None:
@@ -6348,7 +6414,9 @@ class Dispatcher:
         if not pair_match or not pair_match.get("position_id"):
             return
 
-        quantity, price, fee, fee_asset, _ = self._exit_fill_values(order_obj)
+        quantity, price, fee, fee_asset, _, fee_by_asset = self._exit_fill_values(
+            order_obj
+        )
         if fee is None and order_obj.get("n") is None:
             fee = 0.0  # the exchange leaves ``n`` out when it charged no commission
         order_type = str(order_obj.get("o", "")).upper()
@@ -6369,6 +6437,7 @@ class Dispatcher:
             commission=fee,
             trade_id=str(order_obj.get("t", "")) or None,
             fee_asset=fee_asset,
+            **_mixed_fee("commission_by_asset", fee_by_asset),
         )
 
     async def _emit_untracked_protective_fill(
@@ -6405,8 +6474,8 @@ class Dispatcher:
             except (TypeError, ValueError):
                 return None
 
-        quantity, fill_price, fee, fee_asset, complete = self._exit_fill_values(
-            order_obj
+        quantity, fill_price, fee, fee_asset, complete, fee_by_asset = (
+            self._exit_fill_values(order_obj)
         )
         if fill_price is None or quantity is None:
             return
@@ -6462,6 +6531,7 @@ class Dispatcher:
                 "algo_id": order_obj.get("a"),
                 "reduce_only": True,
                 "close_reason": "protective_leg_triggered",
+                **_mixed_fee_fields(fee_by_asset),
             },
         )
 

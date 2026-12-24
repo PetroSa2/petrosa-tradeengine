@@ -23,6 +23,7 @@ from typing import Any
 
 from prometheus_client import Counter
 
+from shared.position_identity import without_identity_downgrade
 from shared.retry import PersistResult
 from tradeengine.services.data_manager_client import APIError
 
@@ -392,6 +393,8 @@ class PersistRetryQueue:
             if found is None:
                 raise APIError("position not found", status_code=404)
             doc, version = found
+            # A write queued before the row got its real strategy must not take it away again (#961).
+            data = without_identity_downgrade(data, doc)
             if all(_same_value(doc.get(key), value) for key, value in data.items()):
                 return
             try:

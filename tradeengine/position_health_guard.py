@@ -114,7 +114,7 @@ class PositionStopsHealthResponse(BaseModel):
     alarms_emitted: int
     positions: list[PositionStopStatus]
     divergences: list[StopsDivergence] = []
-    # #601: positions whose Binance verification failed (get_all_open_orders
+    # #601, #965: positions whose Binance verification failed (an exchange read
     # raised). Neither healthy nor a violation — no alarm, no remediation —
     # tracked separately so operators can see "unverifiable" distinctly from
     # both "protected" and "actually missing stops".
@@ -143,40 +143,102 @@ def _protective_order_flags(
     return is_sl and valid, is_tp and valid
 
 
+def _unknown_exchange_status(symbol: str, side: str) -> PositionStopStatus:
+    """Row for a position whose stops could not be read (#965).
+
+    The order flags are False because no order was seen; ``status`` says that
+    this is not evidence of a missing stop.
+    """
+    return PositionStopStatus(
+        strategy_position_id=(
+            "exchange:unknown" if symbol == "unknown" else f"exchange:{symbol}:{side}"
+        ),
+        symbol=symbol,
+        side=side,
+        has_sl_order=False,
+        has_tp_order=False,
+        sl_order_id=None,
+        tp_order_id=None,
+        status="unknown",
+        remediation_outcome="none",
+        source="exchange",
+    )
+
+
 async def _check_exchange_positions(
     exchange: Any,
 ) -> PositionStopsHealthResponse | None:
+    """Judge stops from the exchange itself; a failed read is "unknown" (#965).
+
+    A failed order read marks only that symbol. A failed position read returns
+    one placeholder row, so it cannot be mistaken for an account with no open
+    positions, and it does not fall back to the stored positions.
+    """
     if exchange is None or not hasattr(type(exchange), "get_position_info"):
         return None
-    raw_positions = await exchange.get_position_info()
-    positions = [p for p in raw_positions if float(p.get("positionAmt", 0) or 0) != 0]
-    orders_by_symbol: dict[str, list[dict[str, Any]]] = {}
+    try:
+        raw_positions = await exchange.get_position_info()
+        positions = [
+            p for p in raw_positions if float(p.get("positionAmt", 0) or 0) != 0
+        ]
+    except Exception as exc:
+        logger.warning(
+            "stops-health: position read failed: %s — verification unavailable", exc
+        )
+        return PositionStopsHealthResponse(
+            timestamp=datetime.now(UTC).isoformat(),
+            total_checked=1,
+            healthy_count=0,
+            violation_count=0,
+            alarms_emitted=0,
+            positions=[_unknown_exchange_status("unknown", "unknown")],
+            unknown_count=1,
+        )
+    # None = the order read failed for this symbol.
+    orders_by_symbol: dict[str, list[dict[str, Any]] | None] = {}
     for position in positions:
         symbol, _ = _exchange_position_key(position)
         if symbol in orders_by_symbol:
             continue
-        standard = (
-            await exchange.get_open_orders(symbol=symbol)
-            if hasattr(exchange, "get_open_orders")
-            else []
-        )
-        algo = (
-            await exchange.get_open_algo_orders(symbol=symbol)
-            if hasattr(exchange, "get_open_algo_orders")
-            else []
-        )
-        orders_by_symbol[symbol] = [*standard, *algo]
+        try:
+            standard = (
+                await exchange.get_open_orders(symbol=symbol)
+                if hasattr(exchange, "get_open_orders")
+                else []
+            )
+            algo = (
+                await exchange.get_open_algo_orders(symbol=symbol)
+                if hasattr(exchange, "get_open_algo_orders")
+                else []
+            )
+            orders_by_symbol[symbol] = [*standard, *algo]
+        except Exception as exc:
+            logger.warning(
+                "stops-health: open-orders read for %s failed: %s — "
+                "verification unavailable",
+                symbol,
+                exc,
+            )
+            orders_by_symbol[symbol] = None
 
     result: list[PositionStopStatus] = []
     healthy = 0
     violations = 0
+    unknown = 0
     for position in positions:
         symbol, side = _exchange_position_key(position)
         amount = float(position.get("positionAmt", 0) or 0)
         malformed = (side == "LONG" and amount < 0) or (side == "SHORT" and amount > 0)
+        symbol_orders = orders_by_symbol[symbol]
+        if symbol_orders is None and not malformed:
+            # A sign mismatch is known from the position row alone, so it stays
+            # a violation; everything else needs the orders.
+            result.append(_unknown_exchange_status(symbol, side))
+            unknown += 1
+            continue
         matching = [
             o
-            for o in orders_by_symbol.get(symbol, [])
+            for o in symbol_orders or []
             if str(o.get("positionSide", side)).upper() in {side, "BOTH"}
         ]
         sl = next((o for o in matching if _protective_order_flags(o, side)[0]), None)
@@ -218,6 +280,7 @@ async def _check_exchange_positions(
         violation_count=violations,
         alarms_emitted=violations,
         positions=result,
+        unknown_count=unknown,
     )
 
 

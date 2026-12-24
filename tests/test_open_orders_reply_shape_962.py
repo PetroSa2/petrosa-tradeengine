@@ -21,9 +21,13 @@ from tests.binance_futures_fake import (
     pin_binance_module,
 )
 from tradeengine.dispatcher import OCOManager
+from tradeengine.exchange.binance import _checked_order_list
 from tradeengine.metrics import open_orders_bad_reply_total  # noqa
 from tradeengine.position_manager import PositionManager
-from tradeengine.position_reconciler import PositionReconciler
+from tradeengine.position_reconciler import (
+    PositionReconciler,
+    unhedged_check_skipped_total,
+)
 
 SYMBOL = "BTCUSDT"
 BAD_REPLIES: list[Any] = [
@@ -32,6 +36,9 @@ BAD_REPLIES: list[Any] = [
     {},
     None,
     [1],
+    # #965: an error object inside the list, alone and beside a real order.
+    [{"code": -1003, "msg": "Too many requests"}],
+    [{"algoId": 1, "orderId": 1}, {"code": -1003, "msg": "Too many requests"}],
 ]
 
 
@@ -148,6 +155,8 @@ async def test_reconciler_failed_algo_read_is_not_unhedged(bad: Any) -> None:
     exchange = make_exchange(_client_with_replies([], bad))
     stub = SimpleNamespace(_exchange=exchange)
     positions = {(SYMBOL, "LONG"): {"positionAmt": "1", "positionSide": "LONG"}}
+    skipped = unhedged_check_skipped_total.labels(symbol=SYMBOL)
+    before = skipped._value.get()
 
     unhedged, orders = await PositionReconciler._detect_unhedged_for(
         stub,  # type: ignore[arg-type]
@@ -156,6 +165,7 @@ async def test_reconciler_failed_algo_read_is_not_unhedged(bad: Any) -> None:
 
     assert unhedged == []
     assert SYMBOL not in orders
+    assert skipped._value.get() == before + 1
 
 
 @pytest.mark.asyncio
@@ -164,9 +174,25 @@ async def test_reconciler_real_empty_reply_is_still_unhedged() -> None:
     stub = SimpleNamespace(_exchange=exchange)
     positions = {(SYMBOL, "LONG"): {"positionAmt": "1", "positionSide": "LONG"}}
 
+    skipped = unhedged_check_skipped_total.labels(symbol=SYMBOL)
+    before = skipped._value.get()
+
     unhedged, _ = await PositionReconciler._detect_unhedged_for(
         stub,  # type: ignore[arg-type]
         positions,
     )
 
     assert [d["category"] for d in unhedged] == ["unhedged"]
+    assert skipped._value.get() == before
+
+
+def test_error_item_reports_its_own_code_and_message() -> None:
+    reply = [{"algoId": 1}, {"code": -1003, "msg": "Too many requests"}]
+    with pytest.raises(ValueError) as caught:
+        _checked_order_list(reply, "openAlgoOrders")
+    assert "code=-1003, msg=Too many requests" in str(caught.value)
+
+
+def test_order_that_carries_a_code_field_is_still_an_order() -> None:
+    reply = [{"orderId": 7, "code": 200}, {"algoId": 8, "code": "200"}]
+    assert _checked_order_list(reply, "openOrders") == reply

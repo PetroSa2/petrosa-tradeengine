@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -172,3 +173,63 @@ async def test_joined_quantity_sum_must_equal_the_fill_exactly(monkeypatch):
     short[1]["qty"] = "0.005"  # closed row entered 0.013, so 0.013 + 0.028 != 0.042
     monkeypatch.setattr(f"{__name__}.TRADES", short)
     assert _refused(await _run(_rows()))
+
+
+# The flattening SELL fill in TRADES.
+FILL_TIME = datetime(2026, 12, 22, 21, 39, 23, 48000, tzinfo=UTC)
+JOIN_LOG = "joined by the algo-id window"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("gap_ms", "joins"), [(60_000, True), (60_001, False)])
+async def test_join_window_boundary_is_exactly_60s(gap_ms, joins):
+    rows = _rows()
+    rows[0]["exit_time"] = FILL_TIME + timedelta(milliseconds=gap_ms)
+    calls = await _run(rows)
+    assert set(calls) == {"2c226910", "4b3bbb84"}
+    if joins:
+        assert all(c["pnl_unknown"] is False for c in calls.values())
+    else:
+        assert _refused(calls)
+
+
+@pytest.mark.asyncio
+async def test_sibling_with_known_pnl_is_not_joined():
+    rows = _rows()
+    rows[0]["pnl_unknown"] = False
+    calls = await _run(rows)
+    assert set(calls) == {"2c226910", "4b3bbb84"}
+    assert _refused(calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_reason", ["manual", None])
+async def test_sibling_not_closed_by_a_protective_leg_is_not_joined(close_reason):
+    rows = _rows()
+    rows[0]["close_reason"] = close_reason
+    calls = await _run(rows)
+    assert set(calls) == {"2c226910", "4b3bbb84"}
+    assert _refused(calls)
+
+
+@pytest.mark.asyncio
+async def test_algo_window_join_is_logged_with_ids_and_gap(caplog):
+    with caplog.at_level(logging.WARNING, logger="tradeengine.open_row_reconciler"):
+        await _run(_rows())
+    lines = [r.getMessage() for r in caplog.records if JOIN_LOG in r.getMessage()]
+    assert len(lines) == 1
+    for part in (
+        "row 8c765199 ",
+        "exit_order_id=1000000339212335",
+        "flattening_order=16905824323",
+        "gap_ms=1947",
+    ):
+        assert part in lines[0]
+
+
+@pytest.mark.asyncio
+async def test_join_by_matching_order_id_is_not_logged_as_a_window_join(caplog):
+    with caplog.at_level(logging.WARNING, logger="tradeengine.open_row_reconciler"):
+        calls = await _run(_rows(algo_exit_id="16905824323"))
+    assert all(c["pnl_unknown"] is False for c in calls.values())
+    assert not [r for r in caplog.records if JOIN_LOG in r.getMessage()]

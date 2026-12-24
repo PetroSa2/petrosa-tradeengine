@@ -801,6 +801,7 @@ class PositionReconciler:
             return [], {}
         symbols = {symbol for symbol, _ in binance_positions.keys()}
         orders_by_symbol: dict[str, list[dict[str, Any]]] = {}
+        failed_symbols: set[str] = set()
         for symbol in symbols:
             try:
                 orders = await self._exchange.get_open_algo_orders(symbol=symbol)
@@ -810,11 +811,16 @@ class PositionReconciler:
                     "skipping unhedged check for this symbol",
                     symbol,
                 )
-                orders = []
+                # Unknown, not "no orders": leave the symbol out of the check.
+                failed_symbols.add(symbol)
+                continue
             orders_by_symbol[symbol] = orders or []
-        return detect_unhedged_positions(
-            binance_positions, orders_by_symbol
-        ), orders_by_symbol
+        checked = {
+            key: pos
+            for key, pos in binance_positions.items()
+            if key[0] not in failed_symbols
+        }
+        return detect_unhedged_positions(checked, orders_by_symbol), orders_by_symbol
 
     # ------------------------------------------------------------------
     # Alert / evaluator helpers

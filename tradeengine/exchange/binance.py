@@ -30,6 +30,7 @@ from binance.exceptions import BinanceAPIException
 
 from contracts.order import TradeOrder
 from shared.constants import MAX_RETRY_ATTEMPTS, RETRY_BACKOFF_MULTIPLIER, RETRY_DELAY
+from tradeengine.metrics import open_orders_bad_reply_total
 from tradeengine.minimum_order import FALLBACK_MARGIN, minimum_quantity
 from tradeengine.protective_leg_mode import CLOSE_POSITION, protective_leg_mode
 from tradeengine.services.rate_monitor import RateLimitMonitor
@@ -51,6 +52,31 @@ _USER_TRADES_RETENTION_MS = 180 * 24 * 60 * 60 * 1000
 # (preventing the -4130 duplicate-closePosition storm). python-binance's enums
 # do not expose this value, so it is defined here.
 TIME_IN_FORCE_GTE_GTC = "GTE_GTC"
+
+
+_BAD_REPLY_SEEN: set[tuple[str, str]] = set()
+
+
+def _checked_order_list(reply: Any, endpoint: str) -> list[dict[str, Any]]:
+    """Return an open-orders reply only if it is a list of objects.
+
+    An empty list is the only "nothing open" answer. Anything else (an error
+    object, a string, None, an empty object) is UNKNOWN and raises, so callers
+    keep their state and retry instead of treating it as "no orders".
+    """
+    if isinstance(reply, list) and all(isinstance(o, dict) for o in reply):
+        return reply
+    open_orders_bad_reply_total.labels(endpoint=endpoint).inc()
+    kind = type(reply).__name__
+    code = msg = None
+    if isinstance(reply, dict):
+        code = reply.get("code")
+        msg = str(reply.get("msg"))[:200] if reply.get("msg") is not None else None
+    detail = f"{endpoint}: unexpected reply type {kind} (code={code}, msg={msg})"
+    log = logger.debug if (endpoint, kind) in _BAD_REPLY_SEEN else logger.warning
+    _BAD_REPLY_SEEN.add((endpoint, kind))
+    log(detail)
+    raise ValueError(detail)
 
 
 class BinanceFuturesExchange:
@@ -2678,7 +2704,7 @@ class BinanceFuturesExchange:
                 data=params,
             )
             await self._capture_rate_limit_response()
-            return cast(list[dict[str, Any]], orders) if orders else []
+            return _checked_order_list(orders, "openAlgoOrders")
         except Exception as e:
             self._record_rate_limit_error(e)
             # #600: was "return []" — indistinguishable from "genuinely zero
@@ -2701,7 +2727,7 @@ class BinanceFuturesExchange:
                 self.client.futures_get_open_orders, symbol=symbol
             )
             await self._capture_rate_limit_response()
-            return list(orders)
+            return list(_checked_order_list(orders, "openOrders"))
         except Exception as error:
             self._record_rate_limit_error(error)
             raise
@@ -2738,7 +2764,9 @@ class BinanceFuturesExchange:
                 self.client.futures_get_open_orders, symbol=symbol
             )
             await self._capture_rate_limit_response()
-            order_ids = {str(o["orderId"]) for o in std_orders}
+            order_ids = {
+                str(o["orderId"]) for o in _checked_order_list(std_orders, "openOrders")
+            }
 
             # 2. Get algo open orders. #601: get_open_algo_orders (fixed by
             # #600) now raises on its own failure instead of returning [];

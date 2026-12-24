@@ -173,6 +173,83 @@ async def test_exchange_truth_marks_sign_mismatch_malformed():
     assert response.positions[0].status == "malformed"
 
 
+class _FailingExchangeTruth(_ExchangeTruth):
+    """Order or position reads raise, as on a 5xx or an error reply (#965)."""
+
+    def __init__(self, positions, orders, fail_on, fail_symbol="BTCUSDT"):
+        super().__init__(positions, orders)
+        self.fail_on = fail_on
+        self.fail_symbol = fail_symbol
+
+    async def get_position_info(self):
+        if self.fail_on == "positions":
+            raise RuntimeError("position read failed")
+        return await super().get_position_info()
+
+    async def get_open_orders(self, symbol=None):
+        if self.fail_on == "standard" and symbol == self.fail_symbol:
+            raise ValueError("openOrders: unexpected reply type dict")
+        return await super().get_open_orders(symbol)
+
+    async def get_open_algo_orders(self, symbol=None):
+        if self.fail_on == "algo" and symbol == self.fail_symbol:
+            raise ValueError("openAlgoOrders: unexpected reply type dict")
+        return await super().get_open_algo_orders(symbol)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_on", ["standard", "algo"])
+async def test_exchange_truth_order_read_error_is_unknown_for_that_symbol(fail_on):
+    positions = [
+        {"symbol": "BTCUSDT", "positionAmt": "1", "positionSide": "LONG"},
+        {"symbol": "BTCUSDT", "positionAmt": "-1", "positionSide": "SHORT"},
+        {"symbol": "ETHUSDT", "positionAmt": "1", "positionSide": "LONG"},
+    ]
+    exchange = _FailingExchangeTruth(positions, [], fail_on)
+    response = await check_position_stops(
+        MagicMock(), MagicMock(), exchange, MagicMock()
+    )
+    assert [p.status for p in response.positions] == [
+        "unknown",
+        "unknown",
+        "unprotected",
+    ]
+    assert response.total_checked == 3
+    assert response.unknown_count == 2
+    assert response.healthy_count == 0
+    assert response.violation_count == 1
+    assert response.alarms_emitted == 1
+
+
+@pytest.mark.asyncio
+async def test_exchange_truth_sign_mismatch_stays_a_violation_on_read_error():
+    exchange = _FailingExchangeTruth(
+        [{"symbol": "BTCUSDT", "positionAmt": "-1", "positionSide": "LONG"}],
+        [],
+        "algo",
+    )
+    response = await check_position_stops(
+        MagicMock(), MagicMock(), exchange, MagicMock()
+    )
+    assert response.positions[0].status == "malformed"
+    assert response.violation_count == 1
+    assert response.unknown_count == 0
+
+
+@pytest.mark.asyncio
+async def test_exchange_truth_position_read_error_is_unknown_not_empty():
+    spm, pc, _, pub = _mocks(memory=[_pos()])
+    exchange = _FailingExchangeTruth([], [], "positions")
+    response = await check_position_stops(spm, pc, exchange, pub)
+    assert [p.status for p in response.positions] == ["unknown"]
+    assert response.unknown_count == 1
+    assert response.violation_count == 0
+    assert response.healthy_count == 0
+    # No fallback to stored positions: that path can remediate.
+    spm.get_all_open_strategy_positions.assert_not_called()
+    spm.close_strategy_position.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_exchange_truth_ignores_empty_store():
     exchange = _ExchangeTruth(

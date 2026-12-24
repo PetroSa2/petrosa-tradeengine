@@ -62,16 +62,29 @@ def _checked_order_list(reply: Any, endpoint: str) -> list[dict[str, Any]]:
 
     An empty list is the only "nothing open" answer. Anything else (an error
     object, a string, None, an empty object) is UNKNOWN and raises, so callers
-    keep their state and retry instead of treating it as "no orders".
+    keep their state and retry instead of treating it as "no orders". The same
+    holds for an error object inside the list: an item with a ``code`` and
+    neither ``orderId`` nor ``algoId`` is not an order (#965).
     """
+    error_item: dict[str, Any] | None = None
     if isinstance(reply, list) and all(isinstance(o, dict) for o in reply):
-        return reply
+        error_item = next(
+            (
+                o
+                for o in reply
+                if "code" in o and "orderId" not in o and "algoId" not in o
+            ),
+            None,
+        )
+        if error_item is None:
+            return reply
     open_orders_bad_reply_total.labels(endpoint=endpoint).inc()
-    kind = type(reply).__name__
+    kind = type(reply).__name__ if error_item is None else "list with error item"
+    source = reply if error_item is None else error_item
     code = msg = None
-    if isinstance(reply, dict):
-        code = reply.get("code")
-        msg = str(reply.get("msg"))[:200] if reply.get("msg") is not None else None
+    if isinstance(source, dict):
+        code = source.get("code")
+        msg = str(source.get("msg"))[:200] if source.get("msg") is not None else None
     detail = f"{endpoint}: unexpected reply type {kind} (code={code}, msg={msg})"
     log = logger.debug if (endpoint, kind) in _BAD_REPLY_SEEN else logger.warning
     _BAD_REPLY_SEEN.add((endpoint, kind))

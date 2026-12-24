@@ -48,6 +48,14 @@ reconciliation_divergences_total = Counter(
     ["category", "symbol"],
 )
 
+# #965: a failed algo-order read leaves the symbol out of the unhedged check.
+# `symbol` is bounded to symbols with an open exchange position.
+unhedged_check_skipped_total = Counter(
+    "tradeengine_position_reconciliation_unhedged_check_skipped_total",
+    "Symbols left out of the unhedged check because the algo-order read failed",
+    ["symbol"],
+)
+
 # AC3 / FR21: execution-evaluator verdict (0 = healthy, 1 = unhealthy)
 reconciliation_evaluator_verdict = Gauge(
     "tradeengine_position_reconciliation_evaluator_verdict",
@@ -813,6 +821,7 @@ class PositionReconciler:
                 )
                 # Unknown, not "no orders": leave the symbol out of the check.
                 failed_symbols.add(symbol)
+                unhedged_check_skipped_total.labels(symbol=symbol).inc()
                 continue
             orders_by_symbol[symbol] = orders or []
         checked = {

@@ -30,6 +30,7 @@ from shared.distributed_lock import (
     distributed_lock_manager,
 )
 from shared.logger import get_logger
+from shared.position_identity import known_strategy
 from tradeengine import pending_entries as pending_entries_module
 from tradeengine.commission_rates import commission_rates
 from tradeengine.entry_fills import EntryFillAggregator
@@ -2620,6 +2621,12 @@ class OCOManager:
                         f"{'unknown' if pnl is None else f'${pnl:,.2f}'}"
                     )
 
+                    position_manager = getattr(dispatcher, "position_manager", None)
+                    if known_strategy(strategy_id) is None:
+                        strategy_id = await self._closing_strategy_id(
+                            closure, owning_oco.get("position_id"), position_manager
+                        )
+
                     # #531: publish a `filled` execution event for the OCO exit.
                     # This is the only place with the real exit fill (price, qty,
                     # PnL) fetched from futures_get_order. Best-effort: a NATS or
@@ -2653,7 +2660,7 @@ class OCOManager:
                         fee=order_details.get("commission"),
                         fee_asset=order_details.get("commission_asset"),
                         trade_id=str(order_details.get("trade_id", "")) or None,
-                        closed_by_strategy_id=str(strategy_id),
+                        closed_by_strategy_id=known_strategy(strategy_id),
                         trigger_price=(
                             (strategy_pos or {}).get(
                                 "stop_loss_price"
@@ -2668,7 +2675,6 @@ class OCOManager:
                     # Persist the real exchange fill against the durable position
                     # row. The strategy-position id is only a virtual attribution
                     # key, while OCO ``position_id`` is the MySQL row key.
-                    position_manager = getattr(dispatcher, "position_manager", None)
                     if owning_oco.get("position_id") and position_manager is not None:
                         await position_manager.record_position_close(
                             position_id=str(owning_oco["position_id"]),
@@ -2682,7 +2688,7 @@ class OCOManager:
                             else None,
                             trade_id=str(order_details.get("trade_id", "")) or None,
                             fee_asset=order_details.get("commission_asset"),
-                            closed_by_strategy_id=str(strategy_id),
+                            closed_by_strategy_id=known_strategy(strategy_id),
                             pnl_unknown=pnl_unknown,
                         )
 
@@ -2769,6 +2775,28 @@ class OCOManager:
             )
             raise
 
+    async def _closing_strategy_id(
+        self, closure: Any, position_id: Any, position_manager: Any
+    ) -> str:
+        """The strategy of a closed OCO position the engine does not know in memory (#969).
+
+        "unknown" when neither the closed strategy position nor the position row names one. Never raises: the
+        paired-leg cancel still has to run after this.
+        """
+        found = known_strategy((closure or {}).get("strategy_id"))
+        if found is None and position_id and position_manager is not None:
+            try:
+                found = known_strategy(
+                    await position_manager.position_strategy_id(str(position_id))
+                )
+            except Exception as read_error:
+                self.logger.warning(
+                    "Strategy of position %s not readable at OCO close: %s",
+                    position_id,
+                    read_error,
+                )
+        return found or "unknown"
+
     async def _emit_oco_exit_filled_event(
         self,
         *,
@@ -2783,7 +2811,7 @@ class OCOManager:
         fee: float | None = None,
         fee_asset: str | None = None,
         trade_id: str | None = None,
-        closed_by_strategy_id: str = "unknown",
+        closed_by_strategy_id: str | None = None,
         trigger_price: float | None = None,
         exit_key_order_id: str | None = None,
         stream_trade_ids: list[str] | None = None,
@@ -8413,9 +8441,7 @@ class Dispatcher:
                         ),
                         trade_id=str(close_result.get("trade_id", "")) or None,
                         fee_asset=close_result.get("commission_asset"),
-                        closed_by_strategy_id=str(
-                            close_result.get("strategy_id", "unknown")
-                        ),
+                        closed_by_strategy_id=close_result.get("strategy_id"),
                     )
                     self.logger.info("✅ POSITION RECORD UPDATED")
                 except Exception as e:

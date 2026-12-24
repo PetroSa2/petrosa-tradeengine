@@ -1,10 +1,15 @@
-"""A position write never replaces a known strategy_id or decision_id with "not known" (#961)."""
+"""A position write never replaces a known strategy or decision with "not known" (#961, #969)."""
 
 from collections.abc import Mapping
 from typing import Any
 
-_IDENTITY_FIELDS = ("strategy_id", "decision_id")
+_IDENTITY_FIELDS = ("strategy_id", "decision_id", "closed_by_strategy_id")
 _NOT_KNOWN = (None, "", "unknown")
+
+
+def known_strategy(value: Any) -> str | None:
+    """*value* when it names a strategy, else None."""
+    return value if isinstance(value, str) and value not in _NOT_KNOWN else None
 
 
 def unknown_identity_fields(fields: Mapping[str, Any]) -> list[str]:

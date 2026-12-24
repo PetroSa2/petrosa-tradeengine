@@ -5,6 +5,7 @@ import logging
 from datetime import UTC, datetime
 
 from shared.position_identity import (
+    known_strategy,
     unknown_identity_fields,
     without_identity_downgrade,
 )
@@ -253,6 +254,12 @@ class TradingStoreClient:
         except TimeoutError as exc:
             raise APIError("position identity read timed out") from exc
         return row or {}
+
+    async def stored_strategy_id(self, position_id: str) -> str | None:
+        """The real strategy on the stored row, None when it has none. Raises when it cannot be read in time."""
+        return known_strategy(
+            (await self._stored_identity(position_id)).get("strategy_id")
+        )
 
     @staticmethod
     def _behind_queue(

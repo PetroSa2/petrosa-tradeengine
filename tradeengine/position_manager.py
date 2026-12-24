@@ -25,6 +25,7 @@ from shared.constants import (
     UTC,
 )
 from shared.fees import fee_cost_usdt
+from shared.position_identity import known_strategy, without_identity_downgrade
 from shared.trading_store_client import trading_store
 from tradeengine.entry_fills import EntryFillAggregator
 from tradeengine.exchange_truth_store import ExchangeTruthStore
@@ -1605,6 +1606,21 @@ class PositionManager:
             pnl_unknown=bool(exit_result.get("pnl_unknown", False)),
         )
 
+    async def position_strategy_id(self, position_id: str) -> str | None:
+        """The position's real strategy: from memory, else from the stored row (#969).
+
+        None when the row names none. Raises when memory does not know and the row cannot be read in time.
+        """
+        record = self.position_records.get(position_id)
+        strategy_id = known_strategy((record or {}).get("strategy_id"))
+        if strategy_id is None:
+            strategy_id = known_strategy(
+                await position_client.stored_strategy_id(position_id)
+            )
+            if record is not None and strategy_id is not None:
+                record["strategy_id"] = strategy_id
+        return strategy_id
+
     async def record_position_close(
         self,
         position_id: str,
@@ -1757,7 +1773,7 @@ class PositionManager:
                 "fee_status": "known" if fee_known else "unknown",
                 "fee_asset": fee_asset,
                 "strategy_id": record.get("strategy_id", "unknown"),
-                "closed_by_strategy_id": closed_by_strategy_id
+                "closed_by_strategy_id": known_strategy(closed_by_strategy_id)
                 or record.get("strategy_id", "unknown"),
                 "trade_id": trade_id,
             }
@@ -1770,6 +1786,24 @@ class PositionManager:
             if exit_order_id:
                 self._recorded_exit_order_ids.add(str(exit_order_id))
                 self._recorded_exit_fill_keys.add(fill_key)
+
+            # Only now, with the fill marked as recorded: a second report of it must not pass during this read.
+            if known_strategy(record.get("strategy_id")) is None:
+                try:
+                    owner = await self.position_strategy_id(position_id)
+                except Exception as read_error:
+                    logger.warning(
+                        "Strategy of position %s not readable at close (%s); left out of the write",
+                        position_id,
+                        read_error,
+                    )
+                    update_data = without_identity_downgrade(update_data)
+                else:
+                    if owner is not None:
+                        update_data["strategy_id"] = owner
+                        if known_strategy(update_data["closed_by_strategy_id"]) is None:
+                            update_data["closed_by_strategy_id"] = owner
+                            record["closed_by_strategy_id"] = owner
 
             try:
                 result = await position_client.update_position(position_id, update_data)

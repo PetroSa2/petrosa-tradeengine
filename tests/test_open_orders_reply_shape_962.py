@@ -188,8 +188,9 @@ async def test_reconciler_real_empty_reply_is_still_unhedged() -> None:
 
 def test_error_item_reports_its_own_code_and_message() -> None:
     reply = [{"algoId": 1}, {"code": -1003, "msg": "Too many requests"}]
-    with pytest.raises(ValueError, match=r"code=-1003, msg=Too many requests"):
+    with pytest.raises(ValueError) as caught:
         _checked_order_list(reply, "openAlgoOrders")
+    assert "code=-1003, msg=Too many requests" in str(caught.value)
 
 
 def test_order_that_carries_a_code_field_is_still_an_order() -> None:

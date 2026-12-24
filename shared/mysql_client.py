@@ -13,6 +13,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from shared.constants import UTC
+from shared.position_identity import without_identity_downgrade
 from shared.retry import PersistResult, is_transient_error
 from tradeengine.services.data_manager_client import (
     APIError,
@@ -295,6 +296,8 @@ class DataManagerPositionClient:
         )
         if diverted is not None:
             return diverted
+        # The close writes the whole in-memory row; the insert already stored its identity (#961).
+        update_data = without_identity_downgrade(update_data)
         return await self._update_dedicated(
             "strategy_positions",
             "strategy_position_id",

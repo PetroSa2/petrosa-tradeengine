@@ -1,12 +1,20 @@
 """Typed client for the MongoDB-backed trading state exposed by data-manager."""
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 
+from shared.position_identity import (
+    unknown_identity_fields,
+    without_identity_downgrade,
+)
 from shared.retry import PersistResult, is_transient_error
 from tradeengine.services.data_manager_client import APIError, DataManagerClient
 
 logger = logging.getLogger(__name__)
+
+# Only a write that carries an unknown strategy or decision reads the row first; it must not hold a close up.
+_IDENTITY_READ_SECONDS = 2.0
 
 
 class TradingStoreClient:
@@ -196,6 +204,12 @@ class TradingStoreClient:
         if diverted is not None:
             return diverted
         try:
+            if unknown_identity_fields(position):
+                # The row may be new, and MySQL needs a strategy_id on it, so "unknown" is dropped only when
+                # the stored row knows better. A failed read fails the write: the caller retries it.
+                position = without_identity_downgrade(
+                    position, await self._stored_identity(position_id)
+                )
             response = await self.data_manager_client._client.upsert_one(
                 database="mongodb",
                 collection="positions",
@@ -230,6 +244,16 @@ class TradingStoreClient:
                 position_id=position_id,
             )
 
+    async def _stored_identity(self, position_id: str) -> dict[str, object]:
+        """The stored row, {} when there is none. Raises when it cannot be read in time."""
+        try:
+            row = await asyncio.wait_for(
+                self.get_position(position_id), _IDENTITY_READ_SECONDS
+            )
+        except TimeoutError as exc:
+            raise APIError("position identity read timed out") from exc
+        return row or {}
+
     @staticmethod
     def _behind_queue(
         operation: str, position_id: str, data: dict[str, object], symbol: str = ""
@@ -249,6 +273,18 @@ class TradingStoreClient:
         diverted = self._behind_queue("update_position", position_id, dict(fields))
         if diverted is not None:
             return diverted
+        if unknown_identity_fields(fields):
+            stored: dict[str, object] | None
+            try:
+                stored = await self._stored_identity(position_id)
+            except Exception as exc:
+                logger.warning(
+                    "Stored identity of position %s not readable (%s); unknown identity left out",
+                    position_id,
+                    exc,
+                )
+                stored = None
+            fields = without_identity_downgrade(fields, stored)
         try:
             await self.data_manager_client._client.request(
                 "PATCH", f"/api/v1/trading/positions/{position_id}", json=fields

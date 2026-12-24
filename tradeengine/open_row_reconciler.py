@@ -177,10 +177,12 @@ def plan_rows(
 _ALGO_JOIN_WINDOW_MS = 60_000
 
 
-def _closed_by_unresolved_algo_leg(
+def _unresolved_algo_leg_gap_ms(
     record: dict[str, Any], trades: list[dict[str, Any]], last_fill: dict[str, Any]
-) -> bool:
+) -> int | None:
     """te#955: a protective leg closed the row but its fill order id was never resolved.
+
+    Returns the ms between the flattening fill and the row's exit, or None when it must not join.
 
     The row then carries the conditional (algo) id as ``exit_order_id`` and no price. It joins the
     group only if that id is no order of any fill, and it closed 0 to 60 s after the flattening
@@ -190,12 +192,13 @@ def _closed_by_unresolved_algo_leg(
         "stop_loss",
         "take_profit",
     ):
-        return False
+        return None
     if str(record.get("exit_order_id")) in {str(t.get("orderId")) for t in trades}:
-        return False
+        return None
     fill_ms = position_open_ms({"entry_time": last_fill.get("time")}) or 0
     exit_ms = position_open_ms({"entry_time": record.get("exit_time")}) or 0
-    return 0 <= exit_ms - fill_ms <= _ALGO_JOIN_WINDOW_MS if fill_ms else False
+    gap_ms = exit_ms - fill_ms
+    return gap_ms if fill_ms and 0 <= gap_ms <= _ALGO_JOIN_WINDOW_MS else None
 
 
 class OpenRowReconciler:
@@ -711,11 +714,21 @@ class OpenRowReconciler:
         flattening_order = str(last.get("orderId"))
         joined: set[str] = set()
         for record in closed:
-            if str(record.get("exit_order_id")) != flattening_order and not (
-                _closed_by_unresolved_algo_leg(record, trades, last)
-            ):
-                continue
             pid = str(record.get("position_id"))
+            if str(record.get("exit_order_id")) != flattening_order:
+                gap_ms = _unresolved_algo_leg_gap_ms(record, trades, last)
+                if gap_ms is None:
+                    continue
+                logger.warning(
+                    "OpenRowReconciler: %s %s row %s joined by the algo-id window: "
+                    "exit_order_id=%s flattening_order=%s gap_ms=%d",
+                    plan.symbol,
+                    plan.side,
+                    pid,
+                    record.get("exit_order_id"),
+                    flattening_order,
+                    gap_ms,
+                )
             raw = record.get("entry_quantity", record.get("original_quantity"))
             try:
                 entry_quantity = float(raw) if raw is not None else 0.0

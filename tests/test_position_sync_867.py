@@ -589,3 +589,10 @@ async def test_partially_closed_record_is_patched():
     pm.position_records["p0"]["status"] = "partially_closed"
     updated = []
     assert await _run_pass(pm, updated) == ["p0"]
+
+
+def test_default_sync_budget_covers_measured_patch_tail_971():
+    """data-manager PATCH took up to 3 s (#971); the default budget must cover it."""
+    from shared.config import Settings
+
+    assert Settings().te_position_sync_budget_s >= 3.0

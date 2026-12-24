@@ -96,10 +96,9 @@ class Settings(BaseSettings):
     prometheus_enabled: bool = True
     health_check_interval: int = 30
     te_entry_persist_timeout_seconds: float = 1.0
-    # Position store sync (#867). Budget per position call pair; the 2.0 s value is a
-    # labelled fallback (the former whole-sync budget) until measured
-    # data-manager latency is available from tradeengine_position_sync_duration_seconds.
-    te_position_sync_budget_s: float = 2.0
+    # Position store sync (#867, #971). Budget per position call. Measured data-manager PATCH
+    # latency (437 calls): mean 0.37 s, 432 under 2 s, all under 3 s, so 2.0 s timed out the tail.
+    te_position_sync_budget_s: float = 4.0
     te_position_sync_concurrency: int = 5
     # An unchanged position is re-sent only after this many seconds (#867).
     # Each record refreshes at 0.5 to 1.0 x this age; at most this many due

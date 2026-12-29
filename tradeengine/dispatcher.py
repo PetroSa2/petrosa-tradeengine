@@ -2376,10 +2376,109 @@ class OCOManager:
             algo_order = algo_order[0] if algo_order else {}
         actual_order_id = algo_order.get("actualOrderId")
         if not actual_order_id:
-            raise LookupError(f"algo order {filled_order_id} has no actualOrderId")
+            # #981: the child order is not linked on the algo reply (yet). Read it once more, then find
+            # the exit through the exchange's own trades; None of this ever guesses.
+            reread = client._request_futures_api(
+                "get",
+                "algoOrder",
+                signed=True,
+                data={"symbol": symbol, "algoId": filled_order_id},
+            )
+            if isinstance(reread, list):
+                reread = reread[0] if reread else {}
+            actual_order_id = (reread or {}).get("actualOrderId")
+            if not actual_order_id:
+                details = self._resolve_algo_exit_from_trades(
+                    symbol, filled_order_id, {**algo_order, **(reread or {})}
+                )
+                if details.get("orderId"):
+                    owning_oco["exit_actual_order"] = (
+                        str(filled_order_id),
+                        str(details["orderId"]),
+                    )
+                return details
         # #977: kept, so a failed read of the order itself does not lose the exact order id.
         owning_oco["exit_actual_order"] = (str(filled_order_id), str(actual_order_id))
         return client.futures_get_order(symbol=symbol, orderId=actual_order_id)
+
+    def _resolve_algo_exit_from_trades(
+        self, symbol: str, algo_id: str, algo_order: dict[str, Any]
+    ) -> dict[str, Any]:
+        """#981: find the exit order of a triggered algo leg that has no ``actualOrderId``.
+
+        Accepts only one exchange order: a trade of the algo's closing side (and position side) within
+        60 s after the trigger, whose order is a FILLED reduce-only or close-position order of the algo's own type, while the algo shows as triggered. Two or no
+        such orders raise ``LookupError`` (the close stays ``pnl_unknown``, never a guessed number).
+        shortcut: a manual exit of the same side in that window makes it ambiguous, so it stays unknown.
+        """
+        client = self.exchange.client
+        try:
+            trigger_ms = int(
+                algo_order.get("triggerTime") or algo_order.get("updateTime") or 0
+            )
+        except (TypeError, ValueError):
+            trigger_ms = 0
+        side = str(algo_order.get("side") or "").upper()
+        if trigger_ms <= 0 or side not in ("BUY", "SELL"):
+            raise LookupError(
+                f"algo order {algo_id} has no actualOrderId and no trigger time or side"
+            )
+        if str(algo_order.get("algoStatus") or "").upper() not in (
+            "TRIGGERING",
+            "TRIGGERED",
+            "FINISHED",
+        ):
+            raise LookupError(f"algo order {algo_id} is not shown as triggered")
+        position_side = str(algo_order.get("positionSide") or "").upper()
+        trades = client.futures_account_trades(
+            symbol=symbol,
+            startTime=trigger_ms - 2000,
+            endTime=trigger_ms + 60000,
+        )
+        by_order: dict[str, list[dict[str, Any]]] = {}
+        for trade in trades if isinstance(trades, list) else []:
+            if str(trade.get("side") or "").upper() != side:
+                continue
+            ps = str(trade.get("positionSide") or "").upper()
+            if position_side not in ("", "BOTH") and ps not in ("", position_side):
+                continue
+            if trade.get("orderId") in (None, ""):
+                continue
+            by_order.setdefault(str(trade["orderId"]), []).append(trade)
+        if len(by_order) != 1:
+            raise LookupError(
+                f"algo order {algo_id} has no actualOrderId and {len(by_order)} "
+                "candidate exit orders in its trigger window"
+            )
+        order_id, fills = next(iter(by_order.items()))
+        details = client.futures_get_order(symbol=symbol, orderId=order_id)
+        closes = details.get("closePosition") or details.get("reduceOnly")
+        algo_type = str(algo_order.get("orderType") or "").upper()
+        order_type = {
+            str(v).upper() for v in (details.get("type"), details.get("origType")) if v
+        }
+        if (
+            details.get("status") != "FILLED"
+            or not closes
+            or not algo_type
+            or algo_type not in order_type
+        ):
+            # a manual reduce-only close of another type is not this leg's order
+            raise LookupError(
+                f"algo order {algo_id}: candidate order {order_id} is not a filled exit"
+            )
+        assets = {str(t.get("commissionAsset") or "") for t in fills}
+        if len(assets) == 1 and "" not in assets:
+            try:
+                details = {
+                    **details,
+                    "commission": sum(float(t["commission"]) for t in fills),
+                    "commission_asset": next(iter(assets)),
+                    "trade_id": fills[-1].get("id"),
+                }
+            except (KeyError, TypeError, ValueError):
+                pass  # no exact fee: the fee stays unknown, the price and pnl are still exact
+        return details
 
     def note_exit_rp(
         self,

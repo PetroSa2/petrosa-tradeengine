@@ -86,14 +86,16 @@ def test_late_actual_order_id_on_second_read_is_used():
 )
 def test_no_unique_exit_stays_unknown(trades):
     oco, _ = _oco(trades)
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError) as excinfo:
         _fetch(oco)
+    assert excinfo.type is LookupError
 
 
 def test_candidate_that_is_not_a_filled_exit_stays_unknown():
     oco, _ = _oco([_trade(555)], order={**ORDER, "closePosition": False})
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError) as excinfo:
         _fetch(oco)
+    assert excinfo.type is LookupError
 
 
 def test_no_trigger_time_stays_unknown():
@@ -114,15 +116,17 @@ def test_lone_manual_close_of_another_type_stays_unknown():
     oco, _ = _oco(
         [_trade(555)], order={**ORDER, "type": "MARKET", "origType": "MARKET"}
     )
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError) as excinfo:
         _fetch(oco)
+    assert excinfo.type is LookupError
 
 
 def test_algo_without_order_type_stays_unknown():
     algo = {k: v for k, v in ALGO.items() if k != "orderType"}
     oco, _ = _oco([_trade(555)], algo=algo, order={**ORDER, "type": "MARKET"})
-    with pytest.raises(LookupError):
+    with pytest.raises(LookupError) as excinfo:
         _fetch(oco)
+    assert excinfo.type is LookupError
 
 
 def test_algo_that_is_not_triggered_stays_unknown():

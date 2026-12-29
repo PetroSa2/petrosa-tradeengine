@@ -2455,12 +2455,12 @@ class OCOManager:
         closes = details.get("closePosition") or details.get("reduceOnly")
         algo_type = str(algo_order.get("orderType") or "").upper()
         order_type = {
-            str(details.get("type") or "").upper(),
-            str(details.get("origType") or "").upper(),
+            str(v).upper() for v in (details.get("type"), details.get("origType")) if v
         }
         if (
             details.get("status") != "FILLED"
             or not closes
+            or not algo_type
             or algo_type not in order_type
         ):
             # a manual reduce-only close of another type is not this leg's order

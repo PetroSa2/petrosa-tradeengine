@@ -118,6 +118,13 @@ def test_lone_manual_close_of_another_type_stays_unknown():
         _fetch(oco)
 
 
+def test_algo_without_order_type_stays_unknown():
+    algo = {k: v for k, v in ALGO.items() if k != "orderType"}
+    oco, _ = _oco([_trade(555)], algo=algo, order={**ORDER, "type": "MARKET"})
+    with pytest.raises(LookupError):
+        _fetch(oco)
+
+
 def test_algo_that_is_not_triggered_stays_unknown():
     oco, client = _oco([_trade(555)], algo={**ALGO, "algoStatus": "NEW"})
     with pytest.raises(LookupError):

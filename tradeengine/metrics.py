@@ -262,6 +262,18 @@ positions_losing_total = Counter(
     ["strategy_id", "symbol", "position_side", "exchange"],
 )
 
+positions_breakeven_total = Counter(
+    "tradeengine_positions_breakeven_total",
+    "Total closed positions with PnL exactly 0",
+    ["strategy_id", "symbol", "position_side", "exchange"],
+)
+
+positions_unknown_pnl_total = Counter(
+    "tradeengine_positions_unknown_pnl_total",
+    "Total closed positions whose PnL is unknown",
+    ["strategy_id", "symbol", "position_side", "exchange"],
+)
+
 # Commission Tracking
 position_commission_usd = Histogram(
     "tradeengine_position_commission_usd",

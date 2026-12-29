@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 
 RowReconcileMode = Literal["off", "dry_run", "close"]
 CLOSE_REASON = "reconciled_to_exchange"
+_ENTRY_FILL_LEAD_MS = 60_000
 _EPS = 1e-9
 
 open_row_excess_quantity = Gauge(
@@ -690,8 +691,17 @@ class OpenRowReconciler:
         if not closed:
             return set()
         # Read from the closed rows' entries too, so their own entry fills are in the read.
-        start = min(
-            [open_start, *(o for o in map(position_open_ms, closed) if o is not None)]
+        # te#955: a row's entry_time is booked after its entry fill (0.5 to 1.5 s on live rows), so a
+        # read that starts at the entry time misses the fill that proves a joined row's quantity.
+        # shortcut: fixed margin, not the entry fill's own time; widen if a live lag exceeds it.
+        start = (
+            min(
+                [
+                    open_start,
+                    *(o for o in map(position_open_ms, closed) if o is not None),
+                ]
+            )
+            - _ENTRY_FILL_LEAD_MS
         )
         try:
             trades = await self._fills_fetcher(plan.symbol, start)

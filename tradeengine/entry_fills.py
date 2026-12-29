@@ -65,7 +65,11 @@ class EntryFillAggregator:
         quantity = sum(t["quantity"] for t in trades.values())
         notional = sum(t["price"] * t["quantity"] for t in trades.values())
         fees = [t for t in trades.values() if t["fee"] is not None]
-        asset = next((t["fee_asset"] for t in fees if t["fee_asset"]), None)
+        # The first asset that really paid: a zero fee in another asset must not hide a later real one.
+        asset = next(
+            (t["fee_asset"] for t in fees if t["fee_asset"] and t["fee"]),
+            next((t["fee_asset"] for t in fees if t["fee_asset"]), None),
+        )
         by_asset: dict[str, float] = {}
         for t in fees:
             name = t["fee_asset"] or asset

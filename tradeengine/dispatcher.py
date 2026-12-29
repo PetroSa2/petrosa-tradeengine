@@ -2502,6 +2502,8 @@ class OCOManager:
         """
         if fetched_quantity is None:
             entry = self.__dict__.get("_exit_rp", {}).get(str(order_id)) or {}
+            if entry.get("partial"):
+                return None  # the last message may be lost: cumulative is only a part
             fetched_quantity = entry.get("cumulative")
             if not fetched_quantity:
                 return None  # nothing to check the trades against

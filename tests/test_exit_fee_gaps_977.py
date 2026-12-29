@@ -37,13 +37,17 @@ from tradeengine.strategy_position_manager import strategy_position_manager
 
 
 async def _close_with_unreadable_order(
-    manager: OCOManager, exchange: Any, rows: dict[str, Any], actual_order_id: int
+    manager: OCOManager,
+    exchange: Any,
+    rows: dict[str, Any],
+    actual_order_id: int,
+    legs: tuple[dict[str, Any], ...] = (FIRST_LEG, LAST_LEG),
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """The algo read names the order that filled; the read of that order fails."""
     sl_id, tp_id = _row_and_fill_leg(exchange)
     assert await manager.reconcile_from_exchange() == 1
     rows["spid-dot"] = _strategy_row(tp_id, sl_id)
-    for trade in (FIRST_LEG, LAST_LEG):
+    for trade in legs:
         manager.note_exit_trade(trade)
     manager.dispatcher.position_manager = MagicMock(record_position_close=AsyncMock())
     real = exchange._request_futures_api
@@ -235,3 +239,34 @@ def test_exact_totals_need_a_quantity_to_check_against(oco: OCOManager) -> None:
     totals = oco.exact_exit_fill_totals("9001", None)
     assert totals is not None
     assert totals["commission_total"] == pytest.approx(0.10)
+
+
+@pytest.mark.asyncio
+async def test_lost_filled_message_never_books_a_part_of_the_fee(
+    oco: OCOManager,  # noqa: F811
+    client: Any,  # noqa: F811
+    clean_strategy_positions: dict[str, Any],  # noqa: F811
+) -> None:
+    event, strategy, row = await _close_with_unreadable_order(
+        oco, client, clean_strategy_positions, 9001, legs=(FIRST_LEG,)
+    )
+    assert (strategy["exit_fee"], row["commission"], event["fee"]) == (
+        None,
+        None,
+        None,
+    )
+    assert event["fee_status"] == "unknown"
+
+
+def test_zero_fee_in_the_first_asset_does_not_hide_a_later_other_asset_fee() -> None:
+    from tradeengine.entry_fills import EntryFillAggregator
+
+    fills = EntryFillAggregator()
+    fills.record("1", "t1", 100, 1, 0.0, "USDT")
+    totals = fills.record("1", "t2", 100, 1, 0.0001, "BNB")
+    assert totals is not None
+    # Not "0.0 USDT, known": the fee that was paid is reported, in its asset.
+    assert (totals["commission_total"], totals["commission_asset"]) == (
+        pytest.approx(0.0001),
+        "BNB",
+    )

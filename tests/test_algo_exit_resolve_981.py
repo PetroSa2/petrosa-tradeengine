@@ -20,6 +20,7 @@ ALGO = {
     "positionSide": "LONG",
     "quantity": "0.0",
     "algoStatus": "TRIGGERED",
+    "orderType": "STOP_MARKET",
     "actualOrderId": "",
     "triggerTime": 1766890000000,
     "updateTime": 1766890000100,
@@ -28,6 +29,7 @@ ORDER = {
     "orderId": 555,
     "status": "FILLED",
     "closePosition": True,
+    "type": "STOP_MARKET",
     "avgPrice": "2.0",
     "executedQty": "10",
 }
@@ -106,3 +108,35 @@ def test_two_fee_assets_leave_fee_unknown_but_price_exact():
     details = _fetch(oco)
     assert details["avgPrice"] == "2.0"
     assert "commission" not in details
+
+
+def test_lone_manual_close_of_another_type_stays_unknown():
+    oco, _ = _oco(
+        [_trade(555)], order={**ORDER, "type": "MARKET", "origType": "MARKET"}
+    )
+    with pytest.raises(LookupError):
+        _fetch(oco)
+
+
+def test_algo_that_is_not_triggered_stays_unknown():
+    oco, client = _oco([_trade(555)], algo={**ALGO, "algoStatus": "NEW"})
+    with pytest.raises(LookupError):
+        _fetch(oco)
+    client.futures_account_trades.assert_not_called()
+
+
+def test_trade_window_is_two_seconds_before_and_a_minute_after_the_trigger():
+    oco, client = _oco([_trade(555)])
+    _fetch(oco)
+    client.futures_account_trades.assert_called_once_with(
+        symbol="XRPUSDT",
+        startTime=ALGO["triggerTime"] - 2000,
+        endTime=ALGO["triggerTime"] + 60000,
+    )
+
+
+def test_resolved_exit_order_id_is_noted_for_a_failed_order_read():
+    oco_map = dict(OCO)
+    oco, _ = _oco([_trade(555)])
+    oco._fetch_oco_exit_details("XRPUSDT", "1000000345210", oco_map)
+    assert oco_map["exit_actual_order"] == ("1000000345210", "555")

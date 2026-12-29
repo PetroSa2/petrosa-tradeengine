@@ -186,6 +186,7 @@ async def test_closed_metrics_treat_missing_commission_as_zero():
         "position_side": "LONG",
         "exchange": "binance",
         "close_reason": "manual",
+        "status": "closed",
         "pnl_after_fees": 1.0,
         "pnl_pct": 0.01,
         "duration_seconds": 10,

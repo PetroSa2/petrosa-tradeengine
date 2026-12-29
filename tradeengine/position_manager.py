@@ -71,9 +71,11 @@ from tradeengine.metrics import (
     position_pnl_percentage,
     position_pnl_usd,
     position_roi,
+    positions_breakeven_total,
     positions_closed_total,
     positions_losing_total,
     positions_opened_total,
+    positions_unknown_pnl_total,
     positions_winning_total,
     realized_loss_usd,
     risk_at_stop_usd,
@@ -1869,14 +1871,6 @@ class PositionManager:
                 "gross_pnl": float(gross_pnl) if gross_pnl is not None else None,
             }
             await self._export_position_closed_metrics(position_data)
-            if status == "closed":
-                positions_closed_total.labels(
-                    strategy_id=record.get("strategy_id", "unknown"),
-                    symbol=record.get("symbol", "unknown"),
-                    position_side=position_side,
-                    close_reason=close_reason,
-                    exchange=record.get("exchange", "binance"),
-                ).inc()
             client_order_id = record.get("client_order_id") or record.get(
                 "position_id", position_id
             )
@@ -2132,14 +2126,15 @@ class PositionManager:
                 otel_realized_loss_usd.set(float(pnl_after_fees), labels)
                 otel_risk_at_stop_usd.set(float(stop_risk), labels)
 
-            # Increment position closed counter
-            positions_closed_total.labels(
-                strategy_id=strategy_id,
-                symbol=symbol,
-                position_side=position_side,
-                close_reason=close_reason,
-                exchange=exchange,
-            ).inc()
+            # Increment position closed counter (final closes only)
+            if position_data.get("status") == "closed":
+                positions_closed_total.labels(
+                    strategy_id=strategy_id,
+                    symbol=symbol,
+                    position_side=position_side,
+                    close_reason=close_reason,
+                    exchange=exchange,
+                ).inc()
 
             if pnl_after_fees is not None:
                 position_pnl_usd.labels(
@@ -2176,22 +2171,33 @@ class PositionManager:
                 strategy_id=strategy_id, symbol=symbol, exchange=exchange
             ).observe(total_commission)
 
-            # Track win/loss
-            if pnl_after_fees is not None:
-                if pnl_after_fees > 0:
-                    positions_winning_total.labels(
+            # Track win/loss once per final close. Partial closes are skipped so
+            # wins + losses + breakeven + unknown equals closed (te#984). All
+            # four series are created together so the first win of a label set
+            # is visible to increase() (a series born at 1 reads as 0).
+            if position_data.get("status") == "closed":
+                outcomes = {
+                    name: counter.labels(
                         strategy_id=strategy_id,
                         symbol=symbol,
                         position_side=position_side,
                         exchange=exchange,
-                    ).inc()
+                    )
+                    for name, counter in (
+                        ("win", positions_winning_total),
+                        ("loss", positions_losing_total),
+                        ("breakeven", positions_breakeven_total),
+                        ("unknown", positions_unknown_pnl_total),
+                    )
+                }
+                if pnl_after_fees is None:
+                    outcomes["unknown"].inc()
+                elif pnl_after_fees > 0:
+                    outcomes["win"].inc()
+                elif pnl_after_fees < 0:
+                    outcomes["loss"].inc()
                 else:
-                    positions_losing_total.labels(
-                        strategy_id=strategy_id,
-                        symbol=symbol,
-                        position_side=position_side,
-                        exchange=exchange,
-                    ).inc()
+                    outcomes["breakeven"].inc()
 
             # Calculate and record ROI
             entry_price = position_data.get("entry_price")

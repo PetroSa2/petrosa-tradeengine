@@ -427,7 +427,10 @@ async def _load_persisted_open_strategy_rows() -> list[dict[str, Any]]:
     from tradeengine.strategy_position_rebase import OPEN_STATUSES
 
     # data-manager's query takes flat equality filters only (an operator is a 400)
-    return await strategy_store.list_open_strategy_positions(tuple(OPEN_STATUSES))
+    rows = await strategy_store.list_open_strategy_positions(tuple(OPEN_STATUSES))
+    # #1010: rows saved before the id was kept get it from the entry's pending record
+    await pending_entries_module.fill_client_order_ids(rows)
+    return rows
 
 
 class OCOManager:
@@ -8934,13 +8937,14 @@ class Dispatcher:
             Summary dict with one entry per affected strategy position id.
         """
         results: dict[str, Any] = {"action": action, "strategy_id": strategy_id}
-        positions = [
+        open_rows = [
             p
             for p in strategy_position_manager.get_strategy_positions_by_strategy(
                 strategy_id
             )
             if p.get("status") == "open"
         ]
+        positions = open_rows
         # petrosa-tradeengine#1001: an exit_now that names a position closes only that one. Without an id every
         # open position of the strategy is closed, as before. The id is the position id, the strategy position id
         # or the client order id CIO registered.
@@ -8948,18 +8952,27 @@ class Dispatcher:
         if isinstance(target, str) and target.strip():
             target = target.strip()
             results["position_id"] = target
-            positions = [
-                p
-                for p in positions
-                if target
-                in (
-                    p.get("position_id"),
-                    p.get("strategy_position_id"),
-                    p.get("client_order_id"),
-                )
-            ]
+
+            def _named(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return [
+                    p
+                    for p in rows
+                    if target
+                    in (
+                        p.get("position_id"),
+                        p.get("strategy_position_id"),
+                        p.get("client_order_id"),
+                    )
+                ]
+
+            positions = _named(open_rows)
+            if not positions and await pending_entries_module.fill_client_order_ids(
+                open_rows
+            ):
+                # #1010: rows reloaded before the id was kept; matched without waiting for a restart
+                positions = _named(open_rows)
             if not positions:
-                self.logger.info(
+                self.logger.warning(
                     "cio_position_action.unknown_position_id action=%s strategy_id=%s "
                     "position_id=%s (no open position with this id — no-op)",
                     action,

@@ -120,6 +120,42 @@ def ensure_client_order_id(order: Any) -> str:
     return str(order.client_order_id)
 
 
+async def fill_client_order_ids(rows: list[dict[str, Any]]) -> int:
+    """Set ``client_order_id`` on strategy rows that lack it, from the done pending entry of the same entry order.
+
+    The entry's pending record is keyed by the client order id (the CIO position id), and
+    ``data.entry_order_id`` names the exchange order, which the strategy row also holds (#1010). Rows already
+    carrying an id, and rows with no matching record, are left as they are. Returns how many rows were set.
+    Never raises: an unreadable store leaves the rows unchanged.
+    shortcut: data-manager expires done records after 7 days, so a row older than that stays unmatched;
+    persist the id on the row at fill time if such rows ever matter.
+    """
+    missing = [
+        r for r in rows if not r.get("client_order_id") and r.get("entry_order_id")
+    ]
+    if not missing:
+        return 0
+    try:
+        done = await pec.pending_entry_store.list_status("done")
+    except Exception as exc:
+        logger.warning(
+            "pending entries unreadable, client_order_id not filled: %s", exc
+        )
+        return 0
+    by_order: dict[str, set[str]] = {}
+    for entry in done:
+        order_id = (entry.get("data") or {}).get("entry_order_id")
+        if order_id and entry.get("client_order_id"):
+            by_order.setdefault(str(order_id), set()).add(str(entry["client_order_id"]))
+    filled = 0
+    for row in missing:
+        ids = by_order.get(str(row["entry_order_id"]), set())
+        if len(ids) == 1:  # two records for one order: do not guess
+            row["client_order_id"] = next(iter(ids))
+            filled += 1
+    return filled
+
+
 async def persist_entry_intent(oco_manager: Any, order: Any) -> bool:
     """Write the intent before the entry is sent. False means: do not send (data-manager unavailable)."""
     if not enabled() or not entry_needs_legs(order):

@@ -84,7 +84,7 @@ async def test_unknown_id_is_a_noop_with_a_log_line(dispatcher: Dispatcher) -> N
     )
     dispatcher.close_position_with_cleanup.assert_not_awaited()
     assert result["positions_affected"] == 0
-    assert "unknown_position_id" in dispatcher.logger.info.call_args.args[0]
+    assert "unknown_position_id" in dispatcher.logger.warning.call_args.args[0]
 
 
 @pytest.mark.asyncio

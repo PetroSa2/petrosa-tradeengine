@@ -224,7 +224,8 @@ class TestSameDirectionSignals:
         # Second BUY signal (confidence 0.7) - should be rejected
         result2 = await processor.process(btc_buy_signal_2, active_signals)
         assert result2["status"] == "rejected"
-        assert "weaker" in result2.get("reason", "").lower()
+        assert result2["reason"] == "same_direction_signal_stronger"
+        assert "weaker" in result2["message"].lower()
 
     @pytest.mark.asyncio
     async def test_same_direction_reject_duplicates(
@@ -248,7 +249,8 @@ class TestSameDirectionSignals:
         # Second BUY signal - should be rejected
         result2 = await processor.process(btc_buy_signal_2, active_signals)
         assert result2["status"] == "rejected"
-        assert "already exists" in result2.get("reason", "").lower()
+        assert result2["reason"] == "same_direction_signal_exists"
+        assert "already exists" in result2["message"].lower()
 
 
 # =============================================================================

@@ -36,7 +36,7 @@ async def test_non_cio_llm_reasoning_signal_is_rejected_explicitly(confidence) -
     )
     assert result["status"] == "rejected"
     assert result["rejection_source"] == "llm_reasoning_missing"
-    assert "realtime-strategies" in result["reason"]
+    assert "realtime-strategies" in result["message"]
 
 
 @pytest.mark.asyncio

@@ -78,7 +78,7 @@ class LeverageBoundGuard:
 
         Returns:
             (True, "") if both checks pass.
-            (False, rejection_reason_str) if either check fails.
+            (False, "<code>: <detail>") if either check fails.
         """
         # #600: max_leverage_bound and portfolio_leverage_cap used to default
         # to 125 (Binance's absolute max — i.e. no bound) and 0 (treated as
@@ -113,7 +113,7 @@ class LeverageBoundGuard:
         # -- AC2: per-strategy bound ------------------------------------------
         if strategy_configured_leverage > max_leverage_bound:
             reason = (
-                f"Configured leverage {strategy_configured_leverage}x exceeds "
+                f"leverage_bound_exceeded: Configured leverage {strategy_configured_leverage}x exceeds "
                 f"operator bound {max_leverage_bound}x for scope {scope_key}"
             )
             self._record_breach(
@@ -134,7 +134,7 @@ class LeverageBoundGuard:
             aggregate = sum(open_position_leverages) + strategy_configured_leverage
             if aggregate > portfolio_leverage_cap:
                 reason = (
-                    f"Portfolio aggregate leverage {aggregate}x would exceed cap "
+                    f"portfolio_leverage_cap_exceeded: Portfolio aggregate leverage {aggregate}x would exceed cap "
                     f"{portfolio_leverage_cap}x (existing={sum(open_position_leverages)}x + "
                     f"new={strategy_configured_leverage}x)"
                 )

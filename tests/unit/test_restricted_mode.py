@@ -36,7 +36,7 @@ async def test_dispatcher_restricted_mode_capping():
 
     # In restricted mode, buy signals are aborted (not capped)
     assert result["status"] == "aborted"
-    assert "RESTRICTED_MODE" in result["reason"]
+    assert "RESTRICTED_MODE" in result["message"]
     mock_heartbeat.is_restricted.assert_called_once()
 
 

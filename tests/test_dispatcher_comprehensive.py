@@ -124,7 +124,8 @@ class TestSignalProcessing:
         sample_signal.strategy_mode.value = "unknown_mode"
         result = await dispatcher.process_signal(sample_signal)
         assert result["status"] == "rejected"
-        assert "Unknown strategy mode" in result.get("reason", "")
+        assert result["reason"] == "unknown_strategy_mode"
+        assert "Unknown strategy mode" in result["message"]
 
 
 class TestCIOEnforcement:
@@ -140,7 +141,8 @@ class TestCIOEnforcement:
         result = await dispatcher.dispatch(sample_signal)
 
         assert result["status"] == "aborted"
-        assert "RESTRICTED_MODE" in result["reason"]
+        assert result["reason"] == "restricted_mode_cio_heartbeat_lost"
+        assert "RESTRICTED_MODE" in result["message"]
         dispatcher.exchange.execute.assert_not_called()
 
     @pytest.mark.asyncio
@@ -176,7 +178,8 @@ class TestCIOEnforcement:
         result = await dispatcher.dispatch(sample_signal)
 
         assert result["status"] == "rejected"
-        assert "not authorized" in str(result.get("reason", ""))
+        assert result["reason"] == "cio_enforcement_unauthorized_source"
+        assert "not authorized" in result["message"]
         dispatcher.exchange.execute.assert_not_called()
 
     @pytest.mark.asyncio

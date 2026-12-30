@@ -35,7 +35,7 @@ def dispatcher() -> Dispatcher:
     d.close_position_with_cleanup = AsyncMock(
         return_value={
             "position_closed": True,
-            "close_result": {"order_id": "o1"},
+            "close_result": {"order_id": "o1", "status": "FILLED"},
             "status": "success",
         }
     )
@@ -139,6 +139,7 @@ async def test_two_exits_with_the_same_id_close_once_and_siblings_keep_their_qua
     dispatcher.close_position_with_cleanup.return_value["close_result"] = {
         "order_id": "o1",
         "fill_price": 50000.0,
+        "status": "FILLED",
     }
     with (
         patch("tradeengine.dispatcher.strategy_position_manager") as spm,
@@ -212,7 +213,13 @@ async def test_concurrent_exits_with_the_same_id_close_once(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_close_can_be_asked_again(dispatcher: Dispatcher) -> None:
+async def test_a_failed_close_can_be_asked_again(
+    dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tradeengine.dispatcher as dmod
+
+    monkeypatch.setattr(dmod, "_CIO_EXIT_UNKNOWN_HOLD_SECONDS", 0.0)
+    dispatcher.exchange.get_order_by_client_id = AsyncMock(return_value=None)
     a = _pos("sp-a", "pos-a", "cid-a")
     dispatcher.close_position_with_cleanup = AsyncMock(
         side_effect=[
@@ -409,3 +416,155 @@ async def test_failed_event_publish_on_close_all_does_not_close_again(
                 decision_payload=payload,
             )
     assert dispatcher.close_position_with_cleanup.await_count == 1
+
+
+# ---- petrosa-tradeengine#1001 review B round 3: one close order per position, whatever fails ----
+
+
+@pytest.fixture
+def lookup(dispatcher: Dispatcher) -> AsyncMock:
+    dispatcher.exchange.get_order_by_client_id = AsyncMock(return_value=None)
+    return dispatcher.exchange.get_order_by_client_id
+
+
+async def _exit_named(d: Dispatcher, pos: dict, spm_book: AsyncMock | None = None):
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [pos]
+        spm.close_strategy_position = spm_book or AsyncMock(return_value={})
+        pub.publish = AsyncMock(return_value=True)
+        await d.handle_cio_position_lifecycle_action(
+            action="exit_now",
+            strategy_id="spread_liquidity",
+            decision_payload={"position_id": pos["position_id"]},
+        )
+        return spm.close_strategy_position
+
+
+def test_client_order_id_is_stable_and_fits_binance() -> None:
+    from tradeengine.dispatcher import cio_exit_client_order_id as f
+
+    assert f("sp-a") == f("sp-a") != f("sp-b")
+    assert len(f("sp-a")) <= 36 and f("sp-a").startswith("cx-")
+
+
+@pytest.mark.asyncio
+async def test_close_carries_the_stable_client_order_id(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    from tradeengine.dispatcher import cio_exit_client_order_id
+
+    await _exit_named(dispatcher, _pos("sp-a", "pos-a", "cid-a"))
+    kw = dispatcher.close_position_with_cleanup.await_args.kwargs
+    assert kw["client_order_id"] == cio_exit_client_order_id("sp-a")
+
+
+@pytest.mark.asyncio
+async def test_timeout_then_resend_finds_the_order_and_sends_none(
+    dispatcher: Dispatcher, lookup: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # First close times out although it filled; the resend must see it on the exchange.
+    import tradeengine.dispatcher as dmod
+
+    monkeypatch.setattr(dmod, "_CIO_EXIT_UNKNOWN_HOLD_SECONDS", 0.0)
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup = AsyncMock(
+        return_value={
+            "position_closed": False,
+            "close_result": None,
+            "status": "failed",
+        }
+    )
+    await _exit_named(dispatcher, a)
+    lookup.return_value = {
+        "order_id": 9,
+        "status": "FILLED",
+        "executed_qty": "1.0",
+        "avg_price": "50000",
+    }
+    book = await _exit_named(dispatcher, a)
+    assert dispatcher.close_position_with_cleanup.await_count == 1  # no second order
+    assert book.await_args.kwargs["exit_quantity"] == 1.0
+    assert a["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_unknown_outcome_holds_the_claim_and_a_failed_lookup_sends_nothing(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup = AsyncMock(
+        return_value={
+            "position_closed": False,
+            "close_result": None,
+            "status": "failed",
+        }
+    )
+    await _exit_named(dispatcher, a)
+    await _exit_named(dispatcher, a)  # inside the hold: no-op
+    assert dispatcher.close_position_with_cleanup.await_count == 1
+    dispatcher.__dict__["_cio_exit_claimed"].clear()
+    lookup.side_effect = RuntimeError("exchange down")
+    await _exit_named(dispatcher, a)
+    assert dispatcher.close_position_with_cleanup.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_restart_mid_close_a_fresh_dispatcher_finds_the_order(
+    lookup: AsyncMock,
+) -> None:
+    # The claim lives in memory; after a restart the exchange is the memory.
+    d = Dispatcher.__new__(Dispatcher)
+    d.logger = MagicMock()
+    d.exchange = AsyncMock()
+    d.exchange.get_order_by_client_id = AsyncMock(
+        return_value={"order_id": 9, "status": "FILLED", "executed_qty": "1.0"}
+    )
+    d.close_position_with_cleanup = AsyncMock()
+    a = _pos("sp-a", "pos-a", "cid-a")
+    await _exit_named(d, a)
+    d.close_position_with_cleanup.assert_not_awaited()
+    assert a["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_cancellation_frees_the_claim(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    import asyncio
+
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup = AsyncMock(
+        side_effect=asyncio.CancelledError()
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await _exit_named(dispatcher, a)
+    assert "sp-a" not in dispatcher.__dict__["_cio_exit_claimed"]
+    # the next attempt asks the exchange (nothing there) and may close
+    dispatcher.close_position_with_cleanup = AsyncMock(
+        return_value={
+            "position_closed": True,
+            "close_result": {"status": "FILLED"},
+            "status": "success",
+        }
+    )
+    await _exit_named(dispatcher, a)
+    assert dispatcher.close_position_with_cleanup.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_fill_books_only_the_filled_quantity_and_row_stays_open(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = {
+        "order_id": "o1",
+        "status": "PARTIALLY_FILLED",
+        "executed_qty": "0.4",
+        "fill_price": 50000.0,
+    }
+    book = await _exit_named(dispatcher, a)
+    assert book.await_args.kwargs["exit_quantity"] == 0.4
+    assert a["status"] == "open"

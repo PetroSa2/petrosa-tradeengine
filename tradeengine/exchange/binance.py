@@ -1436,6 +1436,33 @@ class BinanceFuturesExchange:
             except Exception as e:
                 last_exception = e
 
+            # petrosa-tradeengine#1001: a CIO exit close carries a stable client order id. After a failure whose
+            # outcome is unknown (timeout, lost reply) the first order may have filled, and a filled order is no
+            # longer "open", so Binance would accept a resend with the same id: look it up before any retry.
+            exit_cid = kwargs.get("newClientOrderId")
+            if isinstance(exit_cid, str) and exit_cid.startswith("cx-"):
+                try:
+                    existing = await asyncio.to_thread(
+                        self.client.futures_get_order,  # type: ignore[union-attr]
+                        symbol=kwargs.get("symbol"),
+                        origClientOrderId=exit_cid,
+                    )
+                except BinanceAPIException as lookup_exc:
+                    if (
+                        lookup_exc.code != -2013
+                    ):  # anything but "no such order": never resend blind
+                        raise (last_exception or lookup_exc) from lookup_exc
+                    existing = None
+                except Exception as lookup_exc:
+                    raise (last_exception or lookup_exc) from lookup_exc
+                if isinstance(existing, dict) and existing.get("orderId") is not None:
+                    logger.warning(
+                        "exit close %s already on the exchange (status %s): not resent",
+                        exit_cid,
+                        existing.get("status"),
+                    )
+                    return existing
+
             if is_explicit_leg:
                 existing_leg = await self._find_matching_open_explicit_leg(kwargs)
                 if existing_leg is not None:

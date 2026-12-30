@@ -97,6 +97,20 @@ rate(tradeengine_risk_rejections_total[5m])
 sum by (reason) (increase(tradeengine_risk_rejections_total[1h]))
 ```
 
+#### `tradeengine_signal_refusals_total`
+- **Type**: Counter
+- **Description**: Received signals that never became an order. Refused orders are in `tradeengine_risk_rejections_total`
+- **Labels**:
+  - `outcome`: The same value as in `tradeengine_signal_outcomes_total`, for example `skip_opposite_position_open`
+  - `symbol`: A symbol of `SUPPORTED_SYMBOLS` (the first 12), or `other`
+- **Series**: 22 outcomes for each symbol, all present from start-up at 0. 242 with the 10 default symbols, 286 at most
+
+**Example Query**:
+```promql
+# Symbols blocked by an open opposite position in the last 6 hours
+sum by (symbol) (increase(tradeengine_signal_refusals_total{outcome="skip_opposite_position_open"}[6h])) > 0.5
+```
+
 #### `tradeengine_risk_checks_total`
 - **Type**: Counter
 - **Description**: Total number of risk checks performed

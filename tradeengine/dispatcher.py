@@ -183,6 +183,34 @@ _RISK_OUTCOME_REASONS = frozenset(
 )
 
 
+# Reason codes of a signal refused before it became an order. Each is a metric label
+# (``skip_<code>``), so a code is a fixed name: details belong in the ``message`` field.
+_SKIP_OUTCOME_REASONS = frozenset(
+    {
+        "accumulation_cooldown",
+        "cio_enforcement_unauthorized_source",
+        "confidence_below_threshold",
+        "conflicting_signal_stronger",
+        "llm_reasoning_missing",
+        "llm_unavailable",
+        "max_accumulations_reached",
+        "ml_confidence_too_low",
+        "ml_model_unavailable",
+        "opposite_position_open",
+        "same_direction_signal_exists",
+        "same_direction_signal_stronger",
+        "stop_contract_invalid",
+        "unknown_strategy_mode",
+    }
+)
+# The code before the colon in the reason of ``check_leverage_bound``.
+_LEVERAGE_REASONS = frozenset(
+    {
+        "leverage_bound_exceeded",
+        "leverage_bound_guard_error",
+        "portfolio_leverage_cap_exceeded",
+    }
+)
 _RISK_REJECTION_SOURCES = frozenset(
     {"risk_check", "balance", "whitelist", "leverage_bound"}
 )
@@ -220,13 +248,7 @@ def _signal_outcome(result: dict[str, Any]) -> str:
                 if reason in _RISK_OUTCOME_REASONS
                 else "risk_rejected_other"
             )
-        skip_reasons = {
-            "accumulation_cooldown",
-            "cio_enforcement_unauthorized_source",
-            "opposite_position_open",
-            "stop_contract_invalid",
-        }
-        return f"skip_{reason}" if reason in skip_reasons else "skip_other"
+        return f"skip_{reason}" if reason in _SKIP_OUTCOME_REASONS else "skip_other"
     if status in {"duplicate", "skipped_duplicate"}:
         return "skip_duplicate"
     if status == "hold":
@@ -236,6 +258,12 @@ def _signal_outcome(result: dict[str, Any]) -> str:
     if status == "lock_unavailable":
         return "timeout"
     return "error"
+
+
+def _leverage_reason_code(reason: str) -> str:
+    """The fixed code of a leverage refusal, whatever detail follows it."""
+    code = reason.partition(":")[0]
+    return code if code in _LEVERAGE_REASONS else "leverage_bound_other"
 
 
 def record_signal_outcome(dispatch_method):
@@ -3648,7 +3676,8 @@ class Dispatcher:
             else:
                 result = {
                     "status": "rejected",
-                    "reason": f"Unknown strategy mode: {signal.strategy_mode.value}",
+                    "reason": "unknown_strategy_mode",
+                    "message": f"Unknown strategy mode: {signal.strategy_mode.value}",
                 }
 
             # Log result
@@ -3797,7 +3826,8 @@ class Dispatcher:
                         )
                         return {
                             "status": "aborted",
-                            "reason": "RESTRICTED_MODE: CIO heartbeat lost, opening new positions is strictly forbidden.",
+                            "reason": "restricted_mode_cio_heartbeat_lost",
+                            "message": "RESTRICTED_MODE: CIO heartbeat lost, opening new positions is strictly forbidden.",
                             "symbol": signal.symbol,
                             "action": signal.action,
                         }
@@ -3839,7 +3869,8 @@ class Dispatcher:
                         )
                         return {
                             "status": "rejected",
-                            "reason": f"CIO Enforcement: All {signal.action.upper()} signals must be audited by petrosa-cio. Source '{signal.source}' is not authorized.",
+                            "reason": "cio_enforcement_unauthorized_source",
+                            "message": f"CIO Enforcement: All {signal.action.upper()} signals must be audited by petrosa-cio. Source '{signal.source}' is not authorized.",
                             "symbol": signal.symbol,
                             "action": signal.action,
                             "source": signal.source,
@@ -3879,7 +3910,8 @@ class Dispatcher:
                         span.set_status(trace.Status(trace.StatusCode.OK))
                         return {
                             "status": "duplicate",
-                            "reason": f"Duplicate signal detected (age: {age:.2f}s)",
+                            "reason": "duplicate_signal",
+                            "message": f"Duplicate signal detected (age: {age:.2f}s)",
                             "original_time": self.signal_cache[signal_id],
                             "duplicate_age_seconds": age,
                         }
@@ -3899,7 +3931,11 @@ class Dispatcher:
                     signals_processed.labels(status="hold", action="hold").inc()
                     span.set_attribute("signal.action", "hold")
                     span.set_status(trace.Status(trace.StatusCode.OK))
-                    return {"status": "hold", "reason": "Signal indicates hold action"}
+                    return {
+                        "status": "hold",
+                        "reason": "hold_signal",
+                        "message": "Signal indicates hold action",
+                    }
 
                 hedge_netting = None
                 if str(POSITION_MODE).lower() == "hedge":
@@ -3934,6 +3970,7 @@ class Dispatcher:
                         return {
                             "status": "rejected",
                             "reason": "opposite_position_open",
+                            "message": f"Opposite {hedge_netting.position_side} position is open",
                         }
 
                 # NEW: Check accumulation cooldown
@@ -3973,7 +4010,8 @@ class Dispatcher:
                         )
                         return {
                             "status": "rejected",
-                            "reason": f"Accumulation cooldown active ({remaining:.0f}s/{ACCUMULATION_COOLDOWN_SECONDS}s)",
+                            "reason": "accumulation_cooldown",
+                            "message": f"Accumulation cooldown active ({remaining:.0f}s/{ACCUMULATION_COOLDOWN_SECONDS}s)",
                         }
 
                 # Log signal processing
@@ -4060,6 +4098,7 @@ class Dispatcher:
                             return {
                                 "status": "rejected",
                                 "reason": "stop_contract_invalid",
+                                "message": str(exc),
                                 "rejection_source": "validation",
                             }
 
@@ -4100,7 +4139,8 @@ class Dispatcher:
                         span.set_status(trace.Status(trace.StatusCode.OK))
                         return {
                             "status": "skipped_duplicate",
-                            "reason": "Signal already being processed by another pod",
+                            "reason": "processed_by_another_pod",
+                            "message": "Signal already being processed by another pod",
                             "signal_fingerprint": signal_fingerprint,
                         }
                     except LockUnavailableError as lock_error:
@@ -4123,7 +4163,8 @@ class Dispatcher:
                         )
                         return {
                             "status": "lock_unavailable",
-                            "reason": "Lease service unavailable within latency budget",
+                            "reason": "lease_unavailable",
+                            "message": "Lease service unavailable within latency budget",
                             "signal_fingerprint": signal_fingerprint,
                         }
                     except Exception as lock_error:
@@ -4134,7 +4175,8 @@ class Dispatcher:
                         ).inc()
                         return {
                             "status": "skipped_duplicate",
-                            "reason": "Signal already being processed by another pod",
+                            "reason": "processed_by_another_pod",
+                            "message": "Signal already being processed by another pod",
                             "signal_fingerprint": signal_fingerprint,
                         }
 
@@ -4159,6 +4201,8 @@ class Dispatcher:
                             result["reason"] = execution_result.get(
                                 "reason", "risk_rejected"
                             )
+                            if execution_result.get("message"):
+                                result["message"] = execution_result["message"]
                         else:
                             result["status"] = "exchange_failed"
                     else:
@@ -4223,6 +4267,11 @@ class Dispatcher:
                         # at this point) already populated the order's
                         # rejection fields. Use the dict's hint when present.
                         rejection_source=result.get("rejection_source"),
+                        extra=(
+                            {"rejection_message": str(result["message"])[:256]}
+                            if result.get("message")
+                            else None
+                        ),
                     )
                 else:
                     self.logger.warning(
@@ -4789,6 +4838,7 @@ class Dispatcher:
         return {
             "status": "rejected",
             "reason": reason,
+            "message": detail,
             "rejection_source": "risk_check",
         }
 
@@ -4965,7 +5015,11 @@ class Dispatcher:
             _lb_pass, _lb_reason = await self.check_leverage_bound(order)
 
             if not _lb_pass:
+                _lb_code = _leverage_reason_code(_lb_reason)
                 order.mark_rejected(source="leverage_bound", reason=_lb_reason)
+                risk_rejections_total.labels(
+                    reason=_lb_code, symbol=order.symbol, exchange=order.exchange
+                ).inc()
                 risk_checks_total.labels(
                     check_type="leverage_bound",
                     result="rejected",
@@ -4978,12 +5032,13 @@ class Dispatcher:
                     order,
                     {"status": "rejected"},
                     event_type="rejected",
-                    reason=_lb_reason[:128],
+                    reason=_lb_code,
                 )
                 _record_orders_total("rejected", order.symbol, order.exchange)
                 return {
                     "status": "rejected",
-                    "reason": _lb_reason,
+                    "reason": _lb_code,
+                    "message": _lb_reason,
                     "rejection_source": "leverage_bound",
                 }
 

@@ -167,7 +167,11 @@ class DeterministicProcessor:
         """Process signal using deterministic rules"""
         # Basic confidence threshold
         if signal.confidence < 0.6:
-            return {"status": "rejected", "reason": "Confidence below threshold"}
+            return {
+                "status": "rejected",
+                "reason": "confidence_below_threshold",
+                "message": "Confidence below threshold",
+            }
 
         # Check for conflicting signals with hedge mode awareness
         conflicting_signals = self._get_conflicting_signals(signal, active_signals)
@@ -178,7 +182,8 @@ class DeterministicProcessor:
             if signal.confidence <= max_conflicting_confidence:
                 return {
                     "status": "rejected",
-                    "reason": "Lower confidence than conflicting signal",
+                    "reason": "conflicting_signal_stronger",
+                    "message": "Lower confidence than conflicting signal",
                 }
 
         # Check for same-direction signals
@@ -248,7 +253,8 @@ class DeterministicProcessor:
             if len(same_direction_signals) >= MAX_ACCUMULATIONS_PER_POSITION:
                 return {
                     "status": "rejected",
-                    "reason": f"Maximum accumulations reached ({MAX_ACCUMULATIONS_PER_POSITION}) for {signal.symbol} {signal.action}",
+                    "reason": "max_accumulations_reached",
+                    "message": f"Maximum accumulations reached ({MAX_ACCUMULATIONS_PER_POSITION}) for {signal.symbol} {signal.action}",
                 }
 
             # Allow accumulation
@@ -263,7 +269,8 @@ class DeterministicProcessor:
             if signal.confidence <= max_confidence:
                 return {
                     "status": "rejected",
-                    "reason": f"Weaker than existing same-direction signal (confidence: {max_confidence})",
+                    "reason": "same_direction_signal_stronger",
+                    "message": f"Weaker than existing same-direction signal (confidence: {max_confidence})",
                 }
             return {"status": "ok", "reason": "Strongest signal in same direction"}
 
@@ -271,7 +278,8 @@ class DeterministicProcessor:
             # Reject any same-direction signals
             return {
                 "status": "rejected",
-                "reason": f"Same-direction signal already exists from {same_direction_signals[0].strategy_id}",
+                "reason": "same_direction_signal_exists",
+                "message": f"Same-direction signal already exists from {same_direction_signals[0].strategy_id}",
             }
 
         return {"status": "ok"}
@@ -327,7 +335,11 @@ class MLProcessor:
         await self._ensure_model_loaded()
 
         if not self.model_loaded:
-            return {"status": "rejected", "reason": "ML model not available"}
+            return {
+                "status": "rejected",
+                "reason": "ml_model_unavailable",
+                "message": "ML model not available",
+            }
 
         # Check for conflicting signals with hedge mode awareness
         conflicting_signals = self._get_conflicting_signals(signal, active_signals)
@@ -346,7 +358,11 @@ class MLProcessor:
         prediction = await self._make_prediction(features)
 
         if prediction["confidence"] < 0.5:
-            return {"status": "rejected", "reason": "ML model confidence too low"}
+            return {
+                "status": "rejected",
+                "reason": "ml_confidence_too_low",
+                "message": "ML model confidence too low",
+            }
 
         # Calculate order parameters
         order_params = self._calculate_order_parameters(signal, prediction)
@@ -403,13 +419,15 @@ class MLProcessor:
             if signal.confidence <= max_confidence:
                 return {
                     "status": "rejected",
-                    "reason": f"Weaker than existing same-direction signal (confidence: {max_confidence})",
+                    "reason": "same_direction_signal_stronger",
+                    "message": f"Weaker than existing same-direction signal (confidence: {max_confidence})",
                 }
             return {"status": "ok", "reason": "Strongest signal in same direction"}
         elif self.same_direction_resolution == "reject_duplicates":
             return {
                 "status": "rejected",
-                "reason": f"Same-direction signal already exists from {same_direction_signals[0].strategy_id}",
+                "reason": "same_direction_signal_exists",
+                "message": f"Same-direction signal already exists from {same_direction_signals[0].strategy_id}",
             }
 
         return {"status": "ok"}
@@ -532,7 +550,8 @@ class LLMProcessor:
         if not self.llm_available:
             return {
                 "status": "rejected",
-                "reason": "LLM not available",
+                "reason": "llm_unavailable",
+                "message": "LLM not available",
                 "rejection_source": "llm_unavailable",
             }
 
@@ -550,7 +569,8 @@ class LLMProcessor:
             _warn_llm_reasoning_missing(source, signal)
             return {
                 "status": "rejected",
-                "reason": (
+                "reason": "llm_reasoning_missing",
+                "message": (
                     f"llm_reasoning signal from {source} carries no LLM reasoning; "
                     f"only {self.TRUSTED_SOURCE}'s audited reasoning is accepted"
                 ),
@@ -616,13 +636,15 @@ class LLMProcessor:
             if signal.confidence <= max_confidence:
                 return {
                     "status": "rejected",
-                    "reason": f"Weaker than existing same-direction signal (confidence: {max_confidence})",
+                    "reason": "same_direction_signal_stronger",
+                    "message": f"Weaker than existing same-direction signal (confidence: {max_confidence})",
                 }
             return {"status": "ok", "reason": "Strongest signal in same direction"}
         elif self.same_direction_resolution == "reject_duplicates":
             return {
                 "status": "rejected",
-                "reason": f"Same-direction signal already exists from {same_direction_signals[0].strategy_id}",
+                "reason": "same_direction_signal_exists",
+                "message": f"Same-direction signal already exists from {same_direction_signals[0].strategy_id}",
             }
 
         return {"status": "ok"}

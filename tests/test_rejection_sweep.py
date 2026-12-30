@@ -59,7 +59,7 @@ def _bare_order(**overrides) -> TradeOrder:
         ("risk_check", "position_limits_exceeded"),
         ("risk_check", "daily_loss_limits_exceeded"),
         ("exchange", "binance_-2010_insufficient_balance"),
-        ("stale_signal", "stale_signal_age_412.0s"),
+        ("stale_signal", "stale_signal"),
         ("whitelist", "symbol_not_allowed"),
         ("balance", "insufficient_margin"),
         ("validation", "cio_enforcement_unauthorized_source"),

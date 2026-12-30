@@ -630,6 +630,12 @@ signal_outcomes_total = Counter(
     ["outcome"],
 )
 
+signal_refusals_total = Counter(
+    "tradeengine_signal_refusals_total",
+    "Received signals that never became an order, by signal outcome and configured symbol",
+    ["outcome", "symbol"],
+)
+
 sizing_cap_total = Counter(
     "tradeengine_sizing_cap_total",
     "Orders whose quantity was reduced by a sizing cap",

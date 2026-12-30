@@ -21,6 +21,7 @@ from shared.constants import (
     OCO_CANCEL_RETRY_BASE_DELAY,
     OCO_CANCEL_RETRY_MAX_DELAY,
     POSITION_MODE,
+    SUPPORTED_SYMBOLS,
     TE_EXCHANGE_TRUTH_STORE_ENABLED,
     UTC,
 )
@@ -71,6 +72,7 @@ from tradeengine.metrics import (
     risk_rejections_total,
     set_residual_positions_count,
     signal_outcomes_total,
+    signal_refusals_total,
     sizing_cap_total,
     strategy_close_blocked_no_exchange_position_total,
     unattributed_entry_fills_total,
@@ -266,6 +268,42 @@ def _leverage_reason_code(reason: str) -> str:
     return code if code in _LEVERAGE_REASONS else "leverage_bound_other"
 
 
+# Outcomes counted per symbol in ``signal_refusals_total``: the signal was dropped before it
+# became an order. Refused orders have their symbol in ``risk_rejections_total``.
+_REFUSAL_OUTCOMES = frozenset(f"skip_{reason}" for reason in _SKIP_OUTCOME_REASONS) | {
+    "skip_duplicate",
+    "skip_halted",
+    "skip_hold",
+    "skip_other",
+    "skip_restricted",
+    "skip_stale",
+    "skip_symbol_not_allowed",
+    "timeout",
+}
+# 22 outcomes x (12 symbols + "other") = 286 series at most, whatever SUPPORTED_SYMBOLS holds.
+_MAX_REFUSAL_SYMBOLS = 12
+
+
+def _refusal_symbols(configured: list[str]) -> frozenset[str]:
+    """The configured symbols that get their own label; every other one is ``other``."""
+    names = dict.fromkeys(name.strip() for name in configured if name.strip())
+    return frozenset(list(names)[:_MAX_REFUSAL_SYMBOLS])
+
+
+_REFUSAL_SYMBOLS = _refusal_symbols(SUPPORTED_SYMBOLS)
+# Start every series at 0: increase() misses the first sample of a series that appears at 1.
+for _outcome in _REFUSAL_OUTCOMES:
+    for _symbol in (*_REFUSAL_SYMBOLS, "other"):
+        signal_refusals_total.labels(outcome=_outcome, symbol=_symbol)
+
+
+def _count_refusal(outcome: str, symbol: str) -> None:
+    if outcome in _REFUSAL_OUTCOMES:
+        signal_refusals_total.labels(
+            outcome=outcome, symbol=symbol if symbol in _REFUSAL_SYMBOLS else "other"
+        ).inc()
+
+
 def record_signal_outcome(dispatch_method):
     @functools.wraps(dispatch_method)
     async def wrapper(self, signal: Signal) -> dict[str, Any]:
@@ -284,6 +322,7 @@ def record_signal_outcome(dispatch_method):
         outcome = _signal_outcome(result)
         signal_outcomes_total.labels(outcome=outcome).inc()
         otel_signal_outcomes_total.add(1, {"outcome": outcome})
+        _count_refusal(outcome, signal.symbol)
         return result
 
     return wrapper

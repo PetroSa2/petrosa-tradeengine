@@ -127,3 +127,168 @@ async def test_scale_out_ignores_a_position_id(dispatcher: Dispatcher) -> None:
             decision_payload={"position_id": "pos-a"},
         )
     assert result["positions_affected"] == 2
+
+
+@pytest.mark.asyncio
+async def test_two_exits_with_the_same_id_close_once_and_siblings_keep_their_quantity(
+    dispatcher: Dispatcher,
+) -> None:
+    # Review finding: the row started "open" and stayed open, so a repeat closed again (from a sibling's qty).
+    a = _pos("sp-a", "pos-a", "cid-a")
+    b = _pos("sp-b", "pos-b", "cid-b", entry_quantity=2.0)
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = {
+        "order_id": "o1",
+        "fill_price": 50000.0,
+    }
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [a, b]
+        spm.close_strategy_position = AsyncMock(
+            return_value={}
+        )  # books, but even if it marks nothing
+        pub.publish = AsyncMock(return_value=True)
+        for _ in range(2):
+            await dispatcher.handle_cio_position_lifecycle_action(
+                action="exit_now",
+                strategy_id="spread_liquidity",
+                decision_payload={"position_id": "pos-a"},
+            )
+    assert _closed_ids(dispatcher) == ["pos-a"]
+    spm.close_strategy_position.assert_awaited_once()
+    kw = spm.close_strategy_position.await_args.kwargs
+    assert kw["strategy_position_id"] == "sp-a"
+    assert kw["exit_price"] == 50000.0
+    assert kw["close_reason"] == "cio_exit_now"
+    assert a["status"] == "closed"
+    assert b["status"] == "open" and b["entry_quantity"] == 2.0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_exits_with_the_same_id_close_once(
+    dispatcher: Dispatcher,
+) -> None:
+    import asyncio
+
+    a = _pos("sp-a", "pos-a", "cid-a")
+    gate = asyncio.Event()
+
+    async def slow_close(**_kw):
+        await gate.wait()
+        return {
+            "position_closed": True,
+            "close_result": {"order_id": "o1"},
+            "status": "success",
+        }
+
+    dispatcher.close_position_with_cleanup = AsyncMock(side_effect=slow_close)
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [a]
+        spm.close_strategy_position = AsyncMock(return_value={})
+        pub.publish = AsyncMock(return_value=True)
+        call = dispatcher.handle_cio_position_lifecycle_action(
+            action="exit_now",
+            strategy_id="spread_liquidity",
+            decision_payload={"position_id": "pos-a"},
+        )
+        first = asyncio.ensure_future(call)
+        await asyncio.sleep(0)
+        second = await asyncio.wait_for(  # a second close would block on the gate
+            dispatcher.handle_cio_position_lifecycle_action(
+                action="exit_now",
+                strategy_id="spread_liquidity",
+                decision_payload={"position_id": "pos-a"},
+            ),
+            timeout=2,
+        )
+        gate.set()
+        await first
+    assert dispatcher.close_position_with_cleanup.await_count == 1
+    assert second["details"][0]["status"] == "already_requested"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_close_can_be_asked_again(dispatcher: Dispatcher) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup = AsyncMock(
+        side_effect=[
+            {"position_closed": False, "close_result": None, "status": "failed"},
+            {
+                "position_closed": True,
+                "close_result": {"order_id": "o2"},
+                "status": "success",
+            },
+        ]
+    )
+    for _ in range(2):
+        await _exit(dispatcher, [a], {"position_id": "pos-a"})
+    assert dispatcher.close_position_with_cleanup.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_named_exit_keeps_the_side_legs_and_the_old_path_does_not(
+    dispatcher: Dispatcher,
+) -> None:
+    await _exit(dispatcher, [_pos("sp-a", "pos-a", "cid-a")], {"position_id": "pos-a"})
+    assert (
+        dispatcher.close_position_with_cleanup.await_args.kwargs["keep_side_protection"]
+        is True
+    )
+    dispatcher.close_position_with_cleanup.reset_mock()
+    await _exit(dispatcher, [_pos("sp-b", "pos-b", "cid-b")], {})
+    assert (
+        "keep_side_protection"
+        not in dispatcher.close_position_with_cleanup.await_args.kwargs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep", [True, False])
+async def test_close_with_cleanup_cancels_the_side_legs_only_without_keep(
+    keep: bool,
+) -> None:
+    # With keep_side_protection the legs stay and the #651 leg sync resizes them to the side quantity left
+    # (tests/test_protective_legs_651.py::test_ac2_resize_side_10_to_6 proves the resize).
+    from tradeengine.exchange_truth_store import ExchangeTruthStore, PositionSnapshot
+
+    exchange = AsyncMock()
+    exchange.execute = AsyncMock(return_value={"status": "FILLED", "order_id": "c1"})
+    disp = Dispatcher(exchange=exchange)
+    disp.protective_leg_manager.request_sync = MagicMock()  # type: ignore[method-assign]
+    disp.position_manager.close_position_record = AsyncMock()  # type: ignore[method-assign]
+    disp.oco_manager.active_oco_pairs["BTCUSDT_SHORT"] = [{"status": "active"}]
+    disp.oco_manager.cancel_oco_pair = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    store = ExchangeTruthStore()
+    store._positions = {
+        ("BTCUSDT", "SHORT"): PositionSnapshot(
+            symbol="BTCUSDT",
+            side="SHORT",
+            quantity=3.0,
+            entry_price=1.0,
+            unrealized_pnl=0.0,
+        )
+    }
+    store._is_ready = True
+    disp.user_data_consumer = MagicMock(store=store)  # type: ignore[assignment]
+
+    result = await disp.close_position_with_cleanup(
+        position_id="pos-a",
+        symbol="BTCUSDT",
+        position_side="SHORT",
+        quantity=1.0,
+        reason="cio_exit_now",
+        cio_audited=True,
+        keep_side_protection=keep,
+    )
+    assert result["position_closed"] is True
+    assert disp.oco_manager.cancel_oco_pair.await_count == (0 if keep else 1)
+    disp.protective_leg_manager.request_sync.assert_called_with(
+        "BTCUSDT", "SHORT", reason="close:cio_exit_now"
+    )
+    assert (
+        exchange.execute.await_args.args[0].amount == 1.0
+    )  # only this position, not the side

@@ -8571,9 +8571,14 @@ class Dispatcher:
         quantity: float,
         reason: str = "manual",
         cio_audited: bool = False,
+        keep_side_protection: bool = False,
     ) -> dict[str, Any]:
         """
         Close a position and clean up all associated SL/TP orders (OCO cleanup)
+
+        ``keep_side_protection`` (petrosa-tradeengine#1001): closing ONE of several positions on a side must not
+        cancel the side's protective legs, which also cover the other positions. The legs are kept and the leg
+        sync below (#651) resizes them to the side quantity left, as for a scale-out.
 
         Args:
             position_id: Unique identifier for the position
@@ -8596,7 +8601,13 @@ class Dispatcher:
             # Step 1: Cancel associated OCO orders first
             oco_cancelled = False
             exchange_position_key = f"{symbol}_{position_side}"
-            if exchange_position_key in self.oco_manager.active_oco_pairs:
+            if keep_side_protection:
+                self.logger.info(
+                    "Keeping the %s protective legs: they also cover other positions; "
+                    "the leg sync resizes them after the close",
+                    exchange_position_key,
+                )
+            elif exchange_position_key in self.oco_manager.active_oco_pairs:
                 self.logger.info(
                     f"🔄 CANCELLING OCO ORDERS FOR POSITION {exchange_position_key}"
                 )
@@ -8937,7 +8948,11 @@ class Dispatcher:
         for pos in positions:
             strategy_position_id = pos["strategy_position_id"]
             try:
-                if action == "exit_now":
+                if action == "exit_now" and "position_id" in results:
+                    affected.append(
+                        await self._cio_exit_one(strategy_id, pos, decision_payload)
+                    )
+                elif action == "exit_now":
                     affected.append(
                         await self._cio_exit_now(strategy_id, pos, decision_payload)
                     )
@@ -8975,8 +8990,76 @@ class Dispatcher:
         results["details"] = affected
         return results
 
-    async def _cio_exit_now(
+    async def _cio_exit_one(
         self, strategy_id: str, pos: dict[str, Any], decision_payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """EXIT_NOW for ONE named position (petrosa-tradeengine#1001).
+
+        Once only: the position is claimed before the close is awaited, so a repeat or concurrent exit for it is a
+        no-op, and a successful close marks the strategy row closed (P&L and fee booked by
+        ``close_strategy_position``). The side's protective legs are kept for the other positions and resized by
+        the leg sync. A close that did not happen releases the claim."""
+        strategy_position_id = pos["strategy_position_id"]
+        claimed = self.__dict__.setdefault("_cio_exit_claimed", set())
+        if strategy_position_id in claimed or pos.get("status") != "open":
+            self.logger.info(
+                "cio_position_action.exit_already_requested strategy_id=%s "
+                "strategy_position_id=%s (no-op)",
+                strategy_id,
+                strategy_position_id,
+            )
+            return {
+                "strategy_position_id": strategy_position_id,
+                "status": "already_requested",
+            }
+        claimed.add(strategy_position_id)
+        try:
+            result = await self._cio_exit_now(
+                strategy_id, pos, decision_payload, keep_side_protection=True
+            )
+        except Exception:
+            claimed.discard(strategy_position_id)
+            raise
+        if not result.get("position_closed"):
+            claimed.discard(strategy_position_id)
+            return result
+        close = result.pop("close_result", None) or {}
+        exit_price = next(
+            (
+                close[k]
+                for k in ("fill_price", "average_price", "price")
+                if close.get(k) is not None
+            ),
+            None,
+        )
+        try:
+            await strategy_position_manager.close_strategy_position(
+                strategy_position_id=strategy_position_id,
+                exit_price=float(exit_price) if exit_price is not None else None,
+                close_reason="cio_exit_now",
+                exit_order_id=str(close.get("order_id") or "") or None,
+                pnl_unknown=exit_price is None,
+                exit_fee=close.get("commission"),
+                exit_fee_asset=close.get("commission_asset"),
+                trade_id=str(close.get("trade_id") or "") or None,
+            )
+        except Exception as e:
+            self.logger.error(
+                "cio_exit_one.mark_closed_failed strategy_position_id=%s error=%s",
+                strategy_position_id,
+                e,
+            )
+        # The exchange close happened: the row must never match again, even if booking failed.
+        if pos.get("status") == "open":
+            pos["status"] = "closed"
+        return result
+
+    async def _cio_exit_now(
+        self,
+        strategy_id: str,
+        pos: dict[str, Any],
+        decision_payload: dict[str, Any],
+        keep_side_protection: bool = False,
     ) -> dict[str, Any]:
         """EXIT_NOW: fully close one strategy position via the existing
         OCO-aware close path (cancels protective orders + market-closes).
@@ -8994,6 +9077,7 @@ class Dispatcher:
             quantity=pos["entry_quantity"],
             reason="cio_exit_now",
             cio_audited=True,
+            **({"keep_side_protection": True} if keep_side_protection else {}),
         )
         if close_result.get("position_closed"):
             fill = (close_result.get("close_result") or {}).get("order_id", "")
@@ -9013,11 +9097,14 @@ class Dispatcher:
                 },
                 client_order_id=pos.get("client_order_id"),
             )
-        return {
+        outcome = {
             "strategy_position_id": strategy_position_id,
             "status": close_result.get("status"),
             "position_closed": close_result.get("position_closed"),
         }
+        if keep_side_protection:
+            outcome["close_result"] = close_result.get("close_result")
+        return outcome
 
     async def _cio_scale_out(
         self, strategy_id: str, pos: dict[str, Any], decision_payload: dict[str, Any]

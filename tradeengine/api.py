@@ -764,6 +764,8 @@ async def root() -> dict[str, Any]:
         "version": os.getenv("SERVICE_VERSION", "1.2.13"),
         "status": "running",
         "environment": settings.environment,
+        # CIO sends a position id in exit_now only when this is advertised (petrosa-tradeengine#1001).
+        "capabilities": ["exit_now_by_position_id"],
         "features": [
             "Multi-strategy signal aggregation",
             "Deterministic rule-based processing",

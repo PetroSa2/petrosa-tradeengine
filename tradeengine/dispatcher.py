@@ -8896,6 +8896,33 @@ class Dispatcher:
             )
             if p.get("status") == "open"
         ]
+        # petrosa-tradeengine#1001: an exit_now that names a position closes only that one. Without an id every
+        # open position of the strategy is closed, as before. The id is the position id, the strategy position id
+        # or the client order id CIO registered.
+        target = decision_payload.get("position_id") if action == "exit_now" else None
+        if isinstance(target, str) and target.strip():
+            target = target.strip()
+            results["position_id"] = target
+            positions = [
+                p
+                for p in positions
+                if target
+                in (
+                    p.get("position_id"),
+                    p.get("strategy_position_id"),
+                    p.get("client_order_id"),
+                )
+            ]
+            if not positions:
+                self.logger.info(
+                    "cio_position_action.unknown_position_id action=%s strategy_id=%s "
+                    "position_id=%s (no open position with this id — no-op)",
+                    action,
+                    strategy_id,
+                    target,
+                )
+                results["positions_affected"] = 0
+                return results
         if not positions:
             self.logger.info(
                 "cio_position_action.no_open_position action=%s strategy_id=%s "

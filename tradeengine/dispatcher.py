@@ -1,9 +1,11 @@
 import asyncio
 import functools
+import hashlib
 import logging
 import math
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any, Literal
@@ -282,6 +284,35 @@ _REFUSAL_OUTCOMES = frozenset(f"skip_{reason}" for reason in _SKIP_OUTCOME_REASO
 }
 # 22 outcomes x (12 symbols + "other") = 286 series at most, whatever SUPPORTED_SYMBOLS holds.
 _MAX_REFUSAL_SYMBOLS = 12
+# Waits between tries of an exit's filled-event publish (petrosa-tradeengine#1001).
+_CIO_EXIT_EVENT_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
+# An exit whose outcome is unknown (timeout, lost reply) holds its claim this long; the next attempt asks the
+# exchange for the order first.
+_CIO_EXIT_UNKNOWN_HOLD_SECONDS = 30.0
+CIO_EXIT_CLIENT_ID_PREFIX = "cx-"
+
+
+def cio_exit_client_order_id(strategy_position_id: str) -> str:
+    """The stable client order id of a CIO exit close (petrosa-tradeengine#1001): the same for every attempt and
+    after a restart. Binance allows 36 characters, so the id is a prefix plus 32 hex of a SHA-256 hash."""
+    digest = hashlib.sha256(str(strategy_position_id).encode()).hexdigest()[:32]
+    return f"{CIO_EXIT_CLIENT_ID_PREFIX}{digest}"
+
+
+def _positive_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _exit_order_happened(order: dict[str, Any]) -> bool:
+    """An exchange order that closed something or may still: never send another for the same position."""
+    status = str(order.get("status") or "").upper()
+    if status in {"NEW", "PARTIALLY_FILLED", "FILLED"}:
+        return True
+    return _positive_number(order.get("executed_qty")) is not None
 
 
 def _refusal_symbols(configured: list[str]) -> frozenset[str]:
@@ -8571,9 +8602,15 @@ class Dispatcher:
         quantity: float,
         reason: str = "manual",
         cio_audited: bool = False,
+        keep_side_protection: bool = False,
+        client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """
         Close a position and clean up all associated SL/TP orders (OCO cleanup)
+
+        ``keep_side_protection`` (petrosa-tradeengine#1001): closing ONE of several positions on a side must not
+        cancel the side's protective legs, which also cover the other positions. The legs are kept and the leg
+        sync below (#651) resizes them to the side quantity left, as for a scale-out.
 
         Args:
             position_id: Unique identifier for the position
@@ -8596,7 +8633,13 @@ class Dispatcher:
             # Step 1: Cancel associated OCO orders first
             oco_cancelled = False
             exchange_position_key = f"{symbol}_{position_side}"
-            if exchange_position_key in self.oco_manager.active_oco_pairs:
+            if keep_side_protection:
+                self.logger.info(
+                    "Keeping the %s protective legs: they also cover other positions; "
+                    "the leg sync resizes them after the close",
+                    exchange_position_key,
+                )
+            elif exchange_position_key in self.oco_manager.active_oco_pairs:
                 self.logger.info(
                     f"🔄 CANCELLING OCO ORDERS FOR POSITION {exchange_position_key}"
                 )
@@ -8760,7 +8803,9 @@ class Dispatcher:
                     conditional_direction=None,
                     conditional_timeout=None,
                     iceberg_quantity=None,
-                    client_order_id=None,
+                    # A stable id (petrosa-tradeengine#1001) lets a retry find the first order instead of
+                    # sending a second one.
+                    client_order_id=client_order_id,
                     order_id=f"close_{position_id}_{int(time.time())}",
                     status=OrderStatus.PENDING,
                     filled_amount=0.0,
@@ -8896,6 +8941,33 @@ class Dispatcher:
             )
             if p.get("status") == "open"
         ]
+        # petrosa-tradeengine#1001: an exit_now that names a position closes only that one. Without an id every
+        # open position of the strategy is closed, as before. The id is the position id, the strategy position id
+        # or the client order id CIO registered.
+        target = decision_payload.get("position_id") if action == "exit_now" else None
+        if isinstance(target, str) and target.strip():
+            target = target.strip()
+            results["position_id"] = target
+            positions = [
+                p
+                for p in positions
+                if target
+                in (
+                    p.get("position_id"),
+                    p.get("strategy_position_id"),
+                    p.get("client_order_id"),
+                )
+            ]
+            if not positions:
+                self.logger.info(
+                    "cio_position_action.unknown_position_id action=%s strategy_id=%s "
+                    "position_id=%s (no open position with this id — no-op)",
+                    action,
+                    strategy_id,
+                    target,
+                )
+                results["positions_affected"] = 0
+                return results
         if not positions:
             self.logger.info(
                 "cio_position_action.no_open_position action=%s strategy_id=%s "
@@ -8912,7 +8984,12 @@ class Dispatcher:
             try:
                 if action == "exit_now":
                     affected.append(
-                        await self._cio_exit_now(strategy_id, pos, decision_payload)
+                        await self._cio_exit_once(
+                            strategy_id,
+                            pos,
+                            decision_payload,
+                            named="position_id" in results,
+                        )
                     )
                 elif action == "scale_out":
                     affected.append(
@@ -8948,8 +9025,249 @@ class Dispatcher:
         results["details"] = affected
         return results
 
+    async def _cio_exit_once(
+        self,
+        strategy_id: str,
+        pos: dict[str, Any],
+        decision_payload: dict[str, Any],
+        *,
+        named: bool,
+    ) -> dict[str, Any]:
+        """EXIT_NOW for one strategy position, on the exchange at most once (petrosa-tradeengine#1001).
+
+        - The close order carries a stable client order id derived from the strategy position id
+          (:func:`cio_exit_client_order_id`). Before any order is sent the exchange is asked for that id: an order
+          already there (sent before a timeout, a restart or a lost reply) is used, and no second order is sent.
+          A lookup that fails sends nothing.
+        - Every exit_now, named or close-all, claims the position first, so a concurrent exit is a no-op. The
+          claim is kept once a close is known; an unknown outcome keeps it for ``_CIO_EXIT_UNKNOWN_HOLD_SECONDS``
+          (the next attempt then asks the exchange again); a cancellation or an error frees it (try/finally).
+        - A NAMED exit keeps the side's protective legs and books the filled quantity before the event publish.
+        """
+        strategy_position_id = pos["strategy_position_id"]
+        claims: dict[str, Any] = self.__dict__.setdefault("_cio_exit_claimed", {})
+        state = claims.get(strategy_position_id)
+        held_until = state if isinstance(state, float) else None
+        if (
+            pos.get("status") != "open"
+            or state in ("closing", "closed")
+            or (held_until is not None and time.monotonic() < held_until)
+        ):
+            self.logger.info(
+                "cio_position_action.exit_already_requested strategy_id=%s "
+                "strategy_position_id=%s state=%s (no-op)",
+                strategy_id,
+                strategy_position_id,
+                state,
+            )
+            return {
+                "strategy_position_id": strategy_position_id,
+                "status": "already_requested",
+            }
+        claims[strategy_position_id] = "closing"
+        cid = cio_exit_client_order_id(strategy_position_id)
+        try:
+            known, found = await self._find_cio_exit_order(pos, cid)
+            if not known:
+                claims[strategy_position_id] = (
+                    time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                )
+                return {
+                    "strategy_position_id": strategy_position_id,
+                    "status": "order_lookup_failed",
+                    "position_closed": False,
+                }
+            if found is not None and _exit_order_happened(found):
+                # An earlier attempt already closed it: book it, send nothing.
+                self.logger.warning(
+                    "cio_exit_now.order_already_on_exchange strategy_position_id=%s "
+                    "client_order_id=%s status=%s (no new order)",
+                    strategy_position_id,
+                    cid,
+                    found.get("status"),
+                )
+                # Book (both modes), then tell CIO; the event goes out only once the row is booked.
+                booked = await self._book_cio_exit(pos, found)
+                if booked:
+                    claims[strategy_position_id] = "closed"
+                    await self._publish_cio_exit_filled(strategy_id, pos, found)
+                else:
+                    claims[strategy_position_id] = (
+                        time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                    )
+                self._after_cio_exit(claims, pos)
+                return {
+                    "strategy_position_id": strategy_position_id,
+                    "status": "already_on_exchange",
+                    "position_closed": booked,
+                }
+            result = await self._cio_exit_now(
+                strategy_id,
+                pos,
+                decision_payload,
+                keep_side_protection=named,
+                on_closed=self._book_cio_exit if named else None,
+                client_order_id=cid,
+            )
+            if result.get("position_closed") and result.get("booked") is not False:
+                claims[strategy_position_id] = "closed"
+            elif result.get("position_closed"):
+                # Accepted but no fill known yet (NEW ack): hold, then the lookup books the real fill.
+                claims[strategy_position_id] = (
+                    time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                )
+            elif str(result.get("status") or "").startswith("skipped"):
+                claims.pop(strategy_position_id, None)  # no order was sent
+            else:
+                # The order may have reached the exchange (timeout, lost reply): hold, then ask again first.
+                claims[strategy_position_id] = (
+                    time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                )
+            self._after_cio_exit(claims, pos)
+            return result
+        finally:
+            if claims.get(strategy_position_id) == "closing":
+                claims.pop(strategy_position_id, None)
+
+    def _after_cio_exit(self, claims: dict[str, Any], pos: dict[str, Any]) -> None:
+        """A row that is no longer open never matches an exit again, so its claim is dropped (no leak). A row
+        that is still open after a "closed" claim is a partial fill: logged, the remainder stays open.
+        shortcut: the remainder is not closed by a repeat exit (the row is partially_closed); upgrade with a
+        second fixed id built from the booked quantity."""
+        sp = pos["strategy_position_id"]
+        if pos.get("status") != "open":
+            claims.pop(sp, None)
+        elif claims.get(sp) == "closed":
+            self.logger.error(
+                "cio_exit_now.partial_fill_remainder_open strategy_position_id=%s", sp
+            )
+
+    async def _find_cio_exit_order(
+        self, pos: dict[str, Any], client_order_id: str
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """(known, order): the exchange order sent with ``client_order_id``, or None when it has none.
+        ``known`` is False when the exchange could not be asked: then nothing may be sent."""
+        lookup = getattr(self.exchange, "get_order_by_client_id", None)
+        if not callable(lookup):
+            return (
+                True,
+                None,
+            )  # an exchange without lookups (simulator) never received a close
+        try:
+            found = await lookup(pos["symbol"], client_order_id)
+        except Exception as e:
+            self.logger.error(
+                "cio_exit_now.order_lookup_failed strategy_position_id=%s error=%s "
+                "(nothing sent)",
+                pos["strategy_position_id"],
+                e,
+            )
+            return False, None
+        return True, found if isinstance(found, dict) else None
+
+    async def _book_cio_exit(self, pos: dict[str, Any], close: dict[str, Any]) -> bool:
+        """Book a named exit's strategy row: only the filled quantity. FILLED with no quantity reported books the
+        rest of the row; an unfilled or unmeasured partial fill books nothing (logged), and the claim still stops
+        any second close. A full close is marked closed in memory even when the booking write fails."""
+        strategy_position_id = pos["strategy_position_id"]
+        status = str(close.get("status") or "").upper()
+        if status in ("NEW", "PARTIALLY_FILLED"):
+            # A market order's reply is often an ack (NEW, nothing filled yet): read the order again.
+            known, again = await self._find_cio_exit_order(
+                pos, cio_exit_client_order_id(strategy_position_id)
+            )
+            if known and again is not None:
+                close = {**close, **again}
+                status = str(close.get("status") or "").upper()
+        filled = _positive_number(close.get("executed_qty"))
+        if filled is None and status != "FILLED":
+            self.logger.error(
+                "cio_exit_one.not_booked strategy_position_id=%s status=%s "
+                "(no filled quantity reported)",
+                strategy_position_id,
+                status,
+            )
+            return False
+        exit_price = next(
+            (
+                _positive_number(close.get(k))
+                for k in ("fill_price", "average_price", "avg_price", "price")
+                if _positive_number(close.get(k)) is not None
+            ),
+            None,
+        )
+        try:
+            await strategy_position_manager.close_strategy_position(
+                strategy_position_id=strategy_position_id,
+                exit_price=exit_price,
+                exit_quantity=filled,
+                close_reason="cio_exit_now",
+                exit_order_id=str(close.get("order_id") or "") or None,
+                pnl_unknown=exit_price is None,
+                exit_fee=close.get("commission", close.get("fees")),
+                exit_fee_asset=close.get("commission_asset", close.get("fee_asset")),
+                trade_id=str(close.get("trade_id") or "") or None,
+            )
+        except Exception as e:
+            self.logger.error(
+                "cio_exit_one.mark_closed_failed strategy_position_id=%s error=%s",
+                strategy_position_id,
+                e,
+            )
+        full = filled is None or filled >= float(pos.get("entry_quantity") or 0)
+        if full and pos.get("status") == "open":
+            pos["status"] = "closed"
+        return True
+
+    async def _publish_cio_exit_filled(
+        self, strategy_id: str, pos: dict[str, Any], close: dict[str, Any]
+    ) -> bool:
+        """Publish the exit's ``filled`` event, retried on its own. Never raises: the close already happened."""
+        strategy_position_id = pos["strategy_position_id"]
+        delays = (*_CIO_EXIT_EVENT_RETRY_DELAYS, None)
+        for delay in delays:
+            try:
+                sent = await execution_event_publisher.publish(
+                    event_type="filled",
+                    strategy_id=strategy_id,
+                    order_id=str(close.get("order_id") or strategy_position_id),
+                    reason="cio_exit_now",
+                    decision_id=pos.get("decision_id"),
+                    extra={
+                        "symbol": pos["symbol"],
+                        "side": exit_order_side(pos["side"]) or pos["side"],
+                        "position_side": position_side_of(pos["side"]),
+                        "reduce_only": True,
+                        # exit_now is always a full close of the strategy position.
+                        "position_status": "closed",
+                    },
+                    client_order_id=pos.get("client_order_id"),
+                )
+                if sent is not False:
+                    return True
+            except Exception as e:
+                self.logger.warning(
+                    "cio_exit_now.event_publish_failed strategy_position_id=%s error=%s",
+                    strategy_position_id,
+                    e,
+                )
+            if delay is not None:
+                await asyncio.sleep(delay)
+        self.logger.error(
+            "cio_exit_now.event_not_published strategy_position_id=%s (the close itself is done)",
+            strategy_position_id,
+        )
+        return False
+
     async def _cio_exit_now(
-        self, strategy_id: str, pos: dict[str, Any], decision_payload: dict[str, Any]
+        self,
+        strategy_id: str,
+        pos: dict[str, Any],
+        decision_payload: dict[str, Any],
+        keep_side_protection: bool = False,
+        on_closed: Callable[[dict[str, Any], dict[str, Any]], Awaitable[bool]]
+        | None = None,
+        client_order_id: str | None = None,
     ) -> dict[str, Any]:
         """EXIT_NOW: fully close one strategy position via the existing
         OCO-aware close path (cancels protective orders + market-closes).
@@ -8967,25 +9285,23 @@ class Dispatcher:
             quantity=pos["entry_quantity"],
             reason="cio_exit_now",
             cio_audited=True,
+            **({"keep_side_protection": True} if keep_side_protection else {}),
+            **({"client_order_id": client_order_id} if client_order_id else {}),
         )
         if close_result.get("position_closed"):
-            fill = (close_result.get("close_result") or {}).get("order_id", "")
-            await execution_event_publisher.publish(
-                event_type="filled",
-                strategy_id=strategy_id,
-                order_id=str(fill or strategy_position_id),
-                reason="cio_exit_now",
-                decision_id=pos.get("decision_id"),
-                extra={
-                    "symbol": pos["symbol"],
-                    "side": exit_order_side(pos["side"]) or pos["side"],
-                    "position_side": position_side_of(pos["side"]),
-                    "reduce_only": True,
-                    # exit_now is always a full close of the strategy position.
-                    "position_status": "closed",
-                },
-                client_order_id=pos.get("client_order_id"),
-            )
+            close = close_result.get("close_result") or {}
+            # Booking first: the row is closed before any publish.
+            booked = True
+            if on_closed is not None:
+                booked = bool(await on_closed(pos, close))
+            if booked:
+                await self._publish_cio_exit_filled(strategy_id, pos, close)
+            return {
+                "strategy_position_id": strategy_position_id,
+                "status": close_result.get("status"),
+                "position_closed": True,
+                "booked": booked,
+            }
         return {
             "strategy_position_id": strategy_position_id,
             "status": close_result.get("status"),

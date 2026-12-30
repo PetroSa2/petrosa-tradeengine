@@ -9079,7 +9079,6 @@ class Dispatcher:
                 }
             if found is not None and _exit_order_happened(found):
                 # An earlier attempt already closed it: book it, send nothing.
-                claims[strategy_position_id] = "closed"
                 self.logger.warning(
                     "cio_exit_now.order_already_on_exchange strategy_position_id=%s "
                     "client_order_id=%s status=%s (no new order)",
@@ -9087,12 +9086,20 @@ class Dispatcher:
                     cid,
                     found.get("status"),
                 )
-                if named:
-                    await self._book_cio_exit(pos, found)
+                # Book (both modes), then tell CIO; the event goes out only once the row is booked.
+                booked = await self._book_cio_exit(pos, found)
+                if booked:
+                    claims[strategy_position_id] = "closed"
+                    await self._publish_cio_exit_filled(strategy_id, pos, found)
+                else:
+                    claims[strategy_position_id] = (
+                        time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                    )
+                self._after_cio_exit(claims, pos)
                 return {
                     "strategy_position_id": strategy_position_id,
                     "status": "already_on_exchange",
-                    "position_closed": True,
+                    "position_closed": booked,
                 }
             result = await self._cio_exit_now(
                 strategy_id,
@@ -9102,8 +9109,13 @@ class Dispatcher:
                 on_closed=self._book_cio_exit if named else None,
                 client_order_id=cid,
             )
-            if result.get("position_closed"):
+            if result.get("position_closed") and result.get("booked") is not False:
                 claims[strategy_position_id] = "closed"
+            elif result.get("position_closed"):
+                # Accepted but no fill known yet (NEW ack): hold, then the lookup books the real fill.
+                claims[strategy_position_id] = (
+                    time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                )
             elif str(result.get("status") or "").startswith("skipped"):
                 claims.pop(strategy_position_id, None)  # no order was sent
             else:
@@ -9111,10 +9123,24 @@ class Dispatcher:
                 claims[strategy_position_id] = (
                     time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
                 )
+            self._after_cio_exit(claims, pos)
             return result
         finally:
             if claims.get(strategy_position_id) == "closing":
                 claims.pop(strategy_position_id, None)
+
+    def _after_cio_exit(self, claims: dict[str, Any], pos: dict[str, Any]) -> None:
+        """A row that is no longer open never matches an exit again, so its claim is dropped (no leak). A row
+        that is still open after a "closed" claim is a partial fill: logged, the remainder stays open.
+        shortcut: the remainder is not closed by a repeat exit (the row is partially_closed); upgrade with a
+        second fixed id built from the booked quantity."""
+        sp = pos["strategy_position_id"]
+        if pos.get("status") != "open":
+            claims.pop(sp, None)
+        elif claims.get(sp) == "closed":
+            self.logger.error(
+                "cio_exit_now.partial_fill_remainder_open strategy_position_id=%s", sp
+            )
 
     async def _find_cio_exit_order(
         self, pos: dict[str, Any], client_order_id: str
@@ -9139,12 +9165,20 @@ class Dispatcher:
             return False, None
         return True, found if isinstance(found, dict) else None
 
-    async def _book_cio_exit(self, pos: dict[str, Any], close: dict[str, Any]) -> None:
+    async def _book_cio_exit(self, pos: dict[str, Any], close: dict[str, Any]) -> bool:
         """Book a named exit's strategy row: only the filled quantity. FILLED with no quantity reported books the
         rest of the row; an unfilled or unmeasured partial fill books nothing (logged), and the claim still stops
         any second close. A full close is marked closed in memory even when the booking write fails."""
         strategy_position_id = pos["strategy_position_id"]
         status = str(close.get("status") or "").upper()
+        if status in ("NEW", "PARTIALLY_FILLED"):
+            # A market order's reply is often an ack (NEW, nothing filled yet): read the order again.
+            known, again = await self._find_cio_exit_order(
+                pos, cio_exit_client_order_id(strategy_position_id)
+            )
+            if known and again is not None:
+                close = {**close, **again}
+                status = str(close.get("status") or "").upper()
         filled = _positive_number(close.get("executed_qty"))
         if filled is None and status != "FILLED":
             self.logger.error(
@@ -9153,7 +9187,7 @@ class Dispatcher:
                 strategy_position_id,
                 status,
             )
-            return
+            return False
         exit_price = next(
             (
                 _positive_number(close.get(k))
@@ -9183,6 +9217,7 @@ class Dispatcher:
         full = filled is None or filled >= float(pos.get("entry_quantity") or 0)
         if full and pos.get("status") == "open":
             pos["status"] = "closed"
+        return True
 
     async def _publish_cio_exit_filled(
         self, strategy_id: str, pos: dict[str, Any], close: dict[str, Any]
@@ -9230,7 +9265,7 @@ class Dispatcher:
         pos: dict[str, Any],
         decision_payload: dict[str, Any],
         keep_side_protection: bool = False,
-        on_closed: Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]]
+        on_closed: Callable[[dict[str, Any], dict[str, Any]], Awaitable[bool]]
         | None = None,
         client_order_id: str | None = None,
     ) -> dict[str, Any]:
@@ -9256,9 +9291,17 @@ class Dispatcher:
         if close_result.get("position_closed"):
             close = close_result.get("close_result") or {}
             # Booking first: the row is closed before any publish.
+            booked = True
             if on_closed is not None:
-                await on_closed(pos, close)
-            await self._publish_cio_exit_filled(strategy_id, pos, close)
+                booked = bool(await on_closed(pos, close))
+            if booked:
+                await self._publish_cio_exit_filled(strategy_id, pos, close)
+            return {
+                "strategy_position_id": strategy_position_id,
+                "status": close_result.get("status"),
+                "position_closed": True,
+                "booked": booked,
+            }
         return {
             "strategy_position_id": strategy_position_id,
             "status": close_result.get("status"),

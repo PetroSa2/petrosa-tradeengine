@@ -568,3 +568,91 @@ async def test_partial_fill_books_only_the_filled_quantity_and_row_stays_open(
     book = await _exit_named(dispatcher, a)
     assert book.await_args.kwargs["exit_quantity"] == 0.4
     assert a["status"] == "open"
+
+
+# ---- review B round 4: a recovered exit is booked and announced; a NEW ack is booked from a re-read ----
+
+
+async def _exit_with_pub(d: Dispatcher, pos: dict, payload: dict):
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [pos]
+        spm.close_strategy_position = AsyncMock(return_value={})
+        pub.publish = AsyncMock(return_value=True)
+        await d.handle_cio_position_lifecycle_action(
+            action="exit_now", strategy_id="spread_liquidity", decision_payload=payload
+        )
+        return spm.close_strategy_position, pub.publish
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{"position_id": "pos-a"}, {}])
+async def test_already_on_exchange_books_and_publishes_in_both_modes(
+    dispatcher: Dispatcher, lookup: AsyncMock, payload: dict
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    lookup.return_value = {"order_id": 9, "status": "FILLED", "executed_qty": "1.0"}
+    book, publish = await _exit_with_pub(dispatcher, a, payload)
+    dispatcher.close_position_with_cleanup.assert_not_awaited()
+    assert book.await_count == 1
+    assert publish.await_count == 1
+    assert a["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_named_new_ack_is_booked_from_the_reread_order(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = {
+        "order_id": "o1",
+        "status": "NEW",
+        "executed_qty": "0",
+    }
+    lookup.side_effect = [
+        None,  # before sending
+        {
+            "order_id": "o1",
+            "status": "FILLED",
+            "executed_qty": "1.0",
+            "avg_price": "50000",
+        },
+    ]
+    book, publish = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    assert book.await_args.kwargs["exit_quantity"] == 1.0
+    assert book.await_args.kwargs["exit_price"] == 50000.0
+    assert a["status"] == "closed"
+    assert publish.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_unbooked_new_ack_publishes_no_closed_event_and_is_booked_later(
+    dispatcher: Dispatcher, lookup: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tradeengine.dispatcher as dmod
+
+    monkeypatch.setattr(dmod, "_CIO_EXIT_UNKNOWN_HOLD_SECONDS", 0.0)
+    a = _pos("sp-a", "pos-a", "cid-a")
+    new = {"order_id": "o1", "status": "NEW", "executed_qty": "0"}
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = new
+    lookup.return_value = None  # nothing known yet, also on the re-read
+    book, publish = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    assert book.await_count == 0 and publish.await_count == 0
+    assert a["status"] == "open"
+    # later the exchange shows the fill: booked and announced once, no second order
+    lookup.return_value = {"order_id": "o1", "status": "FILLED", "executed_qty": "1.0"}
+    book, publish = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    assert dispatcher.close_position_with_cleanup.await_count == 1
+    assert book.await_count == 1 and publish.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_closed_rows_leave_no_claim_behind(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    assert a["status"] == "closed"
+    assert "sp-a" not in dispatcher.__dict__["_cio_exit_claimed"]

@@ -1480,6 +1480,7 @@ async def _alert_after_cycle(
     store: dict | None = None,
     orders: dict | None = None,
     journal_extra: bool = True,
+    journal: list[tuple[str, str]] | None = None,
 ) -> tuple[float, float, set[str], str]:
     """Run one cycle on a real PositionManager and read the real gauges."""
     from tradeengine import (
@@ -1497,6 +1498,8 @@ async def _alert_after_cycle(
     }
     if journal_extra:  # closed by a stop on the exchange; no new order since
         manager.positions[("ETHUSDT", "LONG")] = _local_pos("ETHUSDT", "LONG", 1.0)
+    if journal is not None:
+        manager.positions = {key: _local_pos(*key, 0.5) for key in journal}
     manager.exchange_truth_store = MagicMock()
     manager.exchange_truth_store.get_positions.return_value = {
         key: PositionSnapshot(
@@ -1578,3 +1581,50 @@ async def test_journal_mismatch_still_alerts_when_the_journal_is_the_source():
 
     assert {d["category"] for d in divergences} == {"raw_journal_count_mismatch"}
     assert rec.reconciliation_alert._value.get() == 1
+
+
+ETH_LONG = ("ETHUSDT", "LONG")
+LTC_LONG = ("LTCUSDT", "LONG")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("journal", "expected_alert"),
+    [
+        pytest.param([BTC_LONG, ETH_LONG], 0, id="one-stale-row"),
+        pytest.param([BTC_LONG, ETH_LONG, LTC_LONG], 0, id="two-stale-rows"),
+        pytest.param([], 1, id="position-missing"),
+        # More rows than the exchange, and still a position is missing.
+        pytest.param([ETH_LONG, LTC_LONG], 1, id="missing-behind-two-stale-rows"),
+        pytest.param(
+            [("BTCUSDT", "SHORT"), ETH_LONG], 1, id="missing-behind-the-other-side"
+        ),
+    ],
+)
+async def test_only_extra_journal_rows_silence_the_alert(journal, expected_alert):
+    """The exchange holds BTCUSDT LONG. Closing a position that is not in the
+    journal books no P&L, so that must alert."""
+    from tradeengine import position_reconciler as rec
+
+    rec.reconciliation_alert.set(1 - expected_alert)
+    with patch.object(rec.logger, "warning") as warning:
+        alert, journal_gauge, categories, _ = await _alert_after_cycle(
+            "on", journal=journal
+        )
+
+    assert categories == {"raw_journal_count_mismatch"}
+    assert journal_gauge == 1
+    assert alert == expected_alert
+    named = "not in the journal: BTCUSDT LONG" in str(warning.call_args_list)
+    assert named is bool(expected_alert)
+
+
+def test_count_divergence_names_the_missing_position():
+    exchange = {BTC_LONG: _local_pos(*BTC_LONG, 0.5)}
+    closed = {BTC_LONG: _local_pos(*BTC_LONG, 0.0)}  # a zero row is not a position
+
+    divergence = detect_count_divergence(closed, exchange)
+
+    assert divergence is not None
+    assert divergence["only_extra_rows"] is False
+    assert "not in the journal: BTCUSDT LONG" in divergence["detail"]

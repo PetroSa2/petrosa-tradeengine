@@ -38,8 +38,10 @@ ternary, not binary:
 The FR66 category-e alert (`tradeengine_position_reconciliation_alert`) fires at `1` for
 every divergence, degraded or unhealthy, even when intake isn't hard-blocked. One exception
 ([#995](https://github.com/PetroSa2/petrosa-tradeengine/issues/995)): it stays `0` when
-`raw_journal_count_mismatch` is the only divergence and `TE_EXCHANGE_TRUTH_STORE_ENABLED=on`.
-The journal is then refreshed only on a new order, so it lags after a stop fill. The mismatch
+`raw_journal_count_mismatch` is the only divergence, `TE_EXCHANGE_TRUTH_STORE_ENABLED=on`, and
+the journal only has extra rows. The journal is then refreshed only on a new order, so it keeps
+a closed position after a stop fill. If an open position is **missing** from the journal, the
+alert fires: closing that position would book no realized P&L. The log names it. The mismatch
 stays visible on `tradeengine_raw_journal_count_mismatch`, and
 `tradeengine_position_reconciliation_divergences_total` counts it once per cycle, not once
 per event.

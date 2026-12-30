@@ -65,8 +65,9 @@ reconciliation_evaluator_verdict = Gauge(
 # AC4 / FR66 category e: alert fires when divergences are active
 reconciliation_alert = Gauge(
     "tradeengine_position_reconciliation_alert",
-    "1 when position divergences are present, 0 when clean or when the only one is a "
-    "stale local journal while the exchange store is the position source (FR66 category e)",
+    "1 when position divergences are present, 0 when clean or when the only one is "
+    "leftover rows in the local journal while the exchange store is the position source "
+    "(FR66 category e)",
 )
 
 # #566: the reconciler classifies positionSide LONG/SHORT rows assuming the
@@ -316,14 +317,17 @@ def detect_count_divergence(
     Returns a single structured divergence record when the counts differ,
     else ``None``.
     """
-    raw_count = sum(
-        1
-        for pos in raw_journal_positions.values()
+    open_in_journal = {
+        key
+        for key, pos in raw_journal_positions.items()
         if float(pos.get("quantity", pos.get("amount", 0)) or 0) != 0
-    )
+    }
+    raw_count = len(open_in_journal)
     accessor_count = len(accessor_positions)
     if raw_count == accessor_count:
         return None
+    missing = sorted(accessor_positions.keys() - open_in_journal)
+    missing_detail = "".join(f"; not in the journal: {s} {side}" for s, side in missing)
     return {
         "category": "raw_journal_count_mismatch",
         "symbol": "ALL",
@@ -334,8 +338,12 @@ def detect_count_divergence(
             f"Raw local position journal has {raw_count} non-zero entries but "
             f"position_manager.get_positions() (the exchange-authoritative "
             f"accessor when enabled) reports {accessor_count} — any code path "
-            "still reading .positions directly may report a stale count (#587)"
+            f"still reading .positions directly may report a stale count (#587)"
+            f"{missing_detail}"
         ),
+        # #995: only leftover rows, as after an exchange close. Not decided by the
+        # counts alone: two leftover rows would hide one missing position.
+        "only_extra_rows": not missing,
     }
 
 
@@ -680,6 +688,8 @@ class PositionReconciler:
         if count_divergence is not None:
             divergences.append(count_divergence)
             raw_journal_count_mismatch.set(1)
+            if not count_divergence["only_extra_rows"]:
+                logger.warning("PositionReconciler: %s", count_divergence["detail"])
         else:
             raw_journal_count_mismatch.set(0)
 
@@ -849,17 +859,19 @@ class PositionReconciler:
             for d in divergences
         )
         # FR66 category e: the alert fires for every divergence, degraded or
-        # unhealthy, with one exception (#995): a journal count mismatch on its
-        # own while positions are read from the exchange store. The journal is
-        # then only refreshed on a new order, so it lags after a stop fill, and
-        # it keeps its own gauge. Do not refresh it here instead: a close that
-        # is still being booked reads its quantity and entry price from the
-        # journal, and would book no P&L.
-        journal_only = all(
-            d["category"] == "raw_journal_count_mismatch" for d in divergences
+        # unhealthy, with one exception (#995): the journal only has extra rows
+        # while positions are read from the exchange store. The journal is then
+        # only refreshed on a new order, so it keeps a closed position after a
+        # stop fill, and it keeps its own gauge. Do not refresh it here instead:
+        # a close that is still being booked reads its quantity and entry price
+        # from the journal, and would book no P&L. For the same reason an open
+        # position that is missing from the journal must alert.
+        stale_rows_only = all(
+            d["category"] == "raw_journal_count_mismatch" and d["only_extra_rows"]
+            for d in divergences
         )
         exchange_is_source = self._position_manager.get_positions_source() == "exchange"
-        reconciliation_alert.set(0 if journal_only and exchange_is_source else 1)
+        reconciliation_alert.set(0 if stale_rows_only and exchange_is_source else 1)
         # Backwards-compatible binary gauge: only the hard-unhealthy verdict
         # sets it to 1, so a `degraded` cycle (per #592) does not trip
         # existing alert rules keyed on ==1.

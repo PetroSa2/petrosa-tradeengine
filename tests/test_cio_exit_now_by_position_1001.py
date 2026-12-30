@@ -656,3 +656,56 @@ async def test_closed_rows_leave_no_claim_behind(
     await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
     assert a["status"] == "closed"
     assert "sp-a" not in dispatcher.__dict__["_cio_exit_claimed"]
+
+
+def _real_dispatcher() -> tuple[Dispatcher, AsyncMock]:
+    from tradeengine.exchange_truth_store import ExchangeTruthStore, PositionSnapshot
+
+    exchange = AsyncMock()
+    exchange.execute = AsyncMock(
+        return_value={"status": "FILLED", "order_id": "c1", "executed_qty": "1.0"}
+    )
+    exchange.get_order_by_client_id = AsyncMock(return_value=None)
+    disp = Dispatcher(exchange=exchange)
+    disp.protective_leg_manager.request_sync = MagicMock()  # type: ignore[method-assign]
+    disp.position_manager.close_position_record = AsyncMock()  # type: ignore[method-assign]
+    store = ExchangeTruthStore()
+    store._positions = {
+        ("BTCUSDT", "SHORT"): PositionSnapshot(
+            symbol="BTCUSDT",
+            side="SHORT",
+            quantity=3.0,
+            entry_price=1.0,
+            unrealized_pnl=0.0,
+        )
+    }
+    store._is_ready = True
+    disp.user_data_consumer = MagicMock(store=store)  # type: ignore[assignment]
+    return disp, exchange
+
+
+@pytest.mark.asyncio
+async def test_the_stable_client_order_id_reaches_the_order_sent_to_the_exchange() -> (
+    None
+):
+    from tradeengine.dispatcher import cio_exit_client_order_id
+
+    disp, exchange = _real_dispatcher()
+    await _exit_with_pub(disp, _pos("sp-a", "pos-a", "cid-a"), {"position_id": "pos-a"})
+    sent = exchange.execute.await_args.args[0]
+    assert sent.client_order_id == cio_exit_client_order_id("sp-a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["NEW", "PARTIALLY_FILLED"])
+async def test_lookup_finding_a_new_or_partial_order_sends_no_second_order(
+    status: str,
+) -> None:
+    disp, exchange = _real_dispatcher()
+    exchange.get_order_by_client_id.return_value = {
+        "order_id": 9,
+        "status": status,
+        "executed_qty": "0",
+    }
+    await _exit_with_pub(disp, _pos("sp-a", "pos-a", "cid-a"), {"position_id": "pos-a"})
+    exchange.execute.assert_not_awaited()

@@ -14,7 +14,6 @@ import time
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, cast
 
-from binance import Client
 from binance.enums import (
     FUTURE_ORDER_TYPE_LIMIT,
     FUTURE_ORDER_TYPE_MARKET,
@@ -30,6 +29,7 @@ from binance.exceptions import BinanceAPIException
 
 from contracts.order import TradeOrder
 from shared.constants import MAX_RETRY_ATTEMPTS, RETRY_BACKOFF_MULTIPLIER, RETRY_DELAY
+from tradeengine.exchange.binance_client import BinanceRestClient as Client
 from tradeengine.metrics import open_orders_bad_reply_total
 from tradeengine.minimum_order import FALLBACK_MARGIN, minimum_quantity
 from tradeengine.protective_leg_mode import CLOSE_POSITION, protective_leg_mode

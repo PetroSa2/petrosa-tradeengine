@@ -61,3 +61,11 @@ async def test_identity_headers_are_sent_on_requests(monkeypatch):
     assert captured is not None
     assert captured["X-Petrosa-Service"] == "tradeengine-test"
     assert captured["Authorization"] == "Bearer secret-token"
+
+
+def test_default_name_is_the_one_data_manager_knows(monkeypatch):
+    monkeypatch.delenv("DM_SERVICE_NAME", raising=False)
+
+    headers = data_manager_auth.data_manager_auth_headers()
+
+    assert headers["X-Petrosa-Service"] == "tradeengine"

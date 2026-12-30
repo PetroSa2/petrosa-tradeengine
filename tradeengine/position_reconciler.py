@@ -65,7 +65,8 @@ reconciliation_evaluator_verdict = Gauge(
 # AC4 / FR66 category e: alert fires when divergences are active
 reconciliation_alert = Gauge(
     "tradeengine_position_reconciliation_alert",
-    "1 when position divergences are present, 0 when clean (FR66 category e)",
+    "1 when position divergences are present, 0 when clean or when the only one is a "
+    "stale local journal while the exchange store is the position source (FR66 category e)",
 )
 
 # #566: the reconciler classifies positionSide LONG/SHORT rows assuming the
@@ -847,10 +848,18 @@ class PositionReconciler:
             + (f"[{d['resolution']}]" if d.get("resolution") else "")
             for d in divergences
         )
-        # FR66 category e: the alert still fires for ANY divergence,
-        # degraded or unhealthy, so operators/the runbook stay in the loop
-        # even when intake is not hard-blocked.
-        reconciliation_alert.set(1)
+        # FR66 category e: the alert fires for every divergence, degraded or
+        # unhealthy, with one exception (#995): a journal count mismatch on its
+        # own while positions are read from the exchange store. The journal is
+        # then only refreshed on a new order, so it lags after a stop fill, and
+        # it keeps its own gauge. Do not refresh it here instead: a close that
+        # is still being booked reads its quantity and entry price from the
+        # journal, and would book no P&L.
+        journal_only = all(
+            d["category"] == "raw_journal_count_mismatch" for d in divergences
+        )
+        exchange_is_source = self._position_manager.get_positions_source() == "exchange"
+        reconciliation_alert.set(0 if journal_only and exchange_is_source else 1)
         # Backwards-compatible binary gauge: only the hard-unhealthy verdict
         # sets it to 1, so a `degraded` cycle (per #592) does not trip
         # existing alert rules keyed on ==1.

@@ -1465,3 +1465,116 @@ class TestStaleStreamForcedReconnect:
         divergences = await reconciler.reconcile_once()
         assert isinstance(divergences, list)
         stream_consumer.force_reconnect.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# #995: a stale journal alone does not raise the alert
+# ---------------------------------------------------------------------------
+
+BTC_LONG = ("BTCUSDT", "LONG")
+
+
+async def _alert_after_cycle(
+    source: str,
+    exchange_qty: float = 0.5,
+    store: dict | None = None,
+    orders: dict | None = None,
+    journal_extra: bool = True,
+) -> tuple[float, float, set[str], str]:
+    """Run one cycle on a real PositionManager and read the real gauges."""
+    from tradeengine import (
+        position_manager as pm_module,
+        position_reconciler as rec,
+    )
+
+    store = {BTC_LONG: 0.5} if store is None else store
+    reconciler = _make_reconciler(
+        [_binance_pos("BTCUSDT", "LONG", exchange_qty)], {}, open_algo_orders=orders
+    )
+    manager = pm_module.PositionManager()
+    manager.positions = {
+        key: _local_pos(key[0], key[1], qty) for key, qty in store.items()
+    }
+    if journal_extra:  # closed by a stop on the exchange; no new order since
+        manager.positions[("ETHUSDT", "LONG")] = _local_pos("ETHUSDT", "LONG", 1.0)
+    manager.exchange_truth_store = MagicMock()
+    manager.exchange_truth_store.get_positions.return_value = {
+        key: PositionSnapshot(
+            symbol=key[0],
+            side=key[1],
+            quantity=qty,
+            entry_price=100.0,
+            mark_price=100.0,
+            unrealized_pnl=0.0,
+            notional=qty * 100.0,
+        )
+        for key, qty in store.items()
+    }
+    reconciler._position_manager = manager
+    reconciler._ghost_remediator = AsyncMock()
+    before = dict(manager.positions)
+    with patch.object(pm_module, "TE_EXCHANGE_TRUTH_STORE_ENABLED", source):
+        divergences = await reconciler.reconcile_once()
+    assert manager.positions == before  # still read-only
+    return (
+        rec.reconciliation_alert._value.get(),
+        rec.raw_journal_count_mismatch._value.get(),
+        {d["category"] for d in divergences},
+        reconciler.last_verdict,
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_journal_alone_does_not_alert_when_exchange_is_the_source():
+    from tradeengine import position_reconciler as rec
+
+    rec.reconciliation_alert.set(1)  # left over from an earlier cycle
+    alert, journal_gauge, categories, verdict = await _alert_after_cycle("on")
+
+    assert categories == {"raw_journal_count_mismatch"}
+    assert alert == 0
+    assert journal_gauge == 1  # still visible on its own gauge
+    assert verdict == "degraded"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal_extra", [True, False])
+@pytest.mark.parametrize(
+    ("category", "setup"),
+    [
+        ("untracked", {"store": {}}),
+        ("mutation", {"exchange_qty": 0.7}),
+        ("ghost", {"store": {BTC_LONG: 0.5, ("LTCUSDT", "LONG"): 1.0}}),
+        ("unhedged", {"orders": {}}),
+        ("malformed_position", {"exchange_qty": -0.5}),
+    ],
+)
+async def test_every_other_divergence_still_alerts(category, setup, journal_extra):
+    """With or without a stale journal in the same cycle."""
+    from tradeengine import position_reconciler as rec
+
+    rec.reconciliation_alert.set(0)
+    alert, _, categories, _ = await _alert_after_cycle(
+        "on", journal_extra=journal_extra, **setup
+    )
+
+    assert category in categories
+    assert ("raw_journal_count_mismatch" in categories) is journal_extra
+    assert alert == 1
+
+
+@pytest.mark.asyncio
+async def test_journal_mismatch_still_alerts_when_the_journal_is_the_source():
+    """Flag off: the journal feeds get_positions(), so a mismatch is real."""
+    from tradeengine import position_reconciler as rec
+
+    rec.reconciliation_alert.set(0)
+    local = {BTC_LONG: _local_pos("BTCUSDT", "LONG", 0.5)}
+    reconciler = _make_reconciler([_binance_pos("BTCUSDT", "LONG", 0.5)], local)
+    reconciler._position_manager.positions = {}
+    reconciler._position_manager.get_positions_source.return_value = "local"
+
+    divergences = await reconciler.reconcile_once()
+
+    assert {d["category"] for d in divergences} == {"raw_journal_count_mismatch"}
+    assert rec.reconciliation_alert._value.get() == 1

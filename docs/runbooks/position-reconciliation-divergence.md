@@ -35,9 +35,14 @@ ternary, not binary:
 | `degraded` | 1 | Divergences present, but **all** are `ghost` and/or `raw_journal_count_mismatch` — self-healing, journal-only issues | **No** — the legacy binary gauge `tradeengine_position_reconciliation_evaluator_verdict` is also `0` in this state |
 | `unhealthy` | 2 | At least one `untracked`, `mutation`, `unhedged`, or `malformed_position` divergence — real exchange-state risk | Yes — legacy binary gauge is `1` |
 
-The FR66 category-e alert (`tradeengine_position_reconciliation_alert`) still fires at `1`
-for **any** divergence (degraded or unhealthy) so this runbook stays in the loop even when
-intake isn't hard-blocked.
+The FR66 category-e alert (`tradeengine_position_reconciliation_alert`) fires at `1` for
+every divergence, degraded or unhealthy, even when intake isn't hard-blocked. One exception
+([#995](https://github.com/PetroSa2/petrosa-tradeengine/issues/995)): it stays `0` when
+`raw_journal_count_mismatch` is the only divergence and `TE_EXCHANGE_TRUTH_STORE_ENABLED=on`.
+The journal is then refreshed only on a new order, so it lags after a stop fill. The mismatch
+stays visible on `tradeengine_raw_journal_count_mismatch`, and
+`tradeengine_position_reconciliation_divergences_total` counts it once per cycle, not once
+per event.
 
 ---
 

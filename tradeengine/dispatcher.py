@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any, Literal
@@ -282,6 +283,8 @@ _REFUSAL_OUTCOMES = frozenset(f"skip_{reason}" for reason in _SKIP_OUTCOME_REASO
 }
 # 22 outcomes x (12 symbols + "other") = 286 series at most, whatever SUPPORTED_SYMBOLS holds.
 _MAX_REFUSAL_SYMBOLS = 12
+# Waits between tries of an exit's filled-event publish (petrosa-tradeengine#1001).
+_CIO_EXIT_EVENT_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0)
 
 
 def _refusal_symbols(configured: list[str]) -> frozenset[str]:
@@ -8948,13 +8951,14 @@ class Dispatcher:
         for pos in positions:
             strategy_position_id = pos["strategy_position_id"]
             try:
-                if action == "exit_now" and "position_id" in results:
+                if action == "exit_now":
                     affected.append(
-                        await self._cio_exit_one(strategy_id, pos, decision_payload)
-                    )
-                elif action == "exit_now":
-                    affected.append(
-                        await self._cio_exit_now(strategy_id, pos, decision_payload)
+                        await self._cio_exit_once(
+                            strategy_id,
+                            pos,
+                            decision_payload,
+                            named="position_id" in results,
+                        )
                     )
                 elif action == "scale_out":
                     affected.append(
@@ -8990,15 +8994,23 @@ class Dispatcher:
         results["details"] = affected
         return results
 
-    async def _cio_exit_one(
-        self, strategy_id: str, pos: dict[str, Any], decision_payload: dict[str, Any]
+    async def _cio_exit_once(
+        self,
+        strategy_id: str,
+        pos: dict[str, Any],
+        decision_payload: dict[str, Any],
+        *,
+        named: bool,
     ) -> dict[str, Any]:
-        """EXIT_NOW for ONE named position (petrosa-tradeengine#1001).
+        """EXIT_NOW for one strategy position, on the exchange at most once (petrosa-tradeengine#1001).
 
-        Once only: the position is claimed before the close is awaited, so a repeat or concurrent exit for it is a
-        no-op, and a successful close marks the strategy row closed (P&L and fee booked by
-        ``close_strategy_position``). The side's protective legs are kept for the other positions and resized by
-        the leg sync. A close that did not happen releases the claim."""
+        Every exit_now, named or close-all, claims the position before the close is awaited, so a repeat or
+        concurrent exit for it (by either path) is a no-op. The claim is kept once the exchange confirmed the
+        close; only a close that did not happen releases it.
+
+        A NAMED exit closes one of several positions of a side: it keeps the side's protective legs (the leg sync
+        resizes them) and books the strategy row closed right after the exchange close, before the event publish.
+        The close-all path is otherwise unchanged."""
         strategy_position_id = pos["strategy_position_id"]
         claimed = self.__dict__.setdefault("_cio_exit_claimed", set())
         if strategy_position_id in claimed or pos.get("status") != "open":
@@ -9015,15 +9027,24 @@ class Dispatcher:
         claimed.add(strategy_position_id)
         try:
             result = await self._cio_exit_now(
-                strategy_id, pos, decision_payload, keep_side_protection=True
+                strategy_id,
+                pos,
+                decision_payload,
+                keep_side_protection=named,
+                on_closed=self._book_cio_exit if named else None,
             )
         except Exception:
+            # _cio_exit_now never raises after the exchange confirmed the close, so nothing was closed.
             claimed.discard(strategy_position_id)
             raise
         if not result.get("position_closed"):
             claimed.discard(strategy_position_id)
-            return result
-        close = result.pop("close_result", None) or {}
+        return result
+
+    async def _book_cio_exit(self, pos: dict[str, Any], close: dict[str, Any]) -> None:
+        """Book a named exit's strategy row closed (exit price, fee, P&L). The row is marked closed in memory even
+        when the booking write fails, so it never matches again."""
+        strategy_position_id = pos["strategy_position_id"]
         exit_price = next(
             (
                 close[k]
@@ -9049,10 +9070,48 @@ class Dispatcher:
                 strategy_position_id,
                 e,
             )
-        # The exchange close happened: the row must never match again, even if booking failed.
         if pos.get("status") == "open":
             pos["status"] = "closed"
-        return result
+
+    async def _publish_cio_exit_filled(
+        self, strategy_id: str, pos: dict[str, Any], close: dict[str, Any]
+    ) -> bool:
+        """Publish the exit's ``filled`` event, retried on its own. Never raises: the close already happened."""
+        strategy_position_id = pos["strategy_position_id"]
+        delays = (*_CIO_EXIT_EVENT_RETRY_DELAYS, None)
+        for delay in delays:
+            try:
+                sent = await execution_event_publisher.publish(
+                    event_type="filled",
+                    strategy_id=strategy_id,
+                    order_id=str(close.get("order_id") or strategy_position_id),
+                    reason="cio_exit_now",
+                    decision_id=pos.get("decision_id"),
+                    extra={
+                        "symbol": pos["symbol"],
+                        "side": exit_order_side(pos["side"]) or pos["side"],
+                        "position_side": position_side_of(pos["side"]),
+                        "reduce_only": True,
+                        # exit_now is always a full close of the strategy position.
+                        "position_status": "closed",
+                    },
+                    client_order_id=pos.get("client_order_id"),
+                )
+                if sent is not False:
+                    return True
+            except Exception as e:
+                self.logger.warning(
+                    "cio_exit_now.event_publish_failed strategy_position_id=%s error=%s",
+                    strategy_position_id,
+                    e,
+                )
+            if delay is not None:
+                await asyncio.sleep(delay)
+        self.logger.error(
+            "cio_exit_now.event_not_published strategy_position_id=%s (the close itself is done)",
+            strategy_position_id,
+        )
+        return False
 
     async def _cio_exit_now(
         self,
@@ -9060,6 +9119,8 @@ class Dispatcher:
         pos: dict[str, Any],
         decision_payload: dict[str, Any],
         keep_side_protection: bool = False,
+        on_closed: Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]]
+        | None = None,
     ) -> dict[str, Any]:
         """EXIT_NOW: fully close one strategy position via the existing
         OCO-aware close path (cancels protective orders + market-closes).
@@ -9080,31 +9141,16 @@ class Dispatcher:
             **({"keep_side_protection": True} if keep_side_protection else {}),
         )
         if close_result.get("position_closed"):
-            fill = (close_result.get("close_result") or {}).get("order_id", "")
-            await execution_event_publisher.publish(
-                event_type="filled",
-                strategy_id=strategy_id,
-                order_id=str(fill or strategy_position_id),
-                reason="cio_exit_now",
-                decision_id=pos.get("decision_id"),
-                extra={
-                    "symbol": pos["symbol"],
-                    "side": exit_order_side(pos["side"]) or pos["side"],
-                    "position_side": position_side_of(pos["side"]),
-                    "reduce_only": True,
-                    # exit_now is always a full close of the strategy position.
-                    "position_status": "closed",
-                },
-                client_order_id=pos.get("client_order_id"),
-            )
-        outcome = {
+            close = close_result.get("close_result") or {}
+            # Booking first: the row is closed before any publish.
+            if on_closed is not None:
+                await on_closed(pos, close)
+            await self._publish_cio_exit_filled(strategy_id, pos, close)
+        return {
             "strategy_position_id": strategy_position_id,
             "status": close_result.get("status"),
             "position_closed": close_result.get("position_closed"),
         }
-        if keep_side_protection:
-            outcome["close_result"] = close_result.get("close_result")
-        return outcome
 
     async def _cio_scale_out(
         self, strategy_id: str, pos: dict[str, Any], decision_payload: dict[str, Any]

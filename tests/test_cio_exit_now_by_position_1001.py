@@ -292,3 +292,120 @@ async def test_close_with_cleanup_cancels_the_side_legs_only_without_keep(
     assert (
         exchange.execute.await_args.args[0].amount == 1.0
     )  # only this position, not the side
+
+
+@pytest.mark.asyncio
+async def test_close_all_during_a_named_close_does_not_close_the_row_again(
+    dispatcher: Dispatcher,
+) -> None:
+    import asyncio
+
+    a = _pos("sp-a", "pos-a", "cid-a")
+    b = _pos("sp-b", "pos-b", "cid-b")
+    gate = asyncio.Event()
+
+    async def close(**kw):
+        if kw["position_id"] == "pos-a":
+            await gate.wait()
+        return {
+            "position_closed": True,
+            "close_result": {"order_id": "o"},
+            "status": "success",
+        }
+
+    dispatcher.close_position_with_cleanup = AsyncMock(side_effect=close)
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [a, b]
+        spm.close_strategy_position = AsyncMock(return_value={})
+        pub.publish = AsyncMock(return_value=True)
+        named = asyncio.ensure_future(
+            dispatcher.handle_cio_position_lifecycle_action(
+                action="exit_now",
+                strategy_id="spread_liquidity",
+                decision_payload={"position_id": "pos-a"},
+            )
+        )
+        await asyncio.sleep(0)
+        await asyncio.wait_for(
+            dispatcher.handle_cio_position_lifecycle_action(
+                action="exit_now", strategy_id="spread_liquidity", decision_payload={}
+            ),
+            timeout=2,
+        )
+        gate.set()
+        await named
+        # and a close-all after it is done: still nothing more for either row
+        await dispatcher.handle_cio_position_lifecycle_action(
+            action="exit_now", strategy_id="spread_liquidity", decision_payload={}
+        )
+    assert sorted(_closed_ids(dispatcher)) == [
+        "pos-a",
+        "pos-b",
+    ]  # each row once on the exchange
+
+
+@pytest.mark.asyncio
+async def test_failed_event_publish_books_first_keeps_the_claim_and_retries(
+    dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tradeengine.dispatcher as dmod
+
+    monkeypatch.setattr(dmod, "_CIO_EXIT_EVENT_RETRY_DELAYS", (0.0, 0.0))
+    a = _pos("sp-a", "pos-a", "cid-a")
+    order: list[str] = []
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [a]
+        spm.close_strategy_position = AsyncMock(
+            side_effect=lambda **_: order.append("book") or {}
+        )
+
+        async def publish(**_kw):
+            order.append("publish")
+            raise RuntimeError("nats down")
+
+        pub.publish = AsyncMock(side_effect=publish)
+        for _ in range(2):
+            await dispatcher.handle_cio_position_lifecycle_action(
+                action="exit_now",
+                strategy_id="spread_liquidity",
+                decision_payload={"position_id": "pos-a"},
+            )
+    assert (
+        dispatcher.close_position_with_cleanup.await_count == 1
+    )  # never a second close
+    assert order == [
+        "book",
+        "publish",
+        "publish",
+        "publish",
+    ]  # booked first, publish retried alone
+    assert a["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_failed_event_publish_on_close_all_does_not_close_again(
+    dispatcher: Dispatcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tradeengine.dispatcher as dmod
+
+    monkeypatch.setattr(dmod, "_CIO_EXIT_EVENT_RETRY_DELAYS", ())
+    a = _pos("sp-a", "pos-a", "cid-a")
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [a]
+        pub.publish = AsyncMock(side_effect=RuntimeError("nats down"))
+        for payload in ({}, {"position_id": "pos-a"}, {}):
+            await dispatcher.handle_cio_position_lifecycle_action(
+                action="exit_now",
+                strategy_id="spread_liquidity",
+                decision_payload=payload,
+            )
+    assert dispatcher.close_position_with_cleanup.await_count == 1

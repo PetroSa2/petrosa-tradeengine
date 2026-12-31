@@ -165,6 +165,7 @@ class _Engine:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.sent: list[dict[str, Any]] = []
         self.fills: list[dict[str, Any]] = []
+        self.day_total = AsyncMock(return_value=False)
         self.spm = StrategyPositionManager()
         self.spm.strategy_positions = {r["strategy_position_id"]: r for r in rows}
         self.pm = PositionManager()
@@ -194,7 +195,7 @@ class _Engine:
                 "realizedPnl": str(price - 101.0),
                 "commission": "0",
                 "commissionAsset": "USDT",
-                "time": int(datetime.now(UTC).timestamp() * 1000),
+                "time": int(datetime.now(UTC).timestamp() * 1000) + len(self.fills),
             }
         )
         await self.pm.record_position_close(
@@ -264,7 +265,7 @@ def engine(request: pytest.FixtureRequest) -> Iterator[_Engine]:
             "_persist_call",
             AsyncMock(return_value=SimpleNamespace(ok=True)),
         ),
-        patch.object(built.pm, "_apply_to_ledger", AsyncMock(return_value=False)),
+        patch.object(built.pm, "_apply_to_ledger", built.day_total),
         patch.object(built.pm, "_roll_daily_pnl_if_new_day", AsyncMock()),
         patch.object(built.pm, "_export_position_closed_metrics", AsyncMock()),
     ):
@@ -291,6 +292,11 @@ STORED = [
     for n in ENTRY
 ]
 UNFILLED = [_row(n) for n in ENTRY]
+
+
+def _matched(*numbers: int) -> list[dict[str, Any]]:
+    """Two reloaded rows; the ones not named have no entry order id, so they stay unmatched."""
+    return [_row(n) if n in numbers else _row(n, entry_order_id=None) for n in ENTRY]
 
 
 @pytest.mark.asyncio
@@ -513,3 +519,73 @@ async def test_a_mixed_asset_fee_is_shared_by_quantity_too(engine: _Engine) -> N
     row = engine.pm.position_records["P1"]
     assert row["final_commission"] == pytest.approx(0.1)
     assert row["exit_commission_by_asset"] == pytest.approx({"USDT": 0.1, "BNB": 0.005})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "engine,order,prices,expected",
+    [
+        pytest.param(
+            _matched(1), (2, 1), (110.0, 90.0), [10.0, None], id="unmatched_first"
+        ),
+        pytest.param(
+            _matched(1), (1, 2), (110.0, 90.0), [10.0, None], id="unmatched_last"
+        ),
+        pytest.param(
+            _matched(2), (1, 2), (110.0, 90.0), [None, -12.0], id="other_row_first"
+        ),
+        pytest.param(
+            _matched(2), (2, 1), (110.0, 90.0), [None, -12.0], id="other_row_last"
+        ),
+        pytest.param(
+            _matched(1, 2), (1, 2), (110.0, 90.0), [10.0, -12.0], id="all_matched"
+        ),
+        pytest.param(
+            _matched(1, 2),
+            (2, 1),
+            (110.0, 90.0),
+            [10.0, -12.0],
+            id="all_matched_reversed",
+        ),
+        pytest.param(
+            _matched(1),
+            (3, 2, 1),
+            (110.0, 90.0, 90.0),
+            [10.0, None, None],
+            id="three_rows",
+        ),
+    ],
+    indirect=["engine"],
+)
+async def test_rows_closed_by_different_orders_never_share_an_average_price(
+    engine: _Engine,
+    order: tuple[int, ...],
+    prices: tuple[float, ...],
+    expected: list[float | None],
+) -> None:
+    """Only the rows the engine booked from their own order have a known profit."""
+    if len(prices) == 3:
+        engine.pm.position_records["P3"] = _position(
+            2, position_id="P3", entry_order_id="903", entry_price=101.0
+        )
+        engine.spm.strategy_positions["sp3"] = _row(
+            2,
+            strategy_position_id="sp3",
+            entry_order_id=None,
+            entry_price=101.0,
+            client_order_id="cio-3",
+        )
+    for record in engine.pm.position_records.values():
+        record["entry_quantity"] = 1.0
+    exits = {str(n): (f"80{n}", price) for n, price in enumerate(prices, 1)}
+    with patch.dict(EXIT, exits):
+        for n in order:
+            await engine.exit_now(n)
+    await engine.reconcile_flat_side()
+
+    rows = list(engine.pm.position_records.values())
+    assert [r["status"] for r in rows] == ["closed"] * len(prices)
+    assert [r["pnl"] for r in rows] == expected
+    assert [r["pnl_unknown"] for r in rows] == [pnl is None for pnl in expected]
+    booked = sum(float(c.args[1]) for c in engine.day_total.await_args_list)
+    assert booked == pytest.approx(sum(pnl or 0.0 for pnl in expected))

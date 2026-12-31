@@ -756,6 +756,7 @@ class OpenRowReconciler:
                     "entry_time": record.get("entry_time"),
                     "entry_quantity": entry_quantity,
                     "exit_quantity": 0,
+                    "already_booked": True,
                     "entry_price": record.get("entry_price", record.get("avg_price")),
                     "entry_order_id": record.get("entry_order_id")
                     or record.get("order_id"),

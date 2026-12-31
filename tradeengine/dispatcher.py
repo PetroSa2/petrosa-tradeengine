@@ -8889,6 +8889,10 @@ class Dispatcher:
                     filled_qty = close_result.get("amount")
                     if filled_qty is None:
                         filled_qty = close_result.get("filled_amount", quantity)
+                    # #1025: ``execute`` sums ``fees`` over ``fills``: the exit fee only if they cover the fill.
+                    fee_known = not fills_fee_problem(
+                        close_result.get("fills"), close_result.get("executed_qty")
+                    )
                     await self.position_manager.record_position_close(
                         position_id=position_id,
                         exit_price=float(fill_price)
@@ -8898,13 +8902,9 @@ class Dispatcher:
                         exit_order_id=str(close_result.get("order_id", "")) or None,
                         exit_time=close_result.get("timestamp") or datetime.now(UTC),
                         close_reason=reason,
-                        commission=(
-                            float(close_result["commission"])
-                            if close_result.get("commission") is not None
-                            else None
-                        ),
+                        commission=close_result.get("fees") if fee_known else None,
                         trade_id=str(close_result.get("trade_id", "")) or None,
-                        fee_asset=close_result.get("commission_asset"),
+                        fee_asset=close_result.get("fee_asset") if fee_known else None,
                         closed_by_strategy_id=close_result.get("strategy_id"),
                     )
                     self.logger.info("✅ POSITION RECORD UPDATED")

@@ -2213,7 +2213,7 @@ class BinanceFuturesExchange:
         return None
 
     async def _enrich_fill_audit(
-        self, result: dict[str, Any], order: TradeOrder
+        self, result: dict[str, Any], order: TradeOrder | None
     ) -> None:
         """#529: Backfill exchange-sourced fill audit fields on a FILLED order.
 
@@ -2251,7 +2251,7 @@ class BinanceFuturesExchange:
             return
 
         order_id = result.get("orderId") or result.get("algoId")
-        symbol = result.get("symbol") or order.symbol
+        symbol = result.get("symbol") or (order.symbol if order else None)
         if not order_id or not symbol or self.client is None:
             return
 
@@ -2675,7 +2675,7 @@ class BinanceFuturesExchange:
             if exc.code == -2013:
                 return None
             raise
-        return {
+        found: dict[str, Any] = {
             "order_id": order.get("orderId"),
             "status": order.get("status"),
             "side": order.get("side"),
@@ -2690,6 +2690,20 @@ class BinanceFuturesExchange:
             "avg_price": order.get("avgPrice"),
             "update_time": order.get("updateTime"),
         }
+        # #1009: the order reply has no fee; the exit's booking needs it, so read it from the trades (best effort)
+        probe: dict[str, Any] = {
+            "orderId": order.get("orderId"),
+            "status": order.get("status"),
+            "symbol": symbol,
+        }
+        await self._enrich_fill_audit(probe, None)
+        fills = probe.get("fills") or []
+        assets = {str(f.get("commissionAsset") or "") for f in fills}
+        if fills and len(assets) == 1 and "" not in assets:
+            found["commission"] = self._calculate_fees(fills)
+            found["commission_asset"] = next(iter(assets))
+            found["trade_id"] = fills[-1].get("tradeId")
+        return found
 
     async def get_position_info(self) -> list[dict[str, Any]]:
         """Get position information"""

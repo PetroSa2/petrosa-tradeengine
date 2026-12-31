@@ -14,7 +14,6 @@ import time
 from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any, cast
 
-from binance import Client
 from binance.enums import (
     FUTURE_ORDER_TYPE_LIMIT,
     FUTURE_ORDER_TYPE_MARKET,
@@ -30,6 +29,7 @@ from binance.exceptions import BinanceAPIException
 
 from contracts.order import TradeOrder
 from shared.constants import MAX_RETRY_ATTEMPTS, RETRY_BACKOFF_MULTIPLIER, RETRY_DELAY
+from tradeengine.exchange.binance_client import BinanceRestClient as Client
 from tradeengine.metrics import open_orders_bad_reply_total
 from tradeengine.minimum_order import FALLBACK_MARGIN, minimum_quantity
 from tradeengine.protective_leg_mode import CLOSE_POSITION, protective_leg_mode
@@ -1436,6 +1436,33 @@ class BinanceFuturesExchange:
             except Exception as e:
                 last_exception = e
 
+            # petrosa-tradeengine#1001: a CIO exit close carries a stable client order id. After a failure whose
+            # outcome is unknown (timeout, lost reply) the first order may have filled, and a filled order is no
+            # longer "open", so Binance would accept a resend with the same id: look it up before any retry.
+            exit_cid = kwargs.get("newClientOrderId")
+            if isinstance(exit_cid, str) and exit_cid.startswith("cx-"):
+                try:
+                    existing = await asyncio.to_thread(
+                        self.client.futures_get_order,  # type: ignore[union-attr]
+                        symbol=kwargs.get("symbol"),
+                        origClientOrderId=exit_cid,
+                    )
+                except BinanceAPIException as lookup_exc:
+                    if (
+                        lookup_exc.code != -2013
+                    ):  # anything but "no such order": never resend blind
+                        raise (last_exception or lookup_exc) from lookup_exc
+                    existing = None
+                except Exception as lookup_exc:
+                    raise (last_exception or lookup_exc) from lookup_exc
+                if isinstance(existing, dict) and existing.get("orderId") is not None:
+                    logger.warning(
+                        "exit close %s already on the exchange (status %s): not resent",
+                        exit_cid,
+                        existing.get("status"),
+                    )
+                    return existing
+
             if is_explicit_leg:
                 existing_leg = await self._find_matching_open_explicit_leg(kwargs)
                 if existing_leg is not None:
@@ -2186,7 +2213,7 @@ class BinanceFuturesExchange:
         return None
 
     async def _enrich_fill_audit(
-        self, result: dict[str, Any], order: TradeOrder
+        self, result: dict[str, Any], order: TradeOrder | None
     ) -> None:
         """#529: Backfill exchange-sourced fill audit fields on a FILLED order.
 
@@ -2224,7 +2251,7 @@ class BinanceFuturesExchange:
             return
 
         order_id = result.get("orderId") or result.get("algoId")
-        symbol = result.get("symbol") or order.symbol
+        symbol = result.get("symbol") or (order.symbol if order else None)
         if not order_id or not symbol or self.client is None:
             return
 
@@ -2648,7 +2675,7 @@ class BinanceFuturesExchange:
             if exc.code == -2013:
                 return None
             raise
-        return {
+        found: dict[str, Any] = {
             "order_id": order.get("orderId"),
             "status": order.get("status"),
             "side": order.get("side"),
@@ -2663,6 +2690,31 @@ class BinanceFuturesExchange:
             "avg_price": order.get("avgPrice"),
             "update_time": order.get("updateTime"),
         }
+        # #1009: the order reply has no fee; the exit's booking needs it, so read it from the trades (best effort)
+        probe: dict[str, Any] = {
+            "orderId": order.get("orderId"),
+            "status": order.get("status"),
+            "symbol": symbol,
+        }
+        await self._enrich_fill_audit(probe, None)
+        fills = probe.get("fills") or []
+        assets = {str(f.get("commissionAsset") or "") for f in fills}
+        # #1015: fills that landed between the order read and the trades read are not in executedQty,
+        # so their fee would be booked on a quantity that was not executed. Leave the fee out then.
+        # shortcut: drop, not pro rata (a trade cannot be split from the fee alone), the caller books it as unknown.
+        try:
+            trades_qty = sum(float(f.get("qty") or 0) for f in fills)
+            executed = float(order.get("executedQty") or 0)
+            beyond = trades_qty > executed * (1 + 1e-9) + 1e-12
+        except (TypeError, ValueError):
+            beyond = True
+        if beyond:
+            fills = []
+        if fills and len(assets) == 1 and "" not in assets:
+            found["commission"] = self._calculate_fees(fills)
+            found["commission_asset"] = next(iter(assets))
+            found["trade_id"] = fills[-1].get("tradeId")
+        return found
 
     async def get_position_info(self) -> list[dict[str, Any]]:
         """Get position information"""

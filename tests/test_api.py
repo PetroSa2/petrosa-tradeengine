@@ -400,6 +400,7 @@ class TestAPIRootAndBasic:
         assert "version" in data
         assert "status" in data
         assert data["service"] == "Petrosa Trading Engine"
+        assert "exit_now_by_position_id" in data["capabilities"]
 
     def test_health_endpoint_detailed(self, client: TestClient) -> None:
         """Test health endpoint with detailed checks"""

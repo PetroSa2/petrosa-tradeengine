@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 import tests.test_binance_exchange_comprehensive as _shared_mocks  # noqa: F401
+from shared.fees import fills_fee_problem
 from tradeengine.exchange.binance import BinanceAPIException, BinanceFuturesExchange
 
 CID = "cx-0123456789abcdef0123456789abcdef"
@@ -317,3 +318,27 @@ async def test_lookup_gives_no_fee_when_finite_fees_add_up_to_infinity() -> None
     ex.client.futures_account_trades = Mock(return_value=huge)
     found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert found["order_id"] == 7 and "commission" not in found
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("qty", ["0.995", "1.005"], ids=["below", "above"])
+async def test_lookup_gives_no_fee_when_the_trades_are_off_by_half_a_percent(
+    qty: str,
+) -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    ex.client.futures_account_trades = Mock(return_value=[{**_TRADES[0], "qty": qty}])
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["order_id"] == 7 and "commission" not in found
+
+
+@pytest.mark.parametrize(
+    "fill,quantity",
+    [({"qty": 10**400}, "1"), ({}, 10**400), ({"commission": 10**400}, "1")],
+    ids=["size", "filled-quantity", "fee"],
+)
+def test_a_number_too_big_for_a_float_is_a_fee_problem(
+    fill: dict, quantity: str | int
+) -> None:
+    fills = [{**_TRADES[0], "qty": "1", **fill}]
+    assert "readable" in str(fills_fee_problem(fills, quantity))

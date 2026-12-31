@@ -1328,3 +1328,18 @@ async def test_fills_that_cover_the_quantity_give_a_known_fee(
 
     assert "exit_fee_unknown" not in row
     assert contribution["exit_fee"] == float(event["fee"]) == fee
+
+
+@pytest.mark.asyncio
+async def test_a_looked_up_fee_wins_over_the_first_replys_fills(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    """The first reply's fills already add up to what the second read reports; its commission is the fee."""
+    pos = _pos("sp-a", "pos-a", "cid-a", entry_price=100.0, entry_fee=0.5)
+    lookup.side_effect = [None, {**_REREAD, **_FEE}]
+    first = _reply("PARTIALLY_FILLED", "0.4", 0.02, ("0.4", "0.008"), ("0.6", "0.012"))
+
+    row, contribution, event = await _book_with_the_real_manager(dispatcher, pos, first)
+
+    assert "exit_fee_unknown" not in row
+    assert contribution["exit_fee"] == float(event["fee"]) == 0.02

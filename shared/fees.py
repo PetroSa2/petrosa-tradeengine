@@ -33,7 +33,7 @@ def fills_fee_problem(fills: Any, quantity: Any) -> str | None:
     try:
         wanted = float(quantity)
         sizes = [float(f["qty"]) for f in fills]
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, OverflowError, TypeError, ValueError):
         return "quantity unreadable"
     if not all(math.isfinite(n) and n > 0 for n in (wanted, *sizes)):
         return "quantity unreadable"
@@ -46,7 +46,7 @@ def fills_fee_problem(fills: Any, quantity: Any) -> str | None:
         fees = [float(f["commission"]) for f in fills]
         # finite fees can still add up to infinity
         readable = all(math.isfinite(n) for n in (*fees, sum(fees)))
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, OverflowError, TypeError, ValueError):
         readable = False
     if not readable:
         return "a trade has no readable commission"

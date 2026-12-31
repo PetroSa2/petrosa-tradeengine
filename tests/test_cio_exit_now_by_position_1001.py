@@ -1071,3 +1071,123 @@ async def test_recovered_exit_books_the_exit_fee(
     book, _ = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
     dispatcher.close_position_with_cleanup.assert_not_awaited()
     assert book.await_args.kwargs["exit_fee"] == 0.02
+
+
+# ---- petrosa-tradeengine#1019: a fee the re-read could not give is unknown, not the first reply's fee ----
+
+
+async def _book_with_the_real_manager(
+    d: Dispatcher, pos: dict, first_reply: dict
+) -> tuple[dict, dict, dict]:
+    """Run exit_now into the real manager: (stored row, stored contribution, close event)."""
+    from shared.mysql_client import DataManagerPositionClient as Store
+    from tradeengine.strategy_position_manager import StrategyPositionManager
+
+    d.close_position_with_cleanup.return_value["close_result"] = first_reply
+    manager = StrategyPositionManager()
+    manager.strategy_positions[pos["strategy_position_id"]] = pos
+    manager._persist_call = AsyncMock(return_value=MagicMock(ok=True, failed=False))
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager", manager),
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+        patch(
+            "tradeengine.strategy_position_manager.execution_event_publisher"
+        ) as closed,
+    ):
+        pub.publish = closed.publish = AsyncMock(return_value=True)
+        await d.handle_cio_position_lifecycle_action(
+            action="exit_now",
+            strategy_id="spread_liquidity",
+            decision_payload={"position_id": pos["position_id"]},
+        )
+    sent = {c.args[0]: c.args[3] for c in manager._persist_call.await_args_list}
+    event = next(
+        c.kwargs["extra"]
+        for c in closed.publish.await_args_list
+        if c.kwargs["event_type"] == "position_closed"
+    )
+    return (
+        Store._columns(
+            sent["update_strategy_position"], Store._STRATEGY_POSITION_COLUMNS
+        ),
+        Store._columns(
+            sent["update_position_contribution"], Store._CONTRIBUTION_COLUMNS
+        ),
+        event,
+    )
+
+
+_ACK = {"order_id": "o1", "status": "NEW", "executed_qty": "0", "fees": 0.0}
+_FIRST_PARTIAL = {
+    "order_id": "o1",
+    "status": "PARTIALLY_FILLED",
+    "executed_qty": "0.4",
+    "fees": 0.008,
+    "fee_asset": "USDT",
+    "commission": 0.008,
+    "commission_asset": "USDT",
+}
+_REREAD = {
+    "order_id": "o1",
+    "status": "FILLED",
+    "executed_qty": "1.0",
+    "avg_price": "90",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_reply", [_ACK, _FIRST_PARTIAL], ids=["ack", "partial"])
+async def test_a_fee_dropped_on_the_reread_is_booked_as_unknown(
+    dispatcher: Dispatcher, lookup: AsyncMock, first_reply: dict
+) -> None:
+    pos = _pos("sp-a", "pos-a", "cid-a", entry_price=100.0, entry_fee=0.5)
+    lookup.side_effect = [None, dict(_REREAD)]
+
+    row, contribution, event = await _book_with_the_real_manager(
+        dispatcher, pos, dict(first_reply)
+    )
+
+    assert row["exit_fee_unknown"] is True
+    assert contribution["exit_fee"] is None and event["fee"] is None
+    # Everything but the fee is booked as before; the total holds only the known entry fee.
+    assert row["status"] == "closed" and row["exit_quantity"] == 1.0
+    assert row["realized_pnl"] == pytest.approx(9.5)
+    assert row["commission_total"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_a_known_exit_fee_leaves_no_unknown_mark(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    pos = _pos("sp-a", "pos-a", "cid-a", entry_price=100.0, entry_fee=0.5)
+    lookup.side_effect = [None, {**_REREAD, **_FEE}]
+
+    row, contribution, event = await _book_with_the_real_manager(
+        dispatcher, pos, dict(_FIRST_PARTIAL)
+    )
+
+    assert "exit_fee_unknown" not in row
+    assert contribution["exit_fee"] == float(event["fee"]) == 0.02
+    assert row["realized_pnl"] == pytest.approx(9.48)
+
+
+@pytest.mark.asyncio
+async def test_one_unknown_part_keeps_the_row_marked() -> None:
+    """A later part with a known fee does not make the row's total complete; a fee of 0 is known."""
+    from tradeengine.strategy_position_manager import StrategyPositionManager
+
+    manager = StrategyPositionManager()
+    manager._persist_call = AsyncMock(return_value=MagicMock(ok=True, failed=False))
+    with patch(
+        "tradeengine.strategy_position_manager.execution_event_publisher"
+    ) as pub:
+        pub.publish = AsyncMock(return_value=True)
+        for sp_id, fees in (("sp-a", (None, 0.02)), ("sp-b", (0.0, 0.02))):
+            manager.strategy_positions[sp_id] = _pos(sp_id, "p", "c", entry_price=100.0)
+            for n, fee in enumerate(fees):
+                await manager.close_strategy_position(
+                    sp_id, 90.0, 0.5, exit_order_id=f"o{n}", exit_fee=fee
+                )
+    rows = manager.strategy_positions
+    assert rows["sp-a"]["exit_fee_unknown"] is True
+    assert "exit_fee_unknown" not in rows["sp-b"]

@@ -9328,7 +9328,11 @@ class Dispatcher:
                 ),
             )
             if known and again is not None:
-                close = {**close, **again}
+                # #1019: the first reply's fee (0.0 for an ack, a part for a partial fill) is not the fee of what
+                # the second read reports. Without a fee there, the exit fee is unknown.
+                fee_keys = ("commission", "commission_asset", "fees", "fee_asset")
+                close = {k: v for k, v in close.items() if k not in fee_keys}
+                close.update(again)
                 status = str(close.get("status") or "").upper()
         filled = _positive_number(close.get("executed_qty"))
         if filled is None and status != "FILLED":

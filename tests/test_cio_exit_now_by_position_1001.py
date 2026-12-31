@@ -709,3 +709,51 @@ async def test_lookup_finding_a_new_or_partial_order_sends_no_second_order(
     }
     await _exit_with_pub(disp, _pos("sp-a", "pos-a", "cid-a"), {"position_id": "pos-a"})
     exchange.execute.assert_not_awaited()
+
+
+# ---- petrosa-tradeengine#1009: the exit fee reaches the booking on the NEW-ack re-read and the recovered exit ----
+
+_FEE = {"commission": 0.02, "commission_asset": "USDT", "trade_id": 12}
+
+
+@pytest.mark.asyncio
+async def test_new_ack_reread_books_the_exit_fee(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = {
+        "order_id": "o1",
+        "status": "NEW",
+        "executed_qty": "0",
+    }
+    lookup.side_effect = [
+        None,
+        {
+            "order_id": "o1",
+            "status": "FILLED",
+            "executed_qty": "1.0",
+            "avg_price": "50000",
+            **_FEE,
+        },
+    ]
+    book, _ = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    kw = book.await_args.kwargs
+    assert kw["exit_fee"] == 0.02 and kw["exit_fee_asset"] == "USDT"
+    assert kw["trade_id"] == "12"
+
+
+@pytest.mark.asyncio
+async def test_recovered_exit_books_the_exit_fee(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    lookup.return_value = {
+        "order_id": 9,
+        "status": "FILLED",
+        "executed_qty": "1.0",
+        "avg_price": "50000",
+        **_FEE,
+    }
+    book, _ = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    dispatcher.close_position_with_cleanup.assert_not_awaited()
+    assert book.await_args.kwargs["exit_fee"] == 0.02

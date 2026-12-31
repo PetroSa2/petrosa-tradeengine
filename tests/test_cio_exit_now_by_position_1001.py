@@ -889,6 +889,19 @@ async def test_first_order_finishing_late_is_booked_and_only_the_rest_is_sent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fee", "booked"), [({"commission": 0.0}, 0.0), ({}, None)], ids=["zero", "none"]
+)
+async def test_a_late_fill_fee_of_zero_is_known_and_a_missing_one_is_not(
+    dispatcher: Dispatcher, no_hold: None, fee: dict, booked: float | None
+) -> None:
+    order = {"order_id": "o1", "status": "FILLED", "executed_qty": "1.0", **fee}
+    dispatcher.exchange.get_order_by_client_id = _by_cid({0: order})
+    book, _ = await _exit_with_pub(dispatcher, _partial_row(), {"position_id": "pos-a"})
+    assert book.await_args.kwargs["exit_fee"] == booked
+
+
+@pytest.mark.asyncio
 async def test_first_order_filling_the_rest_late_sends_nothing_and_closes_the_row(
     dispatcher: Dispatcher, no_hold: None
 ) -> None:
@@ -1186,7 +1199,12 @@ async def test_one_unknown_part_keeps_the_row_marked() -> None:
             manager.strategy_positions[sp_id] = _pos(sp_id, "p", "c", entry_price=100.0)
             for n, fee in enumerate(fees):
                 await manager.close_strategy_position(
-                    sp_id, 90.0, 0.5, exit_order_id=f"o{n}", exit_fee=fee
+                    sp_id,
+                    90.0,
+                    0.5,
+                    close_reason="cio_exit_now",
+                    exit_order_id=f"o{n}",
+                    exit_fee=fee,
                 )
     rows = manager.strategy_positions
     assert rows["sp-a"]["exit_fee_unknown"] is True

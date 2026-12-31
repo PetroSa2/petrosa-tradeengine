@@ -2701,8 +2701,8 @@ class BinanceFuturesExchange:
         assets = {str(f.get("commissionAsset") or "") for f in fills}
         # #1015: fills that landed between the order read and the trades read are not in executedQty,
         # so their fee would be booked on a quantity that was not executed. Leave the fee out then.
-        # shortcut: drop, not pro rata (a trade cannot be split from the fee alone). A close without a fee is booked
-        # with a null exit fee and ``exit_fee_unknown`` on the row (#1019).
+        # shortcut: drop, not pro rata (a trade cannot be split from the fee alone). The exit_now booking then
+        # stores a null exit fee and ``exit_fee_unknown`` on the row (#1019).
         trades_qty: float | str = "unreadable"
         try:
             trades_qty = sum(float(f.get("qty") or 0) for f in fills)

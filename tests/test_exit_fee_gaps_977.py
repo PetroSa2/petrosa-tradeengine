@@ -231,6 +231,43 @@ async def test_last_trade_that_arrives_during_the_close_still_books_the_row(
     assert row["commission_by_asset"] == pytest.approx({"BNB": 0.0001, "USDT": 0.04})
 
 
+@pytest.mark.asyncio
+async def test_a_stop_close_whose_last_trade_arrives_during_it_is_not_marked(
+    oco: OCOManager,  # noqa: F811
+    client: Any,  # noqa: F811
+    clean_strategy_positions: dict[str, Any],  # noqa: F811
+) -> None:
+    """The positions row books that fee, so the strategy row must not say that nobody knows it."""
+    sl_id, tp_id = _row_and_fill_leg(client)
+    assert await oco.reconcile_from_exchange() == 1
+    strategy_row = clean_strategy_positions["spid-dot"] = _strategy_row(tp_id, sl_id)
+    oco.note_exit_trade(FIRST_LEG)
+    record = AsyncMock()
+    oco.dispatcher.position_manager = MagicMock(record_position_close=record)
+
+    async def stored(*_args: Any) -> MagicMock:
+        oco.note_exit_trade(LAST_LEG)
+        return MagicMock(ok=True, failed=False)
+
+    order = {"orderId": 9001, "avgPrice": "3.6", "executedQty": "82.8"}
+    with (
+        patch.object(strategy_position_manager, "_persist_call", stored),
+        patch.object(oco, "_fetch_oco_exit_details", return_value=order),
+        patch(
+            "tradeengine.strategy_position_manager.execution_event_publisher"
+        ) as closed,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        pub.publish = closed.publish = AsyncMock(return_value=True)
+        client.fill_leg(sl_id, 0.0)
+        await oco._monitor_iteration()
+
+    assert record.await_args is not None
+    assert record.await_args.kwargs["commission"] == pytest.approx(0.10)
+    assert strategy_row["status"] == "closed"
+    assert "exit_fee_unknown" not in strategy_row
+
+
 def test_exact_totals_need_a_quantity_to_check_against(oco: OCOManager) -> None:  # noqa: F811
     assert oco.exact_exit_fill_totals("9001", None) is None
     oco.note_exit_trade({**FIRST_LEG, "z": "0"})

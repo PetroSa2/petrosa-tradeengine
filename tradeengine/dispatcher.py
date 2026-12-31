@@ -9273,12 +9273,14 @@ class Dispatcher:
         if last is None or late <= _QTY_REL_TOL * max(total, 1.0):
             return "ok"
         executed = _positive_number(last.get("executed_qty")) or late
-        fee = _positive_number(last.get("commission"))
+        fee = last.get("commission")  # 0 is a known fee, None an unknown one
         close = {
             **last,
             "status": "FILLED",
             "executed_qty": late,
-            "commission": fee * min(late / executed, 1.0) if fee else None,
+            "commission": (
+                None if fee is None else float(fee) * min(late / executed, 1.0)
+            ),
         }
         self.logger.warning(
             "cio_exit_now.late_fill_booked strategy_position_id=%s quantity=%s",

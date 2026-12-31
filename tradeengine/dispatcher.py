@@ -109,7 +109,10 @@ from tradeengine.stop_floor import (
     stop_floor,
     stop_moved_beyond_tolerance,
 )
-from tradeengine.strategy_position_manager import strategy_position_manager
+from tradeengine.strategy_position_manager import (
+    exit_client_order_ids,
+    strategy_position_manager,
+)
 from tradeengine.strategy_position_reconciler import (
     StrategyPositionReconciler,
     _has_matching_exchange_position,
@@ -9231,7 +9234,7 @@ class Dispatcher:
     async def _remember_cio_exit_id(self, pos: dict[str, Any], cid: str) -> bool:
         """#1014: keep the client id of a remainder close on the row (and in data-manager) before the order is
         sent, so a restart still looks it up. False: it could not be stored, nothing may be sent."""
-        ids = [str(i) for i in pos.get("exit_client_order_ids") or []]
+        ids = exit_client_order_ids(pos.get("exit_client_order_ids"))
         if cid in ids:
             return True
         ids.append(cid)
@@ -9255,7 +9258,7 @@ class Dispatcher:
         shortcut: the fee of a late fill is the last order's fee scaled to the late quantity."""
         sp = pos["strategy_position_id"]
         ids = [cio_exit_client_order_id(sp)]
-        ids += [str(i) for i in pos.get("exit_client_order_ids") or []]
+        ids += exit_client_order_ids(pos.get("exit_client_order_ids"))
         total = 0.0
         last: dict[str, Any] | None = None
         for earlier in dict.fromkeys(i for i in ids if i != cid):

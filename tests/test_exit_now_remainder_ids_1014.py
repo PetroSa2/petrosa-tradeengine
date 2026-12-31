@@ -138,22 +138,115 @@ async def test_the_first_close_stores_nothing(
     assert dispatcher.close_position_with_cleanup.await_count == 1
 
 
+def _store(client: MagicMock, stored: Any, ok: bool = True) -> AsyncMock:
+    """data-manager with one stored row whose id list is ``stored``; returns the update mock."""
+    client.list_strategy_positions = AsyncMock(
+        return_value=[{"strategy_position_id": "sp-a", "exit_client_order_ids": stored}]
+    )
+    client.update_strategy_position = AsyncMock(return_value=MagicMock(ok=ok))
+    return client.update_strategy_position
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ok", [True, False])
 async def test_the_manager_writes_the_ids_and_reports_the_result(ok: bool) -> None:
-    update = AsyncMock(return_value=MagicMock(ok=ok))
     with patch("tradeengine.strategy_position_manager.position_client") as client:
-        client.update_strategy_position = update
+        update = _store(client, None, ok)
         stored = await StrategyPositionManager().store_exit_client_order_ids(
             "sp-a", ["x", "y"]
         )
     assert stored is ok
+    client.list_strategy_positions.assert_awaited_once_with(
+        {"strategy_position_id": "sp-a"}
+    )
     update.assert_awaited_once_with("sp-a", {"exit_client_order_ids": ["x", "y"]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", [["x", "other"], '["x", "other"]'])
+async def test_a_stale_row_keeps_the_ids_another_replica_stored_1017(
+    stored: Any,
+) -> None:
+    with patch("tradeengine.strategy_position_manager.position_client") as client:
+        update = _store(client, stored)
+        assert await StrategyPositionManager().store_exit_client_order_ids(
+            "sp-a", ["x", "mine"]
+        )
+    update.assert_awaited_once_with(
+        "sp-a", {"exit_client_order_ids": ["x", "other", "mine"]}
+    )
+
+
+@pytest.mark.asyncio
+async def test_ids_that_are_already_stored_are_not_written_again_1017() -> None:
+    # ok=False: if the needless write were sent, the result would be False
+    with patch("tradeengine.strategy_position_manager.position_client") as client:
+        update = _store(client, ["x", "mine"], ok=False)
+        assert await StrategyPositionManager().store_exit_client_order_ids(
+            "sp-a", ["mine"]
+        )
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "read", [AsyncMock(side_effect=RuntimeError("down")), AsyncMock(return_value=[])]
+)
+async def test_a_stored_row_that_cannot_be_read_writes_nothing_1017(
+    read: AsyncMock,
+) -> None:
+    with patch("tradeengine.strategy_position_manager.position_client") as client:
+        update = _store(client, None)
+        client.list_strategy_positions = read
+        assert not await StrategyPositionManager().store_exit_client_order_ids(
+            "sp-a", ["x"]
+        )
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_close_write_leaves_the_stored_ids_alone_1017() -> None:
+    row = _row(exit_client_order_ids=["x"])
+    with patch("tradeengine.strategy_position_manager.position_client") as client:
+        update = _store(client, ["x", "other"])
+        await StrategyPositionManager()._update_strategy_position_closure("sp-a", row)
+    written = update.await_args.args[1]
+    assert "exit_client_order_ids" not in written
+    assert written["exit_quantity"] == 0.5
+    assert row["exit_client_order_ids"] == ["x"]  # the row in memory is not changed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ('["r1", "r2"]', ["r1", "r2"]),
+        ("r1", []),
+        ('"r1"', []),
+        ('{"r1": 1}', []),
+        ({"r1": 1}, []),
+        (7, []),
+        (["r1", None, "", 7], ["r1"]),
+    ],
+)
+async def test_a_reloaded_id_value_is_a_list_or_json_text_of_one_1017(
+    dispatcher: Any, no_hold: None, value: Any, kept: list[str]
+) -> None:
+    row = _row(exit_client_order_ids=value)
+    _exchange_knows(dispatcher, {})
+    store = AsyncMock(return_value=True)
+    await _exit(dispatcher, row, store)
+    asked = {
+        c.args[1] for c in dispatcher.exchange.get_order_by_client_id.await_args_list
+    }
+    assert asked == {cid("sp-a"), cid("sp-a", 0.5), *kept}
+    store.assert_awaited_once_with("sp-a", [*kept, cid("sp-a", 0.5)])
 
 
 @pytest.mark.asyncio
 async def test_the_manager_reports_a_raising_store_as_not_stored() -> None:
     with patch("tradeengine.strategy_position_manager.position_client") as client:
+        _store(client, None)
         client.update_strategy_position = AsyncMock(side_effect=RuntimeError("down"))
         assert not await StrategyPositionManager().store_exit_client_order_ids(
             "sp-a", ["x"]

@@ -1245,6 +1245,11 @@ def _reply(status: str, executed: str | None, fees: float, *fills: tuple) -> dic
             None,
             1.0,
         ),
+        (
+            _reply("FILLED", "1.0", 0.02, ("0.4", "0.008", ""), ("0.6", "0.012", "")),
+            None,
+            1.0,
+        ),
     ],
     ids=[
         "no-trades",
@@ -1254,6 +1259,7 @@ def _reply(status: str, executed: str | None, fees: float, *fills: tuple) -> dic
         "no-commission",
         "more-trades",
         "two-assets",
+        "no-asset",
     ],
 )
 async def test_fills_that_do_not_match_the_quantity_give_an_unknown_fee(
@@ -1306,8 +1312,10 @@ async def test_a_reply_number_that_is_not_finite_gives_an_unknown_fee(
         (_reply("FILLED", "1.0", 0.0, ("1.0", "0")), 0.0),
         (_reply("FILLED", "1.0", 0.02, ("0.4", "0.008"), ("0.6", "0.012")), 0.02),
         (_reply("FILLED", None, 0.02, ("1.0", "0.02")), 0.02),
+        # ten floats of 0.1 add up to 0.9999999999999999
+        (_reply("FILLED", "1.0", 0.02, *[("0.1", "0.002")] * 10), 0.02),
     ],
-    ids=["real-zero", "known", "no-executed-qty"],
+    ids=["real-zero", "known", "no-executed-qty", "float-rounding"],
 )
 async def test_fills_that_cover_the_quantity_give_a_known_fee(
     dispatcher: Dispatcher, lookup: AsyncMock, first_reply: dict, fee: float

@@ -429,7 +429,7 @@ async def _load_persisted_open_strategy_rows() -> list[dict[str, Any]]:
     # data-manager's query takes flat equality filters only (an operator is a 400)
     rows = await strategy_store.list_open_strategy_positions(tuple(OPEN_STATUSES))
     # #1010: rows saved before the id was kept get it from the entry's pending record
-    await pending_entries_module.fill_client_order_ids(rows)
+    await pending_entries_module.fill_client_order_ids(rows, force=True)
     return rows
 
 

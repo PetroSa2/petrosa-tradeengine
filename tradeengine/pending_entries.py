@@ -120,40 +120,100 @@ def ensure_client_order_id(order: Any) -> str:
     return str(order.client_order_id)
 
 
-async def fill_client_order_ids(rows: list[dict[str, Any]]) -> int:
+FILL_COOLDOWN_SECONDS = 60.0
+_done_index: dict[tuple[str, str, str], set[str]] = {}
+_done_index_at: float | None = None
+
+
+def _key(order_id: Any, symbol: Any, side: Any) -> tuple[str, str, str]:
+    return (str(order_id), str(symbol or "").upper(), str(side or "").upper())
+
+
+async def _done_by_order(force: bool) -> dict[tuple[str, str, str], set[str]]:
+    """Client order ids of done entries by (exchange order id, symbol, position side), read at most once a minute.
+
+    Exchange order ids are unique per symbol only, so the symbol and side are part of the key. A failed read is
+    cached as empty for the same minute, so a caller that re-sends never turns into a read storm.
+    """
+    global _done_index, _done_index_at
+    now = time.monotonic()
+    if (
+        not force
+        and _done_index_at is not None
+        and now - _done_index_at < FILL_COOLDOWN_SECONDS
+    ):
+        return _done_index
+    index: dict[tuple[str, str, str], set[str]] = {}
+    try:
+        done = await pec.pending_entry_store.list_status("done")
+        for entry in done:
+            data = entry.get("data") or {}
+            order = data.get("order") or {}
+            if data.get("entry_order_id") and entry.get("client_order_id"):
+                index.setdefault(
+                    _key(
+                        data["entry_order_id"],
+                        data.get("symbol"),
+                        order.get("position_side"),
+                    ),
+                    set(),
+                ).add(str(entry["client_order_id"]))
+    except Exception as exc:
+        logger.warning(
+            "pending entries unreadable, client_order_id not filled: %s", exc
+        )
+    _done_index, _done_index_at = index, now
+    return index
+
+
+async def fill_client_order_ids(rows: list[dict[str, Any]], force: bool = False) -> int:
     """Set ``client_order_id`` on strategy rows that lack it, from the done pending entry of the same entry order.
 
-    The entry's pending record is keyed by the client order id (the CIO position id), and
-    ``data.entry_order_id`` names the exchange order, which the strategy row also holds (#1010). Rows already
-    carrying an id, and rows with no matching record, are left as they are. Returns how many rows were set.
-    Never raises: an unreadable store leaves the rows unchanged.
-    shortcut: data-manager expires done records after 7 days, so a row older than that stays unmatched;
-    persist the id on the row at fill time if such rows ever matter.
+    The entry's pending record is keyed by the client order id (the CIO position id). It names the exchange
+    order, symbol and position side, and all three must equal the row's (#1010). A row with no match, or with
+    two different candidates, is left alone: closing the wrong position is worse than closing none. The id is
+    also written to the stored row, so it survives restarts and the 7 days data-manager keeps done records.
+    Returns how many rows were set. Never raises. ``force`` skips the one-minute read cache.
+    The pending entry holds no strategy id, so the strategy is not compared here (rows come per strategy).
     """
     missing = [
         r for r in rows if not r.get("client_order_id") and r.get("entry_order_id")
     ]
     if not missing:
         return 0
-    try:
-        done = await pec.pending_entry_store.list_status("done")
-    except Exception as exc:
-        logger.warning(
-            "pending entries unreadable, client_order_id not filled: %s", exc
-        )
-        return 0
-    by_order: dict[str, set[str]] = {}
-    for entry in done:
-        order_id = (entry.get("data") or {}).get("entry_order_id")
-        if order_id and entry.get("client_order_id"):
-            by_order.setdefault(str(order_id), set()).add(str(entry["client_order_id"]))
+    index = await _done_by_order(force)
     filled = 0
     for row in missing:
-        ids = by_order.get(str(row["entry_order_id"]), set())
-        if len(ids) == 1:  # two records for one order: do not guess
-            row["client_order_id"] = next(iter(ids))
-            filled += 1
+        ids = index.get(
+            _key(row["entry_order_id"], row.get("symbol"), row.get("side")), set()
+        )
+        if len(ids) != 1:
+            continue
+        row["client_order_id"] = next(iter(ids))
+        filled += 1
+        spid = row.get("strategy_position_id")
+        if spid:
+            await _persist_client_order_id(str(spid), row["client_order_id"])
     return filled
+
+
+async def _persist_client_order_id(
+    strategy_position_id: str, client_order_id: str
+) -> None:
+    from shared.mysql_client import position_client
+
+    try:
+        result = await position_client.update_strategy_position(
+            strategy_position_id, {"client_order_id": client_order_id}
+        )
+        if not getattr(result, "ok", True):
+            logger.warning(
+                "client_order_id not stored on %s: %s", strategy_position_id, result
+            )
+    except Exception as exc:
+        logger.warning(
+            "client_order_id not stored on %s: %s", strategy_position_id, exc
+        )
 
 
 async def persist_entry_intent(oco_manager: Any, order: Any) -> bool:

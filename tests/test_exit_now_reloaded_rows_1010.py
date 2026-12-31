@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,12 +33,31 @@ def _live_row(**overrides) -> dict:
     return row
 
 
-def _done(cid: str, order_id: object) -> dict:
+def _done(
+    cid: str, order_id: object, symbol: str = "BTCUSDT", side: str = "LONG"
+) -> dict:
+    """A done pending entry as data-manager returns it live (symbol and order.position_side in data)."""
     return {
         "client_order_id": cid,
         "status": "done",
-        "data": {"entry_order_id": order_id},
+        "data": {
+            "entry_order_id": order_id,
+            "symbol": symbol,
+            "order": {"position_side": side},
+        },
     }
+
+
+@pytest.fixture(autouse=True)
+def _fresh_cache() -> Iterator[None]:
+    pending_entries._done_index_at = None
+    pending_entries._done_index = {}
+    with patch(
+        "shared.mysql_client.position_client.update_strategy_position",
+        AsyncMock(return_value=MagicMock(ok=True)),
+    ):
+        yield
+    pending_entries._done_index_at = None
 
 
 def _store(entries: list[dict] | Exception):
@@ -64,7 +84,9 @@ async def test_fill_leaves_known_unmatched_and_ambiguous_rows() -> None:
     known = _live_row(strategy_position_id="a", client_order_id="mine")
     unmatched = _live_row(strategy_position_id="b", entry_order_id="1")
     ambiguous = _live_row(strategy_position_id="c", entry_order_id="2")
-    ctx, _ = _store([_done("other", "16911658801"), _done("x", "2"), _done("y", "2")])
+    ctx, _ = _store(
+        [_done("other", "16911658801", "ETHUSDT"), _done("x", "2"), _done("y", "2")]
+    )
     with ctx:
         assert (
             await pending_entries.fill_client_order_ids([known, unmatched, ambiguous])
@@ -171,3 +193,88 @@ def test_strategy_row_keeps_client_order_id_on_write() -> None:
         "strategy_position_id": "s",
         "client_order_id": CIO_ID,
     }
+
+
+@pytest.mark.asyncio
+async def test_same_order_id_on_another_symbol_or_side_is_not_taken() -> None:
+    rows = [_live_row()]
+    ctx, _ = _store(
+        [
+            _done("eth", "16911658801", symbol="ETHUSDT"),
+            _done("short", "16911658801", side="SHORT"),
+        ]
+    )
+    with ctx:
+        assert await pending_entries.fill_client_order_ids(rows) == 0
+    assert "client_order_id" not in rows[0]
+    pending_entries._done_index_at = None
+    ctx, _ = _store(
+        [_done("eth", "16911658801", symbol="ETHUSDT"), _done(CIO_ID, "16911658801")]
+    )
+    with ctx:
+        assert await pending_entries.fill_client_order_ids(rows) == 1
+    assert rows[0]["client_order_id"] == CIO_ID
+
+
+@pytest.mark.asyncio
+async def test_entry_without_symbol_does_not_match() -> None:
+    rows = [_live_row()]
+    entry = _done(CIO_ID, "16911658801")
+    del entry["data"]["symbol"]
+    ctx, _ = _store([entry])
+    with ctx:
+        assert await pending_entries.fill_client_order_ids(rows) == 0
+
+
+@pytest.mark.asyncio
+async def test_repeated_misses_read_the_store_once_a_minute() -> None:
+    ctx, store = _store([])
+    with ctx:
+        for _ in range(5):
+            await pending_entries.fill_client_order_ids([_live_row()])
+        assert store.list_status.await_count == 1
+        await pending_entries.fill_client_order_ids([_live_row()], force=True)
+        assert store.list_status.await_count == 2
+        pending_entries._done_index_at = time.monotonic() - (
+            pending_entries.FILL_COOLDOWN_SECONDS + 1
+        )
+        await pending_entries.fill_client_order_ids([_live_row()])
+        assert store.list_status.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_failed_read_is_not_retried_inside_the_minute() -> None:
+    ctx, store = _store(RuntimeError("down"))
+    with ctx:
+        for _ in range(3):
+            assert await pending_entries.fill_client_order_ids([_live_row()]) == 0
+    assert store.list_status.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_filled_id_is_written_to_the_stored_row() -> None:
+    ctx, _ = _store([_done(CIO_ID, "16911658801")])
+    with (
+        ctx,
+        patch(
+            "shared.mysql_client.position_client.update_strategy_position",
+            AsyncMock(return_value=MagicMock(ok=True)),
+        ) as update,
+    ):
+        await pending_entries.fill_client_order_ids([_live_row()])
+    update.assert_awaited_once_with("sp-1", {"client_order_id": CIO_ID})
+
+
+@pytest.mark.asyncio
+async def test_failed_write_keeps_the_in_memory_id() -> None:
+    rows = [_live_row()]
+    ctx, _ = _store([_done(CIO_ID, "16911658801")])
+    with (
+        ctx,
+        patch(
+            "shared.mysql_client.position_client.update_strategy_position",
+            AsyncMock(side_effect=RuntimeError("down")),
+        ),
+    ):
+        assert await pending_entries.fill_client_order_ids(rows) == 1
+    assert rows[0]["client_order_id"] == CIO_ID

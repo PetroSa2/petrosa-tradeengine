@@ -80,3 +80,82 @@ async def test_resend_after_no_such_order_goes_ahead() -> None:
             place, symbol="BTCUSDT", newClientOrderId=CID
         )
     assert calls == 2 and result["orderId"] == 8
+
+
+# ---- petrosa-tradeengine#1009: the lookup reply carries the exit fee, read from the order's trades ----
+
+_TRADES = [
+    {
+        "id": 11,
+        "price": "50000",
+        "qty": "0.4",
+        "commission": "0.008",
+        "commissionAsset": "USDT",
+    },
+    {
+        "id": 12,
+        "price": "50010",
+        "qty": "0.6",
+        "commission": "0.012",
+        "commissionAsset": "USDT",
+    },
+]
+
+
+def _order(status: str, executed: str) -> dict:
+    return {
+        "orderId": 7,
+        "status": status,
+        "executedQty": executed,
+        "avgPrice": "50000",
+        "origQty": "1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_lookup_of_a_filled_order_carries_the_summed_fee_and_asset() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    ex.client.futures_account_trades = Mock(return_value=_TRADES)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["commission"] == pytest.approx(0.02)
+    assert found["commission_asset"] == "USDT" and found["trade_id"] == 12
+    ex.client.futures_account_trades.assert_called_once_with(
+        symbol="BTCUSDT", orderId=7
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,executed", [("NEW", "0"), ("CANCELED", "0")])
+async def test_lookup_of_an_unfilled_order_asks_for_no_trades(
+    status: str, executed: str
+) -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order(status, executed))
+    ex.client.futures_account_trades = Mock(return_value=_TRADES)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert "commission" not in found
+    ex.client.futures_account_trades.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_lookup_of_a_partial_order_carries_the_fee_of_its_trades() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("PARTIALLY_FILLED", "0.4"))
+    ex.client.futures_account_trades = Mock(return_value=_TRADES[:1])
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["commission"] == pytest.approx(0.008)
+
+
+@pytest.mark.asyncio
+async def test_lookup_without_an_exact_fee_still_answers() -> None:
+    """A failed trade read and a fee in two assets both leave the fee out; the order is still returned."""
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    ex.client.futures_account_trades = Mock(side_effect=RuntimeError("down"))
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["status"] == "FILLED" and "commission" not in found
+    mixed = [dict(_TRADES[0]), {**_TRADES[1], "commissionAsset": "BNB"}]
+    ex.client.futures_account_trades = Mock(return_value=mixed)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["status"] == "FILLED" and "commission" not in found

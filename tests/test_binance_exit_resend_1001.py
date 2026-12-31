@@ -295,3 +295,25 @@ async def test_lookup_without_trades_gives_no_fee_and_no_drop_warning() -> None:
         found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert "commission" not in found
     log.warning.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executed", ["0", "-1e-13"])
+async def test_lookup_gives_no_fee_when_nothing_was_filled(executed: str) -> None:
+    """The absolute tolerance alone would let a tiny trade match a filled quantity of 0."""
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", executed))
+    tiny = {**_TRADES[0], "qty": "1e-13"}
+    ex.client.futures_account_trades = Mock(return_value=[tiny])
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["order_id"] == 7 and "commission" not in found
+
+
+@pytest.mark.asyncio
+async def test_lookup_gives_no_fee_when_finite_fees_add_up_to_infinity() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    huge = [{**t, "commission": "1e308"} for t in _TRADES]
+    ex.client.futures_account_trades = Mock(return_value=huge)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["order_id"] == 7 and "commission" not in found

@@ -35,7 +35,7 @@ def fills_fee_problem(fills: Any, quantity: Any) -> str | None:
         sizes = [float(f["qty"]) for f in fills]
     except (KeyError, TypeError, ValueError):
         return "quantity unreadable"
-    if not math.isfinite(wanted) or not all(math.isfinite(s) and s > 0 for s in sizes):
+    if not all(math.isfinite(n) and n > 0 for n in (wanted, *sizes)):
         return "quantity unreadable"
     tolerance = wanted * 1e-9 + 1e-12
     if sum(sizes) > wanted + tolerance:
@@ -43,7 +43,9 @@ def fills_fee_problem(fills: Any, quantity: Any) -> str | None:
     if sum(sizes) < wanted - tolerance:
         return "trades do not cover the executed quantity"
     try:
-        readable = all(math.isfinite(float(f["commission"])) for f in fills)
+        fees = [float(f["commission"]) for f in fills]
+        # finite fees can still add up to infinity
+        readable = all(math.isfinite(n) for n in (*fees, sum(fees)))
     except (KeyError, TypeError, ValueError):
         readable = False
     if not readable:

@@ -131,6 +131,7 @@ class DataManagerPositionClient:
             "realized_pnl",
             "realized_pnl_pct",
             "commission_total",
+            "exit_fee_unknown",
             "gross_realized_pnl",
             "open_entry_fee_delta",
             "exchange_position_key",

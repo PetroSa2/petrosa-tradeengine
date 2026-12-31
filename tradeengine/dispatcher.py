@@ -9273,12 +9273,14 @@ class Dispatcher:
         if last is None or late <= _QTY_REL_TOL * max(total, 1.0):
             return "ok"
         executed = _positive_number(last.get("executed_qty")) or late
-        fee = _positive_number(last.get("commission"))
+        fee = last.get("commission")  # 0 is a known fee, None an unknown one
         close = {
             **last,
             "status": "FILLED",
             "executed_qty": late,
-            "commission": fee * min(late / executed, 1.0) if fee else None,
+            "commission": (
+                None if fee is None else float(fee) * min(late / executed, 1.0)
+            ),
         }
         self.logger.warning(
             "cio_exit_now.late_fill_booked strategy_position_id=%s quantity=%s",
@@ -9328,7 +9330,11 @@ class Dispatcher:
                 ),
             )
             if known and again is not None:
-                close = {**close, **again}
+                # #1019: the first reply's fee (0.0 for an ack, a part for a partial fill) is not the fee of what
+                # the second read reports. Without a fee there, the exit fee is unknown.
+                fee_keys = ("commission", "commission_asset", "fees", "fee_asset")
+                close = {k: v for k, v in close.items() if k not in fee_keys}
+                close.update(again)
                 status = str(close.get("status") or "").upper()
         filled = _positive_number(close.get("executed_qty"))
         if filled is None and status != "FILLED":

@@ -170,9 +170,15 @@ async def test_lookup_drops_the_fee_when_trades_cover_more_than_executed_qty() -
     ex = _exchange()
     ex.client.futures_get_order = Mock(return_value=_order("PARTIALLY_FILLED", "0.4"))
     ex.client.futures_account_trades = Mock(return_value=_TRADES)
-    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert found["status"] == "PARTIALLY_FILLED" and found["executed_qty"] == "0.4"
     assert "commission" not in found and "trade_id" not in found
+    # #1019: the drop is visible, once, with what is needed to look it up.
+    log.warning.assert_called_once()
+    template, *values = log.warning.call_args.args
+    line = template % tuple(values)
+    assert "symbol=BTCUSDT order_id=7 trades_qty=1.0 executed_qty=0.4" in line
 
 
 @pytest.mark.asyncio
@@ -180,8 +186,10 @@ async def test_lookup_keeps_the_fee_when_trades_match_executed_qty_exactly() -> 
     ex = _exchange()
     ex.client.futures_get_order = Mock(return_value=_order("PARTIALLY_FILLED", "1.0"))
     ex.client.futures_account_trades = Mock(return_value=_TRADES)
-    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert found["commission"] == pytest.approx(0.02)
+    log.warning.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -190,5 +198,7 @@ async def test_lookup_drops_the_fee_when_a_trade_qty_is_unreadable() -> None:
     ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
     bad = [dict(_TRADES[0]), {**_TRADES[1], "qty": "n/a", "quoteQty": "30006"}]
     ex.client.futures_account_trades = Mock(return_value=bad)
-    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert "commission" not in found
+    log.warning.assert_called_once()

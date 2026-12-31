@@ -510,7 +510,8 @@ class StrategyPositionManager:
 
             gross_pnl = None if pnl is None else _money(pnl)
             entry_fee_total = _money(position.get("entry_fee"))
-            exit_fee_value = _money(exit_fee)
+            # #1019: no fee is unknown, not zero. P&L then holds the known fees only.
+            exit_fee_value = None if exit_fee is None else _money(exit_fee)
             # Fees in a non-USDT asset (e.g. BNB) are skipped with a warning.
             entry_fee_cost = fee_cost_usdt(
                 entry_fee_total, position.get("entry_fee_asset"), "entry"
@@ -551,12 +552,13 @@ class StrategyPositionManager:
                 else None
             )
             prior_commission = position.get("commission_total")
-            position["commission_total"] = (
-                _money(
-                    entry_fee_total if prior_commission is None else prior_commission
-                )
-                + exit_fee_value
-            )
+            position["commission_total"] = _money(
+                entry_fee_total if prior_commission is None else prior_commission
+            ) + _money(exit_fee_value)
+            # Only the exit_now booking has read its order for good. The fee of a stop close can still arrive during
+            # the close, and the positions row then books it.
+            if exit_fee_value is None and close_reason == "cio_exit_now":
+                position["exit_fee_unknown"] = True  # stays when a later part is known
             position["realized_pnl_pct"] = (
                 _money(net_pnl / (entry_price * exit_quantity) * 100)
                 if net_pnl is not None and entry_price and exit_quantity
@@ -953,7 +955,7 @@ class StrategyPositionManager:
         *,
         exit_quantity: Decimal | None = None,
         trade_id: str | None = None,
-        exit_fee: Decimal = Decimal("0"),
+        exit_fee: Decimal | None = None,
         exit_order_id: str | None = None,
         close_seq: float | None = None,
     ) -> None:

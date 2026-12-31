@@ -1209,3 +1209,137 @@ async def test_one_unknown_part_keeps_the_row_marked() -> None:
     rows = manager.strategy_positions
     assert rows["sp-a"]["exit_fee_unknown"] is True
     assert "exit_fee_unknown" not in rows["sp-b"]
+
+
+# ---- petrosa-tradeengine#1022: a fee is known only when the trades cover the filled quantity ----
+
+
+def _reply(status: str, executed: str | None, fees: float, *fills: tuple) -> dict:
+    """An execute reply: no ``commission`` key, only ``fees`` summed from ``fills``."""
+    return {
+        "order_id": "o1",
+        "status": status,
+        "executed_qty": executed,
+        "fill_price": 90.0,
+        "fees": fees,
+        "fee_asset": "USDT",
+        "fills": [
+            {"qty": q, "commission": c, "commissionAsset": (asset or ["USDT"])[0]}
+            for q, c, *asset in fills
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_reply,reread,quantity",
+    [
+        (_reply("FILLED", "1.0", 0.0), None, 1.0),
+        (_reply("PARTIALLY_FILLED", "0.4", 0.0), RuntimeError("down"), 0.4),
+        (_reply("PARTIALLY_FILLED", "0.4", 0.0), None, 0.4),
+        (_reply("FILLED", "1.0", 0.008, ("0.4", "0.008")), None, 1.0),
+        (_reply("FILLED", "1.0", 0.012, ("0.4", None), ("0.6", "0.012")), None, 1.0),
+        (_reply("PARTIALLY_FILLED", "0.4", 0.02, ("1.0", "0.02")), None, 0.4),
+        (
+            _reply("FILLED", "1.0", 0.01, ("0.4", "0.008"), ("0.6", "0.002", "BNB")),
+            None,
+            1.0,
+        ),
+        (
+            _reply("FILLED", "1.0", 0.02, ("0.4", "0.008", ""), ("0.6", "0.012", "")),
+            None,
+            1.0,
+        ),
+    ],
+    ids=[
+        "no-trades",
+        "reread-raises",
+        "reread-none",
+        "some-trades",
+        "no-commission",
+        "more-trades",
+        "two-assets",
+        "no-asset",
+    ],
+)
+async def test_fills_that_do_not_match_the_quantity_give_an_unknown_fee(
+    dispatcher: Dispatcher,
+    lookup: AsyncMock,
+    first_reply: dict,
+    reread: Exception | None,
+    quantity: float,
+) -> None:
+    pos = _pos("sp-a", "pos-a", "cid-a", entry_price=100.0, entry_fee=0.5)
+    lookup.side_effect = [None, reread]
+
+    row, contribution, event = await _book_with_the_real_manager(
+        dispatcher, pos, dict(first_reply)
+    )
+
+    assert row["exit_quantity"] == quantity
+    assert row["exit_fee_unknown"] is True
+    assert contribution["exit_fee"] is None and event["fee"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "executed,fill",
+    [
+        ("1.0", ("nan", "0.02")),
+        ("1.0", ("inf", "0.02")),
+        ("inf", ("1.0", "0.02")),
+        ("1.0", ("1.0", "nan")),
+        ("1.0", ("1.0", "inf")),
+        ("1.0", ("1.0", "n/a")),
+    ],
+)
+async def test_a_reply_number_that_is_not_finite_gives_an_unknown_fee(
+    dispatcher: Dispatcher, lookup: AsyncMock, executed: str, fill: tuple
+) -> None:
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = _reply(
+        "FILLED", executed, 0.02, fill
+    )
+    book, _ = await _exit_with_pub(
+        dispatcher, _pos("sp-a", "pos-a", "cid-a"), {"position_id": "pos-a"}
+    )
+    assert book.await_args.kwargs["exit_fee"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first_reply,fee",
+    [
+        (_reply("FILLED", "1.0", 0.0, ("1.0", "0")), 0.0),
+        (_reply("FILLED", "1.0", 0.02, ("0.4", "0.008"), ("0.6", "0.012")), 0.02),
+        (_reply("FILLED", None, 0.02, ("1.0", "0.02")), 0.02),
+        # ten floats of 0.1 add up to 0.9999999999999999
+        (_reply("FILLED", "1.0", 0.02, *[("0.1", "0.002")] * 10), 0.02),
+    ],
+    ids=["real-zero", "known", "no-executed-qty", "float-rounding"],
+)
+async def test_fills_that_cover_the_quantity_give_a_known_fee(
+    dispatcher: Dispatcher, lookup: AsyncMock, first_reply: dict, fee: float
+) -> None:
+    pos = _pos("sp-a", "pos-a", "cid-a", entry_price=100.0, entry_fee=0.5)
+
+    row, contribution, event = await _book_with_the_real_manager(
+        dispatcher, pos, dict(first_reply)
+    )
+
+    assert "exit_fee_unknown" not in row
+    assert contribution["exit_fee"] == float(event["fee"]) == fee
+
+
+@pytest.mark.asyncio
+async def test_a_looked_up_fee_wins_over_the_first_replys_fills(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    """The first reply's fills already add up to what the second read reports; its commission is the fee."""
+    pos = _pos("sp-a", "pos-a", "cid-a", entry_price=100.0, entry_fee=0.5)
+    lookup.side_effect = [None, {**_REREAD, **_FEE}]
+    first = _reply("PARTIALLY_FILLED", "0.4", 0.02, ("0.4", "0.008"), ("0.6", "0.012"))
+
+    row, contribution, event = await _book_with_the_real_manager(dispatcher, pos, first)
+
+    assert "exit_fee_unknown" not in row
+    assert contribution["exit_fee"] == float(event["fee"]) == 0.02

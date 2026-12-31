@@ -32,6 +32,7 @@ from shared.distributed_lock import (
     LockUnavailableError,
     distributed_lock_manager,
 )
+from shared.fees import fills_fee_problem
 from shared.logger import get_logger
 from shared.position_identity import known_strategy
 from tradeengine import pending_entries as pending_entries_module
@@ -9358,6 +9359,12 @@ class Dispatcher:
         )
         booked_before = float(pos.get("exit_quantity") or 0)
         remaining_before = _remaining_quantity(pos)
+        # #1022: without a looked-up ``commission``, ``fees`` is a sum over ``fills``: known only if they cover.
+        fee = close.get("commission")
+        if "commission" not in close and not fills_fee_problem(
+            close.get("fills"), remaining_before if filled is None else filled
+        ):
+            fee = close.get("fees")
         try:
             await strategy_position_manager.close_strategy_position(
                 strategy_position_id=strategy_position_id,
@@ -9366,7 +9373,7 @@ class Dispatcher:
                 close_reason="cio_exit_now",
                 exit_order_id=str(close.get("order_id") or "") or None,
                 pnl_unknown=exit_price is None,
-                exit_fee=close.get("commission", close.get("fees")),
+                exit_fee=fee,
                 exit_fee_asset=close.get("commission_asset", close.get("fee_asset")),
                 trade_id=str(close.get("trade_id") or "") or None,
             )

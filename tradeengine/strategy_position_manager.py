@@ -1240,6 +1240,24 @@ class StrategyPositionManager:
         metadata["external_close"] = record
         position["strategy_metadata"] = metadata
 
+    async def store_exit_client_order_ids(
+        self, strategy_position_id: str, ids: list[str]
+    ) -> bool:
+        """#1014: persist the client ids of the remainder close orders sent for a row. False when not stored."""
+        try:
+            result = await self._persist_call(
+                "update_strategy_position",
+                "update_position",
+                strategy_position_id,
+                {"exit_client_order_ids": list(ids)},
+            )
+        except Exception as exc:
+            logger.warning(
+                f"exit_client_order_ids not stored on {strategy_position_id}: {exc}"
+            )
+            return False
+        return bool(getattr(result, "ok", False))
+
     def get_strategy_position(self, strategy_position_id: str) -> dict[str, Any] | None:
         """Get strategy position by ID"""
         return self.strategy_positions.get(strategy_position_id)

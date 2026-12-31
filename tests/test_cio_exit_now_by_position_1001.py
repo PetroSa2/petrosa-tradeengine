@@ -441,6 +441,7 @@ async def _exit_named(d: Dispatcher, pos: dict, spm_book: AsyncMock | None = Non
     ):
         spm.get_strategy_positions_by_strategy.return_value = [pos]
         spm.close_strategy_position = spm_book or AsyncMock(return_value={})
+        spm.store_exit_client_order_ids = AsyncMock(return_value=True)
         pub.publish = AsyncMock(return_value=True)
         await d.handle_cio_position_lifecycle_action(
             action="exit_now",
@@ -587,6 +588,7 @@ async def _exit_with_pub(d: Dispatcher, pos: dict, payload: dict):
     ):
         spm.get_strategy_positions_by_strategy.return_value = [pos]
         spm.close_strategy_position = AsyncMock(return_value={})
+        spm.store_exit_client_order_ids = AsyncMock(return_value=True)
         pub.publish = AsyncMock(return_value=True)
         await d.handle_cio_position_lifecycle_action(
             action="exit_now", strategy_id="spread_liquidity", decision_payload=payload
@@ -791,6 +793,7 @@ async def test_row_the_manager_already_marked_partial_is_not_booked_twice(
     ):
         spm.get_strategy_positions_by_strategy.return_value = [a]
         spm.close_strategy_position = AsyncMock(side_effect=manager_books)
+        spm.store_exit_client_order_ids = AsyncMock(return_value=True)
         pub.publish = AsyncMock(return_value=True)
         await dispatcher.handle_cio_position_lifecycle_action(
             action="exit_now",

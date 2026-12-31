@@ -159,3 +159,36 @@ async def test_lookup_without_an_exact_fee_still_answers() -> None:
     ex.client.futures_account_trades = Mock(return_value=mixed)
     found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert found["status"] == "FILLED" and "commission" not in found
+
+
+# ---- petrosa-tradeengine#1015: trades that outrun executedQty never reach the booked fee ----
+
+
+@pytest.mark.asyncio
+async def test_lookup_drops_the_fee_when_trades_cover_more_than_executed_qty() -> None:
+    """The order read said 0.4 executed; a fill landed before the trades read, so trades hold 1.0."""
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("PARTIALLY_FILLED", "0.4"))
+    ex.client.futures_account_trades = Mock(return_value=_TRADES)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["status"] == "PARTIALLY_FILLED" and found["executed_qty"] == "0.4"
+    assert "commission" not in found and "trade_id" not in found
+
+
+@pytest.mark.asyncio
+async def test_lookup_keeps_the_fee_when_trades_match_executed_qty_exactly() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("PARTIALLY_FILLED", "1.0"))
+    ex.client.futures_account_trades = Mock(return_value=_TRADES)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["commission"] == pytest.approx(0.02)
+
+
+@pytest.mark.asyncio
+async def test_lookup_drops_the_fee_when_a_trade_qty_is_unreadable() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    bad = [dict(_TRADES[0]), {**_TRADES[1], "qty": "n/a", "quoteQty": "30006"}]
+    ex.client.futures_account_trades = Mock(return_value=bad)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert "commission" not in found

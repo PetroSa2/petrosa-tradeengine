@@ -2699,6 +2699,17 @@ class BinanceFuturesExchange:
         await self._enrich_fill_audit(probe, None)
         fills = probe.get("fills") or []
         assets = {str(f.get("commissionAsset") or "") for f in fills}
+        # #1015: fills that landed between the order read and the trades read are not in executedQty,
+        # so their fee would be booked on a quantity that was not executed. Leave the fee out then.
+        # shortcut: drop, not pro rata (a trade cannot be split from the fee alone), the caller books it as unknown.
+        try:
+            trades_qty = sum(float(f.get("qty") or 0) for f in fills)
+            executed = float(order.get("executedQty") or 0)
+            beyond = trades_qty > executed * (1 + 1e-9) + 1e-12
+        except (TypeError, ValueError):
+            beyond = True
+        if beyond:
+            fills = []
         if fills and len(assets) == 1 and "" not in assets:
             found["commission"] = self._calculate_fees(fills)
             found["commission_asset"] = next(iter(assets))

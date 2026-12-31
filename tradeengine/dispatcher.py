@@ -9176,9 +9176,13 @@ class Dispatcher:
                         "status": "skipped_no_remainder",
                         "position_closed": False,
                     }
-            self.__dict__.setdefault("_cio_exit_ids", {}).setdefault(
-                strategy_position_id, []
-            ).append(cid)
+            if booked_qty > 0 and not await self._remember_cio_exit_id(pos, cid):
+                # #1014: an id that is not stored would be forgotten after a restart: send nothing, ask again
+                return {
+                    "strategy_position_id": strategy_position_id,
+                    "status": "remainder_id_not_stored",
+                    "position_closed": False,
+                }
             result = await self._cio_exit_now(
                 strategy_id,
                 pos,
@@ -9224,16 +9228,34 @@ class Dispatcher:
                 _remaining_quantity(pos),
             )
 
+    async def _remember_cio_exit_id(self, pos: dict[str, Any], cid: str) -> bool:
+        """#1014: keep the client id of a remainder close on the row (and in data-manager) before the order is
+        sent, so a restart still looks it up. False: it could not be stored, nothing may be sent."""
+        ids = [str(i) for i in pos.get("exit_client_order_ids") or []]
+        if cid in ids:
+            return True
+        ids.append(cid)
+        if not await strategy_position_manager.store_exit_client_order_ids(
+            pos["strategy_position_id"], ids
+        ):
+            self.logger.error(
+                "cio_exit_now.remainder_id_not_stored strategy_position_id=%s (no order sent)",
+                pos["strategy_position_id"],
+            )
+            return False
+        pos["exit_client_order_ids"] = ids
+        return True
+
     async def _settle_earlier_cio_exits(self, pos: dict[str, Any], cid: str) -> str:
         """#1008: before a remainder close is sent, ask the exchange about the earlier close orders of this row
         (the first one, whose id hashes no quantity, and the remainder ids sent since). "hold": one of them is
         still working or could not be asked, so nothing is sent. "closed": a late fill was booked and the row is
         done. "ok": whatever those orders filled is booked, the remainder (if any) may be sent.
-        shortcut: remainder ids sent before a restart are not known, only the first order is; the fee of a late
-        fill is the last order's fee scaled to the late quantity."""
+        The remainder ids are read from the row (``exit_client_order_ids``, #1014), so they survive a restart.
+        shortcut: the fee of a late fill is the last order's fee scaled to the late quantity."""
         sp = pos["strategy_position_id"]
         ids = [cio_exit_client_order_id(sp)]
-        ids += self.__dict__.get("_cio_exit_ids", {}).get(sp, [])
+        ids += [str(i) for i in pos.get("exit_client_order_ids") or []]
         total = 0.0
         last: dict[str, Any] | None = None
         for earlier in dict.fromkeys(i for i in ids if i != cid):

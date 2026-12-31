@@ -126,6 +126,7 @@ class DataManagerPositionClient:
             "exit_time",
             "exit_order_id",
             "exit_algo_id",
+            "exit_client_order_ids",
             "close_reason",
             "realized_pnl",
             "realized_pnl_pct",

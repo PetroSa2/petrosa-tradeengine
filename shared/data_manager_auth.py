@@ -12,7 +12,7 @@ def data_manager_auth_headers() -> dict[str, str]:
     """Return the gateway identity headers without ever exposing the token."""
     global _missing_token_warning_logged
 
-    service_name = os.getenv("DM_SERVICE_NAME", "petrosa-tradeengine")
+    service_name = os.getenv("DM_SERVICE_NAME", "tradeengine")
     token = os.getenv("DM_SERVICE_TOKEN")
     headers = {"X-Petrosa-Service": service_name}
     if token:

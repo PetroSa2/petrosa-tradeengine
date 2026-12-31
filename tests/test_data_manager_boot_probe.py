@@ -51,7 +51,6 @@ def _make_client(
     else:
         client.query = AsyncMock(return_value=query_return or {})
 
-    client.delete = AsyncMock(return_value={"deleted_count": 0})
     return client
 
 
@@ -81,6 +80,9 @@ async def test_success_path(probe: DataManagerBootProbe) -> None:
     assert result.success is True
     assert result.failure_mode is None
     assert result.probe_id == "probe-001"
+    # data-manager grants this collection read and insert, no delete (data-manager#895).
+    await asyncio.sleep(0)
+    client.delete.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +291,6 @@ async def test_probe_succeeds_under_event_loop_contention(
     client.close = AsyncMock(return_value=None)
     client.insert_one = AsyncMock(side_effect=slow_insert)
     client.query = AsyncMock(side_effect=slow_query)
-    client.delete = AsyncMock(return_value={"deleted_count": 0})
 
     with patch(
         "tradeengine.services.data_manager_boot_probe.BaseDataManagerClient",

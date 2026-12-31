@@ -12,7 +12,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime
 
 from tradeengine.services.data_manager_client import BaseDataManagerClient
 
@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 _PROBE_TIMEOUT_SECONDS = 20.0
 _PROBE_COLLECTION = "tradeengine_boot_probes"
 _PROBE_DB = "mongodb"
-_TTL_HOURS = 24
 
 
 @dataclass
@@ -163,9 +162,6 @@ class DataManagerBootProbe:
                 success=False, failure_mode=failure_mode, probe_id=probe_id
             )
 
-        # AC4: Best-effort cleanup of probe records older than TTL hours
-        _cleanup_old_probes_sync(client, probe_id)
-
         logger.info(
             "dm_boot_probe.success probe_id=%s inserted_id=%s",
             probe_id,
@@ -173,34 +169,6 @@ class DataManagerBootProbe:
         )
         _increment_counter("success")
         return BootProbeResult(success=True, probe_id=probe_id)
-
-
-def _cleanup_old_probes_sync(
-    client: BaseDataManagerClient, current_probe_id: str
-) -> None:
-    """Fire-and-forget cleanup of probe records older than _TTL_HOURS (AC4)."""
-    import asyncio
-
-    async def _do_cleanup() -> None:
-        cutoff = (datetime.now(UTC) - timedelta(hours=_TTL_HOURS)).isoformat()
-        try:
-            await client.delete(
-                _PROBE_DB,
-                _PROBE_COLLECTION,
-                filter={
-                    "created_at": {"$lt": cutoff},
-                    "_id": {"$ne": current_probe_id},
-                },
-            )
-        except Exception:
-            pass  # Cleanup failures never block the probe
-
-    try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            loop.create_task(_do_cleanup())
-    except Exception:
-        pass
 
 
 def _probe_enabled() -> bool:

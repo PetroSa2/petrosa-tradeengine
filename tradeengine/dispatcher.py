@@ -306,16 +306,18 @@ def cio_exit_client_order_id(
     return f"{CIO_EXIT_CLIENT_ID_PREFIX}{digest}"
 
 
+_QTY_REL_TOL = 1e-9
+
+
 def _remaining_quantity(pos: dict[str, Any]) -> float:
-    """#1008: what is still open on a strategy row: entry quantity minus what earlier exits booked."""
+    """#1008: what is still open on a strategy row: entry quantity minus what earlier exits booked.
+    0.0 when nothing is left (within float noise) or a field does not parse: the caller then sends no order."""
     try:
-        return max(
-            float(pos.get("entry_quantity") or 0)
-            - float(pos.get("exit_quantity") or 0),
-            0.0,
-        )
+        entry = float(pos.get("entry_quantity") or 0)
+        left = entry - float(pos.get("exit_quantity") or 0)
     except (TypeError, ValueError):
         return 0.0
+    return left if left > _QTY_REL_TOL * max(entry, 1.0) else 0.0
 
 
 def _positive_number(value: Any) -> float | None:
@@ -9097,10 +9099,22 @@ class Dispatcher:
                 "strategy_position_id": strategy_position_id,
                 "status": "already_requested",
             }
+        if _remaining_quantity(pos) <= 0:
+            # #1008: nothing left to close (or a quantity field that does not parse): never send the entry quantity
+            self.logger.warning(
+                "cio_exit_now.no_remainder strategy_position_id=%s entry_quantity=%r exit_quantity=%r (no order)",
+                strategy_position_id,
+                pos.get("entry_quantity"),
+                pos.get("exit_quantity"),
+            )
+            return {
+                "strategy_position_id": strategy_position_id,
+                "status": "skipped_no_remainder",
+                "position_closed": False,
+            }
         claims[strategy_position_id] = "closing"
-        cid = cio_exit_client_order_id(
-            strategy_position_id, _positive_number(pos.get("exit_quantity")) or 0.0
-        )
+        booked_qty = _positive_number(pos.get("exit_quantity")) or 0.0
+        cid = cio_exit_client_order_id(strategy_position_id, booked_qty)
         try:
             known, found = await self._find_cio_exit_order(pos, cid)
             if not known:
@@ -9136,6 +9150,35 @@ class Dispatcher:
                     "status": "already_on_exchange",
                     "position_closed": booked,
                 }
+            if booked_qty > 0:
+                settled = await self._settle_earlier_cio_exits(pos, cid)
+                if settled == "hold":
+                    claims[strategy_position_id] = (
+                        time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
+                    )
+                    return {
+                        "strategy_position_id": strategy_position_id,
+                        "status": "earlier_order_unsettled",
+                        "position_closed": False,
+                    }
+                if settled == "closed":
+                    claims[strategy_position_id] = "closed"
+                    await self._publish_cio_exit_filled(strategy_id, pos, {})
+                    self._after_cio_exit(claims, pos)
+                    return {
+                        "strategy_position_id": strategy_position_id,
+                        "status": "booked_late_fill",
+                        "position_closed": True,
+                    }
+                if _remaining_quantity(pos) <= 0:
+                    return {
+                        "strategy_position_id": strategy_position_id,
+                        "status": "skipped_no_remainder",
+                        "position_closed": False,
+                    }
+            self.__dict__.setdefault("_cio_exit_ids", {}).setdefault(
+                strategy_position_id, []
+            ).append(cid)
             result = await self._cio_exit_now(
                 strategy_id,
                 pos,
@@ -9172,13 +9215,57 @@ class Dispatcher:
         if pos.get("status") == "closed":
             claims.pop(sp, None)
         elif pos.get("status") == "partially_closed":
-            claims.pop(sp, None)
+            # held, so a retry inside the window is a no-op; after it the earlier orders are looked up first
+            claims[sp] = time.monotonic() + _CIO_EXIT_UNKNOWN_HOLD_SECONDS
             self.logger.error(
                 "cio_exit_now.partial_fill_remainder_open strategy_position_id=%s remaining=%s "
-                "(the next exit_now closes the remainder)",
+                "(an exit_now after the hold closes the remainder)",
                 sp,
                 _remaining_quantity(pos),
             )
+
+    async def _settle_earlier_cio_exits(self, pos: dict[str, Any], cid: str) -> str:
+        """#1008: before a remainder close is sent, ask the exchange about the earlier close orders of this row
+        (the first one, whose id hashes no quantity, and the remainder ids sent since). "hold": one of them is
+        still working or could not be asked, so nothing is sent. "closed": a late fill was booked and the row is
+        done. "ok": whatever those orders filled is booked, the remainder (if any) may be sent.
+        shortcut: remainder ids sent before a restart are not known, only the first order is; the fee of a late
+        fill is the last order's fee scaled to the late quantity."""
+        sp = pos["strategy_position_id"]
+        ids = [cio_exit_client_order_id(sp)]
+        ids += self.__dict__.get("_cio_exit_ids", {}).get(sp, [])
+        total = 0.0
+        last: dict[str, Any] | None = None
+        for earlier in dict.fromkeys(i for i in ids if i != cid):
+            known, order = await self._find_cio_exit_order(pos, earlier)
+            if not known:
+                return "hold"
+            if order is None or not _exit_order_happened(order):
+                continue
+            if str(order.get("status") or "").upper() in ("NEW", "PARTIALLY_FILLED"):
+                return "hold"
+            total += _positive_number(order.get("executed_qty")) or 0.0
+            last = order
+        booked = float(pos.get("exit_quantity") or 0)
+        late = total - booked
+        if last is None or late <= _QTY_REL_TOL * max(total, 1.0):
+            return "ok"
+        executed = _positive_number(last.get("executed_qty")) or late
+        fee = _positive_number(last.get("commission"))
+        close = {
+            **last,
+            "status": "FILLED",
+            "executed_qty": late,
+            "commission": fee * min(late / executed, 1.0) if fee else None,
+        }
+        self.logger.warning(
+            "cio_exit_now.late_fill_booked strategy_position_id=%s quantity=%s",
+            sp,
+            late,
+        )
+        if not await self._book_cio_exit(pos, close):
+            return "hold"
+        return "closed" if pos.get("status") == "closed" else "ok"
 
     async def _find_cio_exit_order(
         self, pos: dict[str, Any], client_order_id: str
@@ -9258,7 +9345,9 @@ class Dispatcher:
                 strategy_position_id,
                 e,
             )
-        full = filled is None or filled >= remaining_before
+        full = filled is None or remaining_before - filled <= _QTY_REL_TOL * max(
+            remaining_before, 1.0
+        )
         if full:
             if pos.get("status") in ("open", "partially_closed"):
                 pos["status"] = "closed"
@@ -9335,7 +9424,7 @@ class Dispatcher:
             position_id=position_id,
             symbol=pos["symbol"],
             position_side=pos["side"],
-            quantity=_remaining_quantity(pos) or pos["entry_quantity"],
+            quantity=_remaining_quantity(pos),
             reason="cio_exit_now",
             cio_audited=True,
             **({"keep_side_protection": True} if keep_side_protection else {}),

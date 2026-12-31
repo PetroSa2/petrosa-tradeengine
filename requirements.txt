@@ -279,7 +279,7 @@ paho-mqtt==2.2.0
     # via asyncio-mqtt
 petrosa-contracts==0.1.0
     # via petrosa-tradeengine
-petrosa-otel==1.2.1
+petrosa-otel==1.2.2
     # via petrosa-tradeengine
 prometheus-client==0.23.1
     # via petrosa-tradeengine

@@ -98,7 +98,9 @@ class DataManagerPositionClient:
     # ------------------------------------------------------------------
 
     # Column names mirror scripts/create_strategy_positions_table.sql, which is
-    # the checked-in copy of the strategy-positions-schema-job DDL.
+    # the checked-in copy of the strategy-positions-schema-job DDL. The live store is Mongo, which takes
+    # any field: client_order_id (the CIO position id) is kept there so a reloaded row
+    # can be matched by the id CIO names in exit_now (#1010).
     _STRATEGY_POSITION_COLUMNS = frozenset(
         {
             "strategy_position_id",
@@ -112,6 +114,7 @@ class DataManagerPositionClient:
             "entry_time",
             "entry_order_id",
             "trade_id",
+            "client_order_id",
             "entry_fee",
             "take_profit_price",
             "stop_loss_price",
@@ -123,6 +126,7 @@ class DataManagerPositionClient:
             "exit_time",
             "exit_order_id",
             "exit_algo_id",
+            "exit_client_order_ids",
             "close_reason",
             "realized_pnl",
             "realized_pnl_pct",

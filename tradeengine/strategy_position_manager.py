@@ -17,6 +17,7 @@ This enables:
 """
 
 import inspect
+import json
 import logging
 import uuid
 from datetime import datetime
@@ -61,6 +62,19 @@ def _decimal(value: Any, default: str = "0") -> Decimal:
 
 def _money(value: Any) -> Decimal:
     return _decimal(value).quantize(_EIGHT_PLACES, rounding=ROUND_HALF_UP)
+
+
+def exit_client_order_ids(value: Any) -> list[str]:
+    """#1017: the ids in a stored ``exit_client_order_ids`` value: a list, or the JSON text of a list. Anything else
+    holds no ids (text used to be split into its letters)."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    if not isinstance(value, list):
+        return []
+    return [i for i in value if isinstance(i, str) and i]
 
 
 def _on_persist_failure(result: PersistResult, position_data: dict[str, Any]) -> None:
@@ -759,6 +773,8 @@ class StrategyPositionManager:
         self, strategy_position_id: str, position: dict[str, Any]
     ) -> None:
         """Update strategy position closure details in Data Manager"""
+        # #1017: only store_exit_client_order_ids writes the ids; the copy in memory can be older than the stored one
+        position = {k: v for k, v in position.items() if k != "exit_client_order_ids"}
         result = await self._persist_call(
             "update_strategy_position",
             "update_position",
@@ -1245,13 +1261,27 @@ class StrategyPositionManager:
     async def store_exit_client_order_ids(
         self, strategy_position_id: str, ids: list[str]
     ) -> bool:
-        """#1014: persist the client ids of the remainder close orders sent for a row. False when not stored."""
+        """#1014: persist the client ids of the remainder close orders sent for a row. False when not stored.
+        #1017: they are added to the ids already stored, so a stale row in memory drops none. A stored row that
+        cannot be read is False too.
+        shortcut: read, then write; two replicas storing at the same moment can still lose one id. Upgrade to an
+        append in the store once data-manager's update has one."""
         try:
+            rows = await position_client.list_strategy_positions(
+                {"strategy_position_id": strategy_position_id}
+            )
+            if not rows:
+                raise LookupError("no stored row")
+            stored = exit_client_order_ids(rows[0].get("exit_client_order_ids"))
+            merged = list(dict.fromkeys([*stored, *ids]))
+            if merged == stored:
+                # every id is already stored: the write would change nothing
+                return True
             result = await self._persist_call(
                 "update_strategy_position",
                 "update_position",
                 strategy_position_id,
-                {"exit_client_order_ids": list(ids)},
+                {"exit_client_order_ids": merged},
             )
         except Exception as exc:
             logger.warning(

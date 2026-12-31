@@ -1277,6 +1277,30 @@ async def test_fills_that_do_not_match_the_quantity_give_an_unknown_fee(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "executed,fill",
+    [
+        ("1.0", ("nan", "0.02")),
+        ("1.0", ("inf", "0.02")),
+        ("inf", ("1.0", "0.02")),
+        ("1.0", ("1.0", "nan")),
+        ("1.0", ("1.0", "inf")),
+        ("1.0", ("1.0", "n/a")),
+    ],
+)
+async def test_a_reply_number_that_is_not_finite_gives_an_unknown_fee(
+    dispatcher: Dispatcher, lookup: AsyncMock, executed: str, fill: tuple
+) -> None:
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = _reply(
+        "FILLED", executed, 0.02, fill
+    )
+    book, _ = await _exit_with_pub(
+        dispatcher, _pos("sp-a", "pos-a", "cid-a"), {"position_id": "pos-a"}
+    )
+    assert book.await_args.kwargs["exit_fee"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "first_reply,fee",
     [
         (_reply("FILLED", "1.0", 0.0, ("1.0", "0")), 0.0),

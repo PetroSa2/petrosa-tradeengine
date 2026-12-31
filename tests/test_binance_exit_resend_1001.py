@@ -244,7 +244,46 @@ async def test_lookup_gives_no_fee_when_a_trade_has_no_commission() -> None:
         found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert "commission" not in found
     log.warning.assert_called_once()
-    assert "a trade has no commission" in log.warning.call_args.args
+    assert "a trade has no readable commission" in log.warning.call_args.args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+@pytest.mark.parametrize("field", ["qty", "commission", "executedQty"])
+async def test_lookup_gives_no_fee_when_a_number_is_not_finite(
+    field: str, bad: str
+) -> None:
+    """No comparison with NaN is true, so a NaN size passed both quantity checks. The order is still returned."""
+    order, trades = _order("FILLED", "1"), [dict(t) for t in _TRADES]
+    (order if field == "executedQty" else trades[1])[field] = bad
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=order)
+    ex.client.futures_account_trades = Mock(return_value=trades)
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["status"] == "FILLED" and found["order_id"] == 7
+    assert "commission" not in found and "trade_id" not in found
+    log.warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sizes,fee",
+    [(("1.5", "-0.5"), "0.012"), (("1", "0"), "0.012"), (("0.4", "0.6"), "n/a")],
+    ids=["negative-size", "zero-size", "unreadable-fee"],
+)
+async def test_lookup_gives_no_fee_for_a_bad_size_or_an_unreadable_fee(
+    sizes: tuple, fee: str
+) -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    trades = [
+        {**_TRADES[0], "qty": sizes[0]},
+        {**_TRADES[1], "qty": sizes[1], "commission": fee},
+    ]
+    ex.client.futures_account_trades = Mock(return_value=trades)
+    found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert found["status"] == "FILLED" and "commission" not in found
 
 
 @pytest.mark.asyncio

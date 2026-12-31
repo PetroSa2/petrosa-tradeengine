@@ -1,6 +1,7 @@
 """Fee helpers shared by the P&L booking paths."""
 
 import logging
+import math
 from decimal import Decimal
 from typing import Any
 
@@ -21,3 +22,33 @@ def fee_cost_usdt(amount: Any, asset: str | None, context: str = "") -> Decimal:
         )
         return Decimal("0")
     return abs(Decimal(str(amount)))
+
+
+def fills_fee_problem(fills: Any, quantity: Any) -> str | None:
+    """Why the summed commission of ``fills`` is not the fee of ``quantity`` (#1022), or None when it is.
+
+    More than ``quantity`` is a problem too: a fill landed between the order read and the trades read (#1015).
+    Every number is checked before the sum, because no comparison with NaN is ever true.
+    """
+    try:
+        wanted = float(quantity)
+        sizes = [float(f["qty"]) for f in fills]
+    except (KeyError, TypeError, ValueError):
+        return "quantity unreadable"
+    if not math.isfinite(wanted) or not all(math.isfinite(s) and s > 0 for s in sizes):
+        return "quantity unreadable"
+    tolerance = wanted * 1e-9 + 1e-12
+    if sum(sizes) > wanted + tolerance:
+        return "trades exceed the executed quantity"
+    if sum(sizes) < wanted - tolerance:
+        return "trades do not cover the executed quantity"
+    try:
+        readable = all(math.isfinite(float(f["commission"])) for f in fills)
+    except (KeyError, TypeError, ValueError):
+        readable = False
+    if not readable:
+        return "a trade has no readable commission"
+    assets = {str(f.get("commissionAsset") or "") for f in fills}
+    if len(assets) != 1 or "" in assets:
+        return "trades have no single commission asset"
+    return None

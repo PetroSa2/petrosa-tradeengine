@@ -32,6 +32,7 @@ from shared.distributed_lock import (
     LockUnavailableError,
     distributed_lock_manager,
 )
+from shared.fees import fills_fee_problem
 from shared.logger import get_logger
 from shared.position_identity import known_strategy
 from tradeengine import pending_entries as pending_entries_module
@@ -321,20 +322,6 @@ def _remaining_quantity(pos: dict[str, Any]) -> float:
     except (TypeError, ValueError):
         return 0.0
     return left if left > _QTY_REL_TOL * max(entry, 1.0) else 0.0
-
-
-def _fills_cover(fills: Any, quantity: float) -> bool:
-    """#1022: the reply's ``fills`` all carry a commission in one asset and add up to ``quantity``. More than that
-    is not the fee of ``quantity`` either (a fill landed before the trades read, #1015)."""
-    try:
-        total = sum(float(f["qty"]) for f in fills)
-        priced = all(f.get("commission") is not None for f in fills)
-        assets = {str(f.get("commissionAsset") or "") for f in fills}
-    except (AttributeError, KeyError, TypeError, ValueError):
-        return False
-    one_asset = len(assets) == 1 and "" not in assets
-    covered = abs(total - quantity) <= quantity * _QTY_REL_TOL + 1e-12
-    return priced and one_asset and covered
 
 
 def _positive_number(value: Any) -> float | None:
@@ -9374,7 +9361,7 @@ class Dispatcher:
         remaining_before = _remaining_quantity(pos)
         # #1022: without a looked-up ``commission``, ``fees`` is a sum over ``fills``: known only if they cover.
         fee = close.get("commission")
-        if "commission" not in close and _fills_cover(
+        if "commission" not in close and not fills_fee_problem(
             close.get("fills"), remaining_before if filled is None else filled
         ):
             fee = close.get("fees")

@@ -76,12 +76,16 @@ class PendingEntryClient:
         return dict(response["entry"])
 
     async def list_open(self) -> list[dict[str, Any]]:
-        """Every open entry. Follows ``next_after`` until the listing is complete; a page that says it was cut
+        """Every open entry."""
+        return await self.list_status("open")
+
+    async def list_status(self, status: str) -> list[dict[str, Any]]:
+        """Every entry in ``status``. Follows ``next_after`` until the listing is complete; a page that says it was cut
         short but names no continuation raises, so a caller never works from a partial list."""
         entries: list[dict[str, Any]] = []
         after: str | None = None
         for _ in range(MAX_LIST_PAGES):
-            params: dict[str, Any] = {"status": "open", "limit": PAGE_SIZE}
+            params: dict[str, Any] = {"status": status, "limit": PAGE_SIZE}
             if after:
                 params["after"] = after
             response = await self._request("GET", BASE_PATH, params=params)

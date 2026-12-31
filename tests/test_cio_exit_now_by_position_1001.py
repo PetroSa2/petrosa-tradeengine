@@ -830,13 +830,11 @@ async def test_no_remainder_or_unparseable_quantity_sends_no_order(
 async def test_float_noise_in_the_booked_quantity_still_closes_the_row(
     dispatcher: Dispatcher, lookup: AsyncMock, no_hold: None
 ) -> None:
-    a = _pos(
-        "sp-a", "pos-a", "cid-a", status="partially_closed", exit_quantity=0.1 + 0.2
-    )
+    a = _pos("sp-a", "pos-a", "cid-a", status="partially_closed", exit_quantity=0.7)
     dispatcher.close_position_with_cleanup.return_value["close_result"] = {
         "order_id": "o2",
         "status": "FILLED",
-        "executed_qty": "0.7",  # 1.0 - 0.30000000000000004 is 0.7 only up to float noise
+        "executed_qty": "0.3",  # 1.0 - 0.7 is 0.30000000000000004 in floats
         "avg_price": "50000",
     }
     lookup.return_value = None
@@ -972,22 +970,31 @@ async def test_a_retry_right_after_a_partial_is_held(
 async def test_new_ack_of_a_remainder_is_reread_by_the_remainder_client_id(
     dispatcher: Dispatcher, no_hold: None
 ) -> None:
+    from tradeengine.dispatcher import cio_exit_client_order_id as cid
+
     a = _partial_row()
     dispatcher.close_position_with_cleanup.return_value["close_result"] = {
         "order_id": "o2",
         "status": "NEW",
         "executed_qty": "0",
     }
-    dispatcher.exchange.get_order_by_client_id = _by_cid(
-        {
-            0.4: {
-                "order_id": "o2",
-                "status": "FILLED",
-                "executed_qty": "0.6",
-                "avg_price": "50000",
-            }
+    remainder_lookups = 0
+
+    async def lookup(_symbol: str, c: str):
+        nonlocal remainder_lookups
+        if c != cid("sp-a", 0.4):
+            return None
+        remainder_lookups += 1
+        if remainder_lookups == 1:
+            return None  # before sending: nothing there
+        return {  # the re-read after the NEW ack
+            "order_id": "o2",
+            "status": "FILLED",
+            "executed_qty": "0.6",
+            "avg_price": "50000",
         }
-    )
+
+    dispatcher.exchange.get_order_by_client_id = lookup
     book, publish = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
     assert book.await_args.kwargs["exit_quantity"] == pytest.approx(0.6)
     assert a["status"] == "closed" and publish.await_count == 1

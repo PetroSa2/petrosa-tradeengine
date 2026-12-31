@@ -170,3 +170,64 @@ def test_the_exchange_uses_this_client():
     fresh = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fresh)
     assert fresh.Client is BinanceRestClient
+
+
+_SECRET_URL = "https://x/fapi/v1/openOrders?timestamp=1&signature=SECRETSIG"
+
+
+def _real_json_error() -> requests.RequestException:
+    response = requests.Response()
+    response._content = b"<html>"
+    response.status_code = 200
+    try:
+        response.json()
+    except requests.RequestException as error:
+        return error
+    raise AssertionError("no error")
+
+
+_ERRORS = {
+    "JSONDecodeError": lambda: requests.exceptions.JSONDecodeError(
+        f"bad {_SECRET_URL}", f"doc {_SECRET_URL}", 0
+    ),
+    "ConnectionError": lambda: requests.ConnectionError(f"x {_SECRET_URL}"),
+    "ReadTimeout": lambda: requests.ReadTimeout(f"x {_SECRET_URL}"),
+    "HTTPError": lambda: requests.HTTPError(
+        f"500 for {_SECRET_URL}", response=requests.Response()
+    ),
+    "ChunkedEncodingError": lambda: requests.exceptions.ChunkedEncodingError(
+        f"x {_SECRET_URL}"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_ERRORS))
+def test_redaction_keeps_the_exception_and_removes_the_signature(name, monkeypatch):
+    original = _ERRORS[name]()
+
+    def boom(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise original
+
+    monkeypatch.setattr(binance_client.Client, "_request", boom)
+    client = BinanceRestClient("key", "secret", testnet=True, ping=False)
+    with pytest.raises(type(original)) as caught:
+        client._send("post", "/fapi/v1/order", True, False)
+    error = caught.value
+    assert error is original
+    assert "SECRETSIG" not in str(error)
+    assert all("SECRETSIG" not in str(a) for a in error.args)
+    assert "timestamp=1" in str(error)
+    if name == "HTTPError":
+        assert error.response is not None
+
+
+def test_a_real_requests_json_error_is_not_replaced_by_a_type_error(monkeypatch):
+    original = _real_json_error()
+
+    def boom(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise original
+
+    monkeypatch.setattr(binance_client.Client, "_request", boom)
+    client = BinanceRestClient("key", "secret", testnet=True, ping=False)
+    with pytest.raises(requests.exceptions.JSONDecodeError):
+        client._send("get", "/fapi/v1/openOrders", True, False)

@@ -61,11 +61,33 @@ class BinanceRestClient(Client):
         try:
             return super()._request(method, uri, signed, force_params, **kwargs)
         except requests.RequestException as error:
-            clean = type(error)(
-                redact_secrets(str(error)),
-                request=error.request,
-                response=error.response,
-            ).with_traceback(error.__traceback__)
-        # Raised outside the handler: the original error and the urllib3 errors behind
-        # it carry the URL too, and a logged traceback would print them.
+            clean = _scrubbed(error)
+        # Raised outside the handler: the urllib3 errors behind the original carry the
+        # URL too, and a logged traceback would print them.
         raise clean
+
+
+def _clean_arg(arg: Any) -> Any:
+    text = str(arg)
+    clean = redact_secrets(text)
+    return arg if clean == text else clean
+
+
+def _scrubbed(error: requests.RequestException) -> requests.RequestException:
+    """The same exception object (same type, same constructor needs) with clean text.
+
+    Nothing is rebuilt, so types such as the Requests JSONDecodeError (which needs
+    msg, doc and pos) keep working. It never raises: on a surprise the error is returned as is.
+    """
+    try:
+        # An arg may be another exception (urllib3 MaxRetryError): its text has the URL.
+        error.args = tuple(_clean_arg(a) for a in error.args)
+        for name in ("msg", "doc"):  # JSONDecodeError keeps its parts as attributes
+            value = getattr(error, name, None)
+            if isinstance(value, str):
+                setattr(error, name, redact_secrets(value))
+        error.__cause__ = None
+        error.__context__ = None
+    except Exception:  # noqa: BLE001 - the redactor must never mask the real failure
+        pass
+    return error

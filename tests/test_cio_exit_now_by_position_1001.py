@@ -555,7 +555,7 @@ async def test_cancellation_frees_the_claim(
 
 
 @pytest.mark.asyncio
-async def test_partial_fill_books_only_the_filled_quantity_and_row_stays_open(
+async def test_partial_fill_books_only_the_filled_quantity_and_row_is_partially_closed(
     dispatcher: Dispatcher, lookup: AsyncMock
 ) -> None:
     a = _pos("sp-a", "pos-a", "cid-a")
@@ -567,7 +567,7 @@ async def test_partial_fill_books_only_the_filled_quantity_and_row_stays_open(
     }
     book = await _exit_named(dispatcher, a)
     assert book.await_args.kwargs["exit_quantity"] == 0.4
-    assert a["status"] == "open"
+    assert a["status"] == "partially_closed"  # #1008
 
 
 # ---- review B round 4: a recovered exit is booked and announced; a NEW ack is booked from a re-read ----
@@ -709,3 +709,94 @@ async def test_lookup_finding_a_new_or_partial_order_sends_no_second_order(
     }
     await _exit_with_pub(disp, _pos("sp-a", "pos-a", "cid-a"), {"position_id": "pos-a"})
     exchange.execute.assert_not_awaited()
+
+
+# ---- petrosa-tradeengine#1008: a partial close is partially_closed, announced as such, and the remainder is retried ----
+
+_PARTIAL = {
+    "order_id": "o1",
+    "status": "PARTIALLY_FILLED",
+    "executed_qty": "0.4",
+    "avg_price": "50000",
+}
+
+
+@pytest.mark.asyncio
+async def test_partial_close_is_partially_closed_and_announced_not_closed(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = dict(_PARTIAL)
+    lookup.return_value = None
+    book, publish = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    assert book.await_args.kwargs["exit_quantity"] == 0.4
+    assert a["status"] == "partially_closed" and a["exit_quantity"] == 0.4
+    assert publish.await_args.kwargs["extra"]["position_status"] == "partially_closed"
+    assert "sp-a" not in dispatcher.__dict__["_cio_exit_claimed"]
+    assert "partial_fill_remainder_open" in dispatcher.logger.error.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_next_exit_closes_the_remainder_with_a_new_client_order_id(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    from tradeengine.dispatcher import cio_exit_client_order_id as cid
+
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = dict(_PARTIAL)
+    lookup.return_value = None
+    await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = {
+        "order_id": "o2",
+        "status": "FILLED",
+        "executed_qty": "0.6",
+        "avg_price": "50100",
+    }
+    book, publish = await _exit_with_pub(dispatcher, a, {"position_id": "pos-a"})
+    first, second = dispatcher.close_position_with_cleanup.await_args_list
+    assert first.kwargs["quantity"] == 1.0
+    assert second.kwargs["quantity"] == pytest.approx(0.6)
+    assert second.kwargs["client_order_id"] == cid("sp-a", 0.4) != cid("sp-a")
+    assert len(cid("sp-a", 0.4)) <= 36
+    assert book.await_args.kwargs["exit_quantity"] == 0.6
+    assert a["status"] == "closed"
+    assert publish.await_args.kwargs["extra"]["position_status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_row_the_manager_already_marked_partial_is_not_booked_twice(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a")
+    dispatcher.close_position_with_cleanup.return_value["close_result"] = dict(_PARTIAL)
+
+    async def manager_books(
+        **kw,
+    ) -> dict:  # what close_strategy_position does to the live row
+        a["status"] = "partially_closed"
+        a["exit_quantity"] = kw["exit_quantity"]
+        return {}
+
+    lookup.return_value = None
+    with (
+        patch("tradeengine.dispatcher.strategy_position_manager") as spm,
+        patch("tradeengine.dispatcher.execution_event_publisher") as pub,
+    ):
+        spm.get_strategy_positions_by_strategy.return_value = [a]
+        spm.close_strategy_position = AsyncMock(side_effect=manager_books)
+        pub.publish = AsyncMock(return_value=True)
+        await dispatcher.handle_cio_position_lifecycle_action(
+            action="exit_now",
+            strategy_id="spread_liquidity",
+            decision_payload={"position_id": "pos-a"},
+        )
+    assert a["exit_quantity"] == 0.4 and a["status"] == "partially_closed"
+
+
+@pytest.mark.asyncio
+async def test_a_fully_closed_row_is_still_skipped(
+    dispatcher: Dispatcher, lookup: AsyncMock
+) -> None:
+    a = _pos("sp-a", "pos-a", "cid-a", status="closed")
+    await _exit_with_pub(dispatcher, a, {})
+    dispatcher.close_position_with_cleanup.assert_not_awaited()

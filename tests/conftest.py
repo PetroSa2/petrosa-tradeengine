@@ -37,6 +37,10 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch  # noqa: E402
 import pytest  # noqa: E402
 from otel_cleanup import cleanup_logging, restore_all_otel_init_patches  # noqa: E402
 
+# Loaded here, while ``binance`` is still the real package: it subclasses the real
+# Client, and several test modules put a mock in ``sys.modules["binance"]``.
+import tradeengine.exchange.binance_client  # noqa: E402, F401
+
 
 # =============================================================================
 # GLOBAL BINANCE CLIENT MOCK

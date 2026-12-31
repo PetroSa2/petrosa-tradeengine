@@ -179,7 +179,7 @@ async def test_a_stale_row_keeps_the_ids_another_replica_stored_1017(
 
 @pytest.mark.asyncio
 async def test_ids_that_are_already_stored_are_not_written_again_1017() -> None:
-    # data-manager counts modified rows: an unchanged write reports 0 and would read as "not stored"
+    # ok=False: if the needless write were sent, the result would be False
     with patch("tradeengine.strategy_position_manager.position_client") as client:
         update = _store(client, ["x", "mine"], ok=False)
         assert await StrategyPositionManager().store_exit_client_order_ids(

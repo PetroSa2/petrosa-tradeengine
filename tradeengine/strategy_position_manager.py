@@ -1275,7 +1275,7 @@ class StrategyPositionManager:
             stored = exit_client_order_ids(rows[0].get("exit_client_order_ids"))
             merged = list(dict.fromkeys([*stored, *ids]))
             if merged == stored:
-                # nothing new: data-manager counts changed rows, so the same list again would read as not stored
+                # every id is already stored: the write would change nothing
                 return True
             result = await self._persist_call(
                 "update_strategy_position",

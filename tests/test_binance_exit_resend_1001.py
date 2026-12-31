@@ -202,3 +202,57 @@ async def test_lookup_drops_the_fee_when_a_trade_qty_is_unreadable() -> None:
         found = await ex.get_order_by_client_id("BTCUSDT", CID)
     assert "commission" not in found
     log.warning.assert_called_once()
+
+
+# ---- petrosa-tradeengine#1022: trades below the executed quantity give no fee either ----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "executed,trades,text",
+    [
+        ("2.0", _TRADES, "trades do not cover"),
+        ("0.4", _TRADES, "trades exceed"),
+        ("n/a", _TRADES, "unreadable"),
+    ],
+    ids=["below", "above", "unreadable"],
+)
+async def test_lookup_drop_warning_says_why(
+    executed: str, trades: list, text: str
+) -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", executed))
+    ex.client.futures_account_trades = Mock(return_value=trades)
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert "commission" not in found and "trade_id" not in found
+    log.warning.assert_called_once()
+    template, *values = log.warning.call_args.args
+    line = template % tuple(values)
+    assert text in line
+    assert f"order_id=7 trades_qty=1.0 executed_qty={executed}" in line
+    assert "symbol=BTCUSDT" in line
+
+
+@pytest.mark.asyncio
+async def test_lookup_gives_no_fee_when_a_trade_has_no_commission() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    bare = {k: v for k, v in _TRADES[1].items() if k != "commission"}
+    ex.client.futures_account_trades = Mock(return_value=[_TRADES[0], bare])
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert "commission" not in found
+    log.warning.assert_called_once()
+    assert "a trade has no commission" in log.warning.call_args.args
+
+
+@pytest.mark.asyncio
+async def test_lookup_without_trades_gives_no_fee_and_no_drop_warning() -> None:
+    ex = _exchange()
+    ex.client.futures_get_order = Mock(return_value=_order("FILLED", "1"))
+    ex.client.futures_account_trades = Mock(return_value=[])
+    with patch("tradeengine.exchange.binance.logger") as log:
+        found = await ex.get_order_by_client_id("BTCUSDT", CID)
+    assert "commission" not in found
+    log.warning.assert_not_called()

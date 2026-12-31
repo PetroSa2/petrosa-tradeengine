@@ -2699,26 +2699,33 @@ class BinanceFuturesExchange:
         await self._enrich_fill_audit(probe, None)
         fills = probe.get("fills") or []
         assets = {str(f.get("commissionAsset") or "") for f in fills}
-        # #1015: fills that landed between the order read and the trades read are not in executedQty,
-        # so their fee would be booked on a quantity that was not executed. Leave the fee out then.
+        # #1015/#1022: the fee is booked on executedQty, so it is kept only when the trades add up to it. More:
+        # fills landed between the order read and the trades read. Less: trades are missing.
         # shortcut: drop, not pro rata (a trade cannot be split from the fee alone). The exit_now booking then
         # stores a null exit fee and ``exit_fee_unknown`` on the row (#1019).
         trades_qty: float | str = "unreadable"
+        problem = None
         try:
             trades_qty = sum(float(f.get("qty") or 0) for f in fills)
             executed = float(order.get("executedQty") or 0)
-            beyond = trades_qty > executed * (1 + 1e-9) + 1e-12
+            if trades_qty > executed * (1 + 1e-9) + 1e-12:
+                problem = "trades exceed the executed quantity"
+            elif trades_qty < executed * (1 - 1e-9) - 1e-12:
+                problem = "trades do not cover the executed quantity"
+            elif any("commission" not in f for f in fills):
+                problem = "a trade has no commission"
         except (TypeError, ValueError):
-            beyond = True
-        if beyond:
+            problem = "quantity unreadable"
+        if fills and problem:  # no trades at all: nothing was dropped
             logger.warning(
-                "Order fee dropped, trades exceed the executed quantity: symbol=%s order_id=%s trades_qty=%s "
-                "executed_qty=%s",
+                "Order fee dropped, %s: symbol=%s order_id=%s trades_qty=%s executed_qty=%s",
+                problem,
                 symbol,
                 order.get("orderId"),
                 trades_qty,
                 order.get("executedQty"),
             )
+        if problem:
             fills = []
         if fills and len(assets) == 1 and "" not in assets:
             found["commission"] = self._calculate_fees(fills)

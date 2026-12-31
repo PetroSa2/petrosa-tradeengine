@@ -229,5 +229,6 @@ def test_a_real_requests_json_error_is_not_replaced_by_a_type_error(monkeypatch)
 
     monkeypatch.setattr(binance_client.Client, "_request", boom)
     client = BinanceRestClient("key", "secret", testnet=True, ping=False)
-    with pytest.raises(requests.exceptions.JSONDecodeError):
+    with pytest.raises(requests.exceptions.JSONDecodeError) as caught:
         client._send("get", "/fapi/v1/openOrders", True, False)
+    assert caught.value is original

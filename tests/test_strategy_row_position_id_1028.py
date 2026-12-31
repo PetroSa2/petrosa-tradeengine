@@ -272,6 +272,20 @@ def engine(request: pytest.FixtureRequest) -> Iterator[_Engine]:
     execution_event_publisher._published_idempotency_keys.clear()
 
 
+def _stop_pair(pair_id: str, quantity: float) -> dict[str, Any]:
+    return {
+        "position_id": pair_id,
+        "strategy_position_id": "sp1",
+        "symbol": "BTCUSDT",
+        "position_side": "LONG",
+        "entry_price": 0.0,
+        "quantity": quantity,
+        "sl_order_id": "55",
+        "tp_order_id": None,
+        "status": "active",
+    }
+
+
 STORED = [
     {k: v for k, v in _row(n, position_id=f"P{n}").items() if k in COLUMNS}
     for n in ENTRY
@@ -323,6 +337,128 @@ async def test_exit_of_an_unmatched_row_closes_no_other_positions_row(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "engine", [[_row(1), _row(2, position_id="P1")]], indirect=True
+)
+async def test_exit_leaves_an_id_that_another_row_in_memory_holds(
+    engine: _Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        await engine.exit_now(1)
+    assert "sp1" in caplog.text
+    assert engine.spm.strategy_positions["sp1"]["status"] == "closed"
+    assert engine.pm.position_records["P1"]["status"] == "open"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [STORED], indirect=True)
+@pytest.mark.parametrize(
+    "pair_id,rows,stop_quantity,exchange_pnl,expected",
+    [
+        pytest.param("reconciled_1", 2, 2.0, -22.0, [-10.0, -12.0], id="restart"),
+        pytest.param("P1", 2, 2.0, -22.0, [-10.0, -12.0], id="no_restart"),
+        pytest.param(
+            "reconciled_1", 3, 3.0, -36.0, [-10.0, -12.0, -14.0], id="three_rows"
+        ),
+        pytest.param("reconciled_1", 2, 1.5, -16.5, [-10.0, None], id="too_few_fills"),
+        pytest.param("reconciled_1", 2, 1.0, -11.0, [-10.0, None], id="first_row_only"),
+        pytest.param("reconciled_1", 2, 2.0, -60.0, [-10.0, None], id="pnl_disagrees"),
+    ],
+)
+async def test_one_stop_for_several_rows_books_each_row_once(
+    engine: _Engine,
+    pair_id: str,
+    rows: int,
+    stop_quantity: float,
+    exchange_pnl: float,
+    expected: list[float | None],
+) -> None:
+    """The stop's own path closes the first row, the reconciler the rest, from the same fill."""
+    entries = {1: 100.0, 2: 102.0, 3: 104.0}
+    records = {
+        f"P{n}": _position(
+            min(n, 2),
+            position_id=f"P{n}",
+            entry_order_id=f"90{n}",
+            entry_price=entries[n],
+            entry_time=OPENED + timedelta(minutes=n),
+        )
+        for n in range(1, rows + 1)
+    }
+    engine.pm.position_records = records
+    fee = 0.1 * stop_quantity
+
+    def fill(order: int, side: str, price: float, qty: float, **extra: Any) -> dict:
+        return {
+            "symbol": "BTCUSDT",
+            "id": order,
+            "orderId": order,
+            "side": side,
+            "positionSide": "LONG",
+            "price": str(price),
+            "qty": str(qty),
+            "realizedPnl": "0",
+            "commission": "0",
+            "commissionAsset": "USDT",
+            **extra,
+        }
+
+    def ms(when: datetime) -> int:
+        return int(when.timestamp() * 1000)
+
+    engine.fills = [
+        fill(900 + n, "BUY", entries[n], 1.0, time=ms(OPENED + timedelta(minutes=n)))
+        for n in range(1, rows + 1)
+    ]
+    engine.fills.append(
+        fill(
+            801,
+            "SELL",
+            90.0,
+            stop_quantity,
+            time=ms(datetime.now(UTC)),
+            realizedPnl=str(exchange_pnl),
+            commission=str(fee),
+        )
+    )
+    details = {
+        "avgPrice": "90",
+        "executedQty": str(stop_quantity),
+        "orderId": "801",
+        "commission": fee,
+        "commission_asset": "USDT",
+    }
+    pair = _stop_pair(pair_id, stop_quantity)
+    oco = OCOManager(MagicMock(), logging.getLogger("oco-1028"), engine.dispatcher)
+    with (
+        patch(
+            "tradeengine.strategy_position_manager.strategy_position_manager",
+            engine.spm,
+        ),
+        patch.object(oco, "_fetch_oco_exit_details", return_value=details),
+        patch.object(oco, "exit_rp", return_value=None),
+        patch.object(oco, "_emit_oco_exit_filled_event", AsyncMock()),
+        patch.object(
+            engine.pm, "_apply_to_ledger", AsyncMock(return_value=False)
+        ) as day_total,
+    ):
+        await oco._close_position_on_oco_completion(
+            pair_id, "55", "stop_loss", pair, engine.dispatcher
+        )
+        await engine.reconcile_flat_side()
+        booked = sum(float(c.args[1]) for c in day_total.await_args_list)
+        await engine.reconcile_flat_side()
+        assert booked == sum(float(c.args[1]) for c in day_total.await_args_list)
+
+    assert [r["pnl"] for r in records.values()] == expected
+    assert [r["pnl_unknown"] for r in records.values()] == [
+        pnl is None for pnl in expected
+    ]
+    known = [pnl for pnl in expected if pnl is not None]
+    assert booked == pytest.approx(sum(known) - 0.1 * len(known))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "pair_id,row_id,expected",
     [
         ("reconciled_BTCUSDT_LONG_1", "P1", "P1"),
@@ -334,17 +470,7 @@ async def test_exit_of_an_unmatched_row_closes_no_other_positions_row(
 async def test_stop_filled_after_a_restart_closes_the_rows_own_positions_row(
     pair_id: str, row_id: str | None, expected: str
 ) -> None:
-    pair = {
-        "position_id": pair_id,
-        "strategy_position_id": "sp1",
-        "symbol": "BTCUSDT",
-        "position_side": "LONG",
-        "entry_price": 0.0,
-        "quantity": 1.0,
-        "sl_order_id": "55",
-        "tp_order_id": None,
-        "status": "active",
-    }
+    pair = _stop_pair(pair_id, 1.0)
     positions = MagicMock(record_position_close=AsyncMock())
     dispatcher = MagicMock(position_manager=positions)
     oco = OCOManager(MagicMock(), logging.getLogger("oco-1028"), dispatcher)
@@ -368,3 +494,22 @@ async def test_stop_filled_after_a_restart_closes_the_rows_own_positions_row(
     positions.record_position_close.assert_awaited_once()
     call = positions.record_position_close.await_args.kwargs
     assert call["position_id"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [STORED], indirect=True)
+async def test_a_mixed_asset_fee_is_shared_by_quantity_too(engine: _Engine) -> None:
+    await engine.pm.record_position_close(
+        position_id="P1",
+        exit_price=90.0,
+        exit_qty=4.0,
+        exit_order_id="801",
+        exit_time=datetime.now(UTC),
+        close_reason="stop_loss",
+        commission=0.4,
+        fee_asset="USDT",
+        commission_by_asset={"USDT": 0.4, "BNB": 0.02},
+    )
+    row = engine.pm.position_records["P1"]
+    assert row["final_commission"] == pytest.approx(0.1)
+    assert row["exit_commission_by_asset"] == pytest.approx({"USDT": 0.1, "BNB": 0.005})

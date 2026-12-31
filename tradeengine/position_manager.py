@@ -1683,6 +1683,14 @@ class PositionManager:
             )
             fee_known = commission is not None
             commission_decimal = _decimal(commission)
+            if _decimal(exit_qty) > close_qty:
+                # #1028: one stop can close several rows; this row pays its share of the fee, not all of it.
+                share = close_qty / _decimal(exit_qty)
+                commission_decimal *= share
+                commission_by_asset = {
+                    asset: float(_decimal(amount) * share)
+                    for asset, amount in (commission_by_asset or {}).items()
+                }
             if not fee_known:
                 close_fill_unknown_fee_total.labels(
                     symbol=str(record.get("symbol", "unknown"))

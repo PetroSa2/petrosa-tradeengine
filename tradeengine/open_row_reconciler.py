@@ -631,6 +631,10 @@ class OpenRowReconciler:
         already_closed: set[str] = set()
         if closing_group is not None:
             already_closed = await self._join_closed_members(plan, rows, cache)
+            # #1028: they share the fills too. Without them one row left open is compared with the whole fill.
+            same_side += [
+                r for r in rows if r["strategy_position_id"] in already_closed
+            ]
         for row in rows:
             closure = await fetch_closure(
                 self._fills_fetcher, row, same_side, cache, closing_group=closing_group

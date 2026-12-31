@@ -19,6 +19,7 @@ import logging
 import os
 import time
 import uuid
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -193,27 +194,76 @@ async def fill_client_order_ids(rows: list[dict[str, Any]], force: bool = False)
         filled += 1
         spid = row.get("strategy_position_id")
         if spid:
-            await _persist_client_order_id(str(spid), row["client_order_id"])
+            await persist_row_id(str(spid), "client_order_id", row["client_order_id"])
     return filled
 
 
-async def _persist_client_order_id(
-    strategy_position_id: str, client_order_id: str
-) -> None:
+async def persist_row_id(strategy_position_id: str, field: str, value: str) -> None:
+    """Write one filled id to the stored strategy row. Never raises: the row in memory keeps the id."""
     from shared.mysql_client import position_client
 
     try:
         result = await position_client.update_strategy_position(
-            strategy_position_id, {"client_order_id": client_order_id}
+            strategy_position_id, {field: value}
         )
         if not getattr(result, "ok", True):
             logger.warning(
-                "client_order_id not stored on %s: %s", strategy_position_id, result
+                "%s not stored on %s: %s", field, strategy_position_id, result
             )
     except Exception as exc:
+        logger.warning("%s not stored on %s: %s", field, strategy_position_id, exc)
+
+
+def match_position_ids(
+    rows: list[dict[str, Any]],
+    positions: list[dict[str, Any]],
+    all_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Set ``position_id`` on strategy rows that lack it, from the open positions row of the same entry order.
+
+    The entry order id, symbol and side must all be equal (order ids are unique per symbol only). A row stays
+    without an id, and is logged, when no positions row or several match, when another of ``all_rows`` has the
+    same entry order, or when one already holds the id: closing the wrong row is worse than closing none
+    (#1028). Returns the rows that were set. No I/O.
+    """
+    missing = [r for r in rows if not r.get("position_id")]
+    if not missing:
+        return []
+    candidates: dict[tuple[str, str, str], set[str]] = {}
+    for record in positions:
+        if (
+            record.get("position_id")
+            and record.get("entry_order_id")
+            and record.get("status", "open") != "closed"
+        ):
+            key = _key(
+                record["entry_order_id"],
+                record.get("symbol"),
+                record.get("position_side"),
+            )
+            candidates.setdefault(key, set()).add(str(record["position_id"]))
+    others = {str(r.get("strategy_position_id")): r for r in [*all_rows, *rows]}
+    taken = {str(r["position_id"]) for r in others.values() if r.get("position_id")}
+    sharing = Counter(
+        _key(r.get("entry_order_id"), r.get("symbol"), r.get("side"))
+        for r in others.values()
+    )
+    matched: list[dict[str, Any]] = []
+    unmatched: list[str] = []
+    for row in missing:
+        key = _key(row.get("entry_order_id"), row.get("symbol"), row.get("side"))
+        ids = candidates.get(key, set()) - taken if row.get("entry_order_id") else set()
+        if len(candidates.get(key, set())) != 1 or not ids or sharing[key] > 1:
+            unmatched.append(str(row.get("strategy_position_id")))
+            continue
+        row["position_id"] = next(iter(ids))
+        matched.append(row)
+    if unmatched:
         logger.warning(
-            "client_order_id not stored on %s: %s", strategy_position_id, exc
+            "strategy rows without a safe positions row match, position_id not set: %s",
+            ", ".join(unmatched),
         )
+    return matched
 
 
 async def persist_entry_intent(oco_manager: Any, order: Any) -> bool:

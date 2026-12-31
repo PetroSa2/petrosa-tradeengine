@@ -107,6 +107,14 @@ async def test_initialize_reconciles_with_client_initialized_after_construction(
     client.futures_change_leverage.assert_called_once_with(symbol="BTCUSDT", leverage=1)
     assert reconciliation["changed"] == 1
 
+    # #1028: the restart load gets the positions rows, to fill position_id from them
+    loader = reconciler_class.call_args.kwargs["persisted_loader"]
+    with patch(
+        "tradeengine.dispatcher._load_persisted_open_strategy_rows", AsyncMock()
+    ) as load:
+        await loader()
+    load.assert_awaited_once_with(dispatcher.position_manager.position_records)
+
 
 @pytest.mark.asyncio
 async def test_process_signal_success(

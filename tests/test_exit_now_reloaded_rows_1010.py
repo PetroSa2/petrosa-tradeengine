@@ -191,6 +191,7 @@ def test_strategy_row_keeps_client_order_id_on_write() -> None:
     )
     assert kept == {
         "strategy_position_id": "s",
+        "position_id": "p",
         "client_order_id": CIO_ID,
     }
 

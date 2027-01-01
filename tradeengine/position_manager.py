@@ -352,6 +352,8 @@ class PositionManager:
     async def close(self) -> None:
         """Close position manager and sync final state"""
         try:
+            # The sync writes today only; an unconfirmed past day would be lost with the process.
+            await self._catch_up_held_days()
             await self._sync_positions_to_store()
             self._synced_fingerprints.clear()
             if self._store_health_task:

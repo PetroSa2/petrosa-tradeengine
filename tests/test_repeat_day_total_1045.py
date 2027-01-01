@@ -153,6 +153,7 @@ def engine(request: pytest.FixtureRequest, publish: AsyncMock) -> Iterator[_Engi
         get_daily_pnl=built.store.get,
         get_daily_pnl_record=built.store.get_record,
         update_daily_pnl=built.store.update,
+        disconnect=AsyncMock(),
     )
     with (
         patch.object(position_module, "position_client", client),
@@ -637,3 +638,58 @@ async def test_a_rowless_close_is_stored_once_the_store_takes_writes(
     assert await engine.pm.check_daily_loss_limits() is False
     assert engine.stored() == pytest.approx(STORED - 50.0)
     assert engine.store.days[engine.day]["daily_loss_base"] == BASE
+
+
+async def _book(engine: _Engine, value: str) -> None:
+    await engine.pm._apply_to_ledger(engine.day, Decimal(value))
+    await engine.pm._persist_merged(engine.day, Decimal("0"))
+
+
+@pytest.mark.asyncio
+async def test_an_older_write_does_not_count_as_alone_after_a_newer_one(
+    engine: _Engine,
+) -> None:
+    one, two = _SlowWrite(), _SlowWrite()
+    engine.store.slow = [one, two]
+    older = asyncio.create_task(_book(engine, "8"))
+    await asyncio.wait_for(one.started.wait(), 1)
+    newer = asyncio.create_task(_book(engine, "-2"))
+    await asyncio.wait_for(two.started.wait(), 1)
+    engine.store.failures = 1
+    await _book(engine, "2")  # the total is the one of the older write again; refused
+
+    one.land.set()
+    await _settle()
+    two.land.set()
+    await _settle()
+    one.answer.set()
+    await older
+    assert engine.stored() == 3.0
+    assert engine.day in engine.pm._unpersisted_days
+    two.answer.set()
+    await newer
+    await engine.check()
+    assert engine.stored() == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [1, 0], indirect=True, ids=["past-day", "today"])
+async def test_a_clean_stop_stores_a_refused_total(engine: _Engine) -> None:
+    engine.store.failures = 1
+    await engine.close()
+    await engine.pm.close()
+    assert engine.stored() == pytest.approx(3.9)
+    assert engine.store.days[engine.day]["daily_loss_base"] == BASE
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("short_limit")
+async def test_a_clean_stop_does_not_wait_for_a_hanging_repeat(engine: _Engine) -> None:
+    engine.store.failures = 1
+    await engine.close()
+    hanging = _SlowWrite()
+    engine.store.slow = [hanging]
+    await asyncio.wait_for(engine.pm.close(), 1)
+    hanging.land.set()
+    hanging.answer.set()
+    await _settle()

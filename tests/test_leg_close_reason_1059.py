@@ -471,42 +471,91 @@ async def test_an_entry_during_the_wait_closes_every_old_row_at_once(
     assert engine.spm.strategy_positions["new"]["status"] == "open"
 
 
+def _share(row: int, rows: int) -> float:
+    """What the exchange paid for one row of a close of ``rows`` rows, before fees."""
+    return PROFIT / ROWS - ((rows - 1) / 2 - row) * 0.5 * QUANTITY
+
+
+def _check_split(engine: _Engine, taken: dict[str, str]) -> None:
+    """Each row was written once; the rows not in ``taken`` by the pass, with their own share."""
+    rows = len(engine.pm.position_records)
+    written = sorted(r["strategy_position_id"] for r in engine.closed)
+    assert written == sorted(f"sp{n}" for n in range(rows))
+    for row in engine.closed:
+        spid = row["strategy_position_id"]
+        assert row["exit_quantity"] == pytest.approx(QUANTITY)
+        assert float(row["gross_realized_pnl"]) == pytest.approx(
+            _share(int(spid[2:]), rows), abs=1e-4
+        )
+        if spid in taken:
+            assert (row["status"], row["close_reason"]) == ("closed", taken[spid])
+        else:
+            assert row["status"] == "closed_externally"
+    events = engine.events()
+    assert len(events) == len({e["position_id"] for e in events})
+
+
 @pytest.mark.asyncio
-async def test_a_row_the_leg_closes_during_the_wait_is_not_closed_again(
+@pytest.mark.parametrize("engine", [1, 3, ROWS], indirect=True)
+@pytest.mark.parametrize("reason", ["take_profit", "stop_loss"])
+async def test_a_row_its_leg_closes_during_the_wait_is_written_once(
+    engine: _Engine, reason: str
+) -> None:
+    """Through the engine's own close, which leaves the closed row in memory."""
+    await engine.restart()
+    column = {"take_profit": "tp_order_id", "stop_loss": "sl_order_id"}[reason]
+    engine.spm.strategy_positions["sp0"][column] = LEGS[reason]
+
+    with _after_look(engine, lambda: engine.leg_fills(reason)):
+        await engine.reconcile_strategy_rows()
+    await engine.reconcile_strategy_rows()
+
+    _check_split(engine, {"sp0": reason})
+    assert _reasons(engine.closed) == {reason}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [3, ROWS], indirect=True)
+async def test_rows_closed_by_hand_or_by_a_second_leg_during_the_wait(
     engine: _Engine,
 ) -> None:
     await engine.restart()
+    taken = {"sp0": "manual", "sp1": "stop_loss"}
 
-    async def owner_closes() -> None:
-        engine.spm.strategy_positions.pop("sp0")
-        await engine.leg_fills("take_profit")
+    async def closes() -> None:
+        for spid, reason in taken.items():
+            await engine.spm.close_strategy_position(
+                spid, EXIT_PRICE, QUANTITY, reason, str(engine.order)
+            )
 
-    with _after_look(engine, owner_closes):
+    with _after_look(engine, closes):
         await engine.reconcile_strategy_rows()
-    assert len(engine.closed) == ROWS - 1
-    assert "sp0" not in {r["strategy_position_id"] for r in engine.closed}
-    assert _reasons(engine.closed) == {"take_profit"}
-    assert sum(float(r["exit_quantity"]) for r in engine.closed) == pytest.approx(0.494)
-    gross = sum(float(r["gross_realized_pnl"]) for r in engine.closed)
-    sp0 = PROFIT / ROWS - 19 * 0.5 * QUANTITY
-    assert gross == pytest.approx(PROFIT - sp0, abs=1e-4)
+
+    _check_split(engine, taken)
 
 
 @pytest.mark.asyncio
 async def test_a_row_reduced_during_the_wait_books_no_made_up_profit(
     engine: _Engine,
 ) -> None:
+    """A leg smaller than its row: the rest closes with an unknown profit, as on a later pass."""
     await engine.restart()
 
     async def reduce() -> None:
-        engine.spm.strategy_positions["sp0"].update(
-            status="partially_closed", exit_quantity=0.005
+        await engine.spm.close_strategy_position(
+            "sp0", EXIT_PRICE, 0.005, "stop_loss", str(engine.order)
         )
 
     with _after_look(engine, reduce):
         await engine.reconcile_strategy_rows()
-    assert len(engine.closed) == ROWS
-    assert {r["realized_pnl"] for r in engine.closed} == {None}
+
+    writes = [r for r in engine.closed if r["strategy_position_id"] == "sp0"]
+    assert [(r["status"], r["exit_quantity"]) for r in writes] == [
+        ("partially_closed", 0.005),
+        ("closed_externally", 0.005),
+    ]
+    assert len(engine.closed) == ROWS + 1
+    assert {r["realized_pnl"] for r in engine.closed if r is not writes[0]} == {None}
 
 
 @pytest.mark.asyncio

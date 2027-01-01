@@ -96,6 +96,8 @@ position_client = trading_store
 CLOSED_RECORD_RETENTION_S = 3600
 # Passes (one a minute) a late stop P&L is offered to the store before it is given up with an ERROR (#1032).
 LATE_CORRECTION_TRIES = 60
+# Seconds all late corrections of one pass may take together: the check for positions without a stop waits (#1043).
+LATE_CORRECTION_LIMIT_S = 10.0
 # A closed record is kept past the window until a reconcile pass has finished after its exit (a
 # delayed or failing reconciler must not lose it); this hard bound keeps memory bounded.
 CLOSED_RECORD_MAX_RETENTION_S = 24 * 3600
@@ -2078,22 +2080,30 @@ class PositionManager:
         return True
 
     async def send_late_corrections(self) -> None:
-        """Write booked late P&L to the store; a refused one is sent again on the next pass (#1032)."""
+        """Write booked late P&L to the store; a refused one is sent again on the next pass (#1032).
+
+        One limit holds for the whole step (#1043). A correction it cuts off may have reached the store;
+        sending the same values again is a no-op there.
+        """
+        deadline = asyncio.get_running_loop().time() + LATE_CORRECTION_LIMIT_S
         for position_id, entry in list(self._unsent_corrections.items()):
             correction, fields, tries = entry
+            limit = asyncio.timeout_at(deadline)
             try:
-                result: Any = await position_client.correct_closed_position(
-                    position_id, correction, fields
-                )
+                async with limit:
+                    result: Any = await position_client.correct_closed_position(
+                        position_id, correction, fields
+                    )
             except Exception as exc:
-                result = SimpleNamespace(ok=False, error=str(exc))
+                result = SimpleNamespace(ok=False, error=str(exc) or repr(exc))
+            del self._unsent_corrections[position_id]
             if getattr(result, "ok", True) is not False:
-                del self._unsent_corrections[position_id]
                 continue
             entry[2] = tries + 1
             give_up = entry[2] >= LATE_CORRECTION_TRIES
-            if give_up:
-                del self._unsent_corrections[position_id]
+            if not give_up:
+                # To the back, so one that hangs does not use up the limit of the others every pass.
+                self._unsent_corrections[position_id] = entry
             logger.log(
                 logging.ERROR if give_up else logging.WARNING,
                 "Late stop P&L of %s not stored (try %d of %d): %s",
@@ -2102,6 +2112,13 @@ class PositionManager:
                 LATE_CORRECTION_TRIES,
                 getattr(result, "error", result),
             )
+            if limit.expired():
+                logger.warning(
+                    "Late stop P&L: limit of %.0f s reached, %d correction(s) still wait",
+                    LATE_CORRECTION_LIMIT_S,
+                    len(self._unsent_corrections),
+                )
+                break
 
     @staticmethod
     def _close_actor_for_reason(close_reason: str) -> str:

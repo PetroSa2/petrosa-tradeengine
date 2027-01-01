@@ -682,6 +682,11 @@ async def test_daily_pnl_persist_failure_is_logged_and_counted(
 
     with (
         patch(
+            "tradeengine.position_manager.trading_store.get_daily_pnl_record",
+            new_callable=AsyncMock,
+            return_value=None,
+        ),
+        patch(
             "tradeengine.position_manager.trading_store.update_daily_pnl",
             new_callable=AsyncMock,
             return_value=failure,

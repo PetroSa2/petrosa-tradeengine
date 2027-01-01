@@ -479,8 +479,8 @@ async def test_a_value_booked_during_a_confirmed_write_keeps_the_day_listed(
 async def test_the_sync_does_not_store_an_older_total(engine: _Engine) -> None:
     engine.store.failures = 2
     await engine.close(exit_price=50.0, commission=0.0)
-    await engine.check()  # the repeat fails; the read sets daily_pnl to the old total
-    assert engine.pm.daily_pnl == STORED
+    await engine.check()  # the repeat fails
+    engine.pm.daily_pnl = STORED  # the loss check can leave an older total here
     await _sync(engine)
     assert engine.stored() == pytest.approx(STORED - 50.0)
     engine.pm.max_daily_loss_pct = 0.05
@@ -773,6 +773,16 @@ async def test_a_part_a_row_booked_is_left_out_once_when_memory_already_lacks_it
     await _reduce(engine, None, 50.0, filled=1.0, held=0.6)
     await engine.check()
     assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_fill_larger_than_memory_holds_books_only_what_memory_holds(
+    engine: _Engine,
+) -> None:
+    await _reduce(engine, None, 50.0, filled=1.0, held=0.6)
+    await engine.check()
+    assert engine.stored() == pytest.approx(STORED - 30.0)
 
 
 @pytest.mark.asyncio

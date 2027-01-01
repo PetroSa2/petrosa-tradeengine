@@ -94,6 +94,8 @@ position_client = trading_store
 # row a stop closed by itself to the group that stop flattened (#951). The reconcile apply runs
 # about 100 s after the stop; one hour leaves room for a missed pass.
 CLOSED_RECORD_RETENTION_S = 3600
+# Passes (one a minute) a late stop P&L is offered to the store before it is given up with an ERROR (#1032).
+LATE_CORRECTION_TRIES = 60
 # A closed record is kept past the window until a reconcile pass has finished after its exit (a
 # delayed or failing reconciler must not lose it); this hard bound keeps memory bounded.
 CLOSED_RECORD_MAX_RETENTION_S = 24 * 3600
@@ -209,6 +211,11 @@ class PositionManager:
         self._recorded_exit_order_ids: set[str] = set()
         self._recorded_exit_fill_keys: set[tuple[str, str]] = set()
         self._recorded_fill_keys: set[tuple[str, str]] = set()
+        # #1032: rows a stop closed with an unknown P&L -> (quantity of that close, P&L known before it).
+        # shortcut: memory only, so a restart leaves such a row unknown; store the quantity if that is ever seen.
+        self.unpriced_stops: dict[str, tuple[Decimal, Decimal]] = {}
+        # Late P&L booked here but not yet taken by the store: position_id -> [correction, fields, tries].
+        self._unsent_corrections: dict[str, list[Any]] = {}
         # Fills that open a position, per entry order: VWAP price, summed fee, trade ids (#737)
         self.entry_fills = EntryFillAggregator()
         self._fill_ledger: dict[str, Decimal] = {}
@@ -1810,6 +1817,14 @@ class PositionManager:
                 update_data["exit_commission_by_asset"] = parts
             if pnl_unknown and not close_reason:
                 update_data["close_reason"] = "pnl_unavailable"
+            if (
+                pnl_unknown
+                and status == "closed"
+                and close_reason in ("stop_loss", "take_profit")
+                # An earlier part with an unknown P&L stays unknown, so the row's total does too.
+                and not record.get("pnl_unknown")
+            ):
+                self.unpriced_stops[position_id] = (close_qty, previous_pnl)
 
             record.update(update_data)
             self.position_records[position_id] = record
@@ -1978,6 +1993,116 @@ class PositionManager:
         except Exception as e:
             logger.error("Error booking exit fee share for %s: %s", position_id, e)
             return None
+
+    async def record_late_stop_pnl(
+        self,
+        position_id: str,
+        exit_price: Decimal,
+        exit_quantity: Decimal,
+        realized_pnl: Decimal,
+        exit_order_id: str,
+        commission: float | None,
+    ) -> bool:
+        """Book the P&L of a stop whose fill was unreadable at the close, once (#1032).
+
+        Row and day total change here; the store is written by ``send_late_corrections``. ``commission`` is
+        the USDT fee, None when unknown; a fee booked at the close is kept. False when nothing was booked.
+        No event is sent: data-manager would count or drop a second close, and CIO forgets the strategy's
+        current position on every one.
+        """
+        record = self.position_records.get(position_id)
+        closed = self.unpriced_stops.get(position_id)
+        if not record or closed is None or not record.get("pnl_unknown"):
+            return False
+        quantity, known_before = closed
+        if abs(exit_quantity - quantity) > Decimal("1e-8"):
+            return False
+        del self.unpriced_stops[position_id]  # before any await: once only
+        pnl = known_before + realized_pnl
+        late_fee = Decimal("0")
+        if commission is not None and record.get("fee_status") != "known":
+            late_fee = _decimal(commission)
+            record["final_commission"] = float(
+                _decimal(record.get("final_commission")) + late_fee
+            )
+            record["fee_status"] = "known"
+            record["fee_asset"] = "USDT"
+        entry_value = _decimal(
+            record.get("entry_price", record.get("avg_price"))
+        ) * _decimal(record.get("entry_quantity") or quantity)
+        fields = {
+            "exit_order_id": exit_order_id,
+            "pnl_pct": float(pnl / entry_value * 100) if entry_value > 0 else 0.0,
+            "pnl_after_fees": float(
+                pnl
+                - fee_cost_usdt(
+                    record.get("commission_total", 0.0),
+                    record.get("fee_asset") or record.get("commission_asset"),
+                    "record",
+                )
+                - fee_cost_usdt(
+                    record["final_commission"], record.get("fee_asset"), "exit"
+                )
+            ),
+        }
+        correction = {
+            "exit_price": float(exit_price),
+            "pnl": float(pnl),
+            "final_commission": record["final_commission"],
+            "fee_status": record["fee_status"],
+            "fee_asset": record.get("fee_asset"),
+            "correction_source": f"te1032-stop-fill:{exit_order_id}",
+            "evidence": {
+                "exit_order_id": exit_order_id,
+                "exit_algo_id": str(record.get("exit_order_id")),
+            },
+        }
+        record.update(
+            fields, exit_price=float(exit_price), pnl=float(pnl), pnl_unknown=False
+        )
+        self._unsent_corrections[position_id] = [correction, fields, 0]
+        # The day the row closed, as a good read books it, even when the fill was just before midnight.
+        exit_time = record["exit_time"]
+        if exit_time.tzinfo is None:
+            exit_time = exit_time.replace(tzinfo=UTC)
+        day = exit_time.astimezone(UTC).date().isoformat()
+        await self._roll_daily_pnl_if_new_day()
+        if await self._apply_to_ledger(day, realized_pnl - late_fee):
+            await self._write_daily_pnl(day, float(self._fill_ledger[day]))
+        logger.info(
+            "Late stop P&L booked for %s: order=%s pnl=%s day=%s",
+            position_id,
+            exit_order_id,
+            pnl,
+            day,
+        )
+        return True
+
+    async def send_late_corrections(self) -> None:
+        """Write booked late P&L to the store; a refused one is sent again on the next pass (#1032)."""
+        for position_id, entry in list(self._unsent_corrections.items()):
+            correction, fields, tries = entry
+            try:
+                result: Any = await position_client.correct_closed_position(
+                    position_id, correction, fields
+                )
+            except Exception as exc:
+                result = SimpleNamespace(ok=False, error=str(exc))
+            if getattr(result, "ok", True) is not False:
+                del self._unsent_corrections[position_id]
+                continue
+            entry[2] = tries + 1
+            give_up = entry[2] >= LATE_CORRECTION_TRIES
+            if give_up:
+                del self._unsent_corrections[position_id]
+            logger.log(
+                logging.ERROR if give_up else logging.WARNING,
+                "Late stop P&L of %s not stored (try %d of %d): %s",
+                position_id,
+                entry[2],
+                LATE_CORRECTION_TRIES,
+                getattr(result, "error", result),
+            )
 
     @staticmethod
     def _close_actor_for_reason(close_reason: str) -> str:

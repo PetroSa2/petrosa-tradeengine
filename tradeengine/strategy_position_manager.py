@@ -626,17 +626,19 @@ class StrategyPositionManager:
             client_order_id = position.get("client_order_id") or position.get(
                 "position_id"
             )
+            # #1032: an unread stop is known by its conditional id only; the positions row's event carries the same one.
+            event_order_id = exit_order_id or exit_algo_id
             await execution_event_publisher.publish(
                 event_type="position_closed",
                 strategy_id=str(position.get("strategy_id") or "unknown"),
-                order_id=str(exit_order_id or ""),
+                order_id=str(event_order_id or ""),
                 reason=close_reason,
                 decision_id=position.get("decision_id"),
                 timestamp=position["exit_time"],
                 client_order_id=client_order_id,
                 idempotency_key=(
-                    f"position_closed:{exit_order_id}:{client_order_id}"
-                    if exit_order_id and client_order_id
+                    f"position_closed:{event_order_id}:{client_order_id}"
+                    if event_order_id and client_order_id
                     else None
                 ),
                 extra={

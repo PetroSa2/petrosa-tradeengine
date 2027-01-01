@@ -42,6 +42,29 @@ PNL_SOURCE_MISSING = "missing"
 _CLOSING_SIDE = {"LONG": "SELL", "SHORT": "BUY"}
 
 
+# #1059: (symbol, exit order id) -> why the protective leg that filled as this order closed its rows.
+# shortcut: in memory, the last 512 legs; a restart between the fill and the booking keeps the general reason.
+_leg_exit_reasons: dict[tuple[str, str], str] = {}
+
+
+def note_leg_exit(symbol: str, exit_order_id: Any, reason: str) -> None:
+    """Remember that a protective leg (``stop_loss`` or ``take_profit``) filled as this order."""
+    if not exit_order_id or reason not in ("stop_loss", "take_profit"):
+        return
+    _leg_exit_reasons[(symbol, str(exit_order_id))] = reason
+    while len(_leg_exit_reasons) > 512:
+        del _leg_exit_reasons[next(iter(_leg_exit_reasons))]
+
+
+def leg_exit_reason(symbol: str, closure: dict[str, Any]) -> str | None:
+    """The leg's reason when every closing order of ``closure`` is a leg with that reason, else None."""
+    order_ids = closure.get("exit_order_ids") or [
+        fill.get("order_id") for fill in closure.get("candidate_fills") or []
+    ]
+    reasons = {_leg_exit_reasons.get((symbol, str(oid))) for oid in order_ids}
+    return reasons.pop() if len(reasons) == 1 else None
+
+
 def _dec(value: Any) -> Decimal | None:
     if value is None or value == "":
         return None

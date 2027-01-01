@@ -49,6 +49,7 @@ from shared.constants import UTC
 from tradeengine.external_close_fills import (
     FillsFetcher,
     fetch_closure,
+    leg_exit_reason,
     position_open_ms,
 )
 from tradeengine.metrics import (
@@ -140,6 +141,7 @@ class StrategyPositionReconciler:
         min_age_seconds: int = _DEFAULT_MIN_AGE_SECONDS,
         fills_fetcher: FillsFetcher | None = None,
         persisted_loader: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        leg_fill_pending: Callable[[str], bool] | None = None,
     ) -> None:
         self._manager = strategy_pos_manager
         self._store = store
@@ -147,6 +149,9 @@ class StrategyPositionReconciler:
         # #837: reads the persisted open rows once, on the first pass with a ready store.
         self._persisted_loader = persisted_loader
         self._hydrated = persisted_loader is None
+        # #1059: whether the side ("SYMBOL_LONG") still has a pair whose filled leg was not read yet.
+        self._leg_fill_pending = leg_fill_pending
+        self._waited_sides: set[str] = set()
         self._interval = max(1, int(interval_seconds))
         self._min_age = max(0, int(min_age_seconds))
         self._task: asyncio.Task | None = None  # type: ignore[type-arg]
@@ -279,6 +284,7 @@ class StrategyPositionReconciler:
             evicted = 0
             skipped_young = 0
             evictable: list[dict[str, Any]] = []
+            waited, self._waited_sides = self._waited_sides, set()
 
             for pos in open_positions:
                 if _has_matching_exchange_position(pos, exchange_positions):
@@ -289,6 +295,16 @@ class StrategyPositionReconciler:
                     skipped_young += 1
                     continue
                 if not pos.get("strategy_position_id"):
+                    continue
+                side_key = f"{pos.get('symbol')}_{str(pos.get('side', '')).upper()}"
+                if (
+                    self._leg_fill_pending is not None
+                    and side_key not in waited
+                    and self._leg_fill_pending(side_key)
+                ):
+                    # #1059: a leg may have closed the side seconds ago; its monitor names the reason.
+                    # The whole side waits, once, so the fills are still split over all its rows.
+                    self._waited_sides.add(side_key)
                     continue
                 evictable.append(pos)
 
@@ -308,16 +324,20 @@ class StrategyPositionReconciler:
                     # pass split the fills pro rata; a sibling still open keeps it refused.
                     closing_group=evictable,
                 )
+                reason = (
+                    leg_exit_reason(str(pos.get("symbol")), closure)
+                    or "no_exchange_position"
+                )
                 ok = await self._manager.evict_ghost_position(
                     strategy_position_id=spid,
-                    reason="no_exchange_position",
+                    reason=reason,
                     closure=closure,
                 )
                 if ok:
                     strategy_position_ghost_evicted_total.labels(
                         symbol=str(pos.get("symbol", "unknown")),
                         side=str(pos.get("side", "unknown")),
-                        reason="no_exchange_position",
+                        reason=reason,
                     ).inc()
                     evicted += 1
 

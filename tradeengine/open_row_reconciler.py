@@ -37,6 +37,7 @@ from tradeengine.external_close_fills import (
     attribute_closing_fills,
     closing_fill_candidates,
     fetch_closure,
+    leg_exit_reason,
     position_open_ms,
 )
 from tradeengine.metrics import strategy_position_external_close_total
@@ -515,6 +516,7 @@ class OpenRowReconciler:
             fee_asset: str | None = None
             pnl_unknown = True
             realized_pnl: Decimal | None = None
+            leg_reason: str | None = None
             closure = closures.get(action.position_id)
             if closure is not None:
                 if closure.get("pnl_source") != PNL_SOURCE_EXCHANGE_FILLS:
@@ -537,6 +539,7 @@ class OpenRowReconciler:
                 ).inc()
                 valid = _valid_exchange_closure(closure)
                 if valid is not None:
+                    leg_reason = leg_exit_reason(plan.symbol, closure)
                     exit_price = float(valid[0])
                     realized_pnl = valid[1]
                     order_ids = closure.get("exit_order_ids") or []
@@ -564,7 +567,7 @@ class OpenRowReconciler:
                     # realizedPnl is booked, never a price recomputation.
                     pnl_unknown = False
             try:
-                if actor == "reconciler":
+                if actor == "reconciler" and leg_reason is None:
                     unattributed_exchange_close_total.labels(
                         symbol=plan.symbol, side=plan.side
                     ).inc()
@@ -585,12 +588,12 @@ class OpenRowReconciler:
                     exit_qty=action.quantity,
                     exit_order_id=exit_order_id,
                     exit_time=(closure or {}).get("exit_time") or datetime.now(UTC),
-                    close_reason=CLOSE_REASON,
+                    close_reason=leg_reason or CLOSE_REASON,
                     commission=commission,
                     pnl_unknown=pnl_unknown,
                     trade_id=trade_id,
                     fee_asset=fee_asset,
-                    close_actor=actor,
+                    close_actor="protective_leg" if leg_reason else actor,
                     realized_pnl=realized_pnl,
                     closure_reason=(closure or {}).get("reason"),
                     candidate_fills=(closure or {}).get("candidate_fills"),
@@ -602,7 +605,7 @@ class OpenRowReconciler:
                         action.position_id,
                     )
                     continue
-                if actor == "reconciler":
+                if actor == "reconciler" and leg_reason is None:
                     publish = getattr(
                         self._pm, "publish_unattributed_exchange_close", None
                     )

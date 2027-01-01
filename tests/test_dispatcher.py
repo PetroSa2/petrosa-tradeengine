@@ -108,7 +108,11 @@ async def test_initialize_reconciles_with_client_initialized_after_construction(
     assert reconciliation["changed"] == 1
 
     # #1028: the restart load gets the positions rows, to fill position_id from them
-    loader = reconciler_class.call_args.kwargs["persisted_loader"]
+    wiring = reconciler_class.call_args.kwargs
+    assert (
+        wiring["leg_fill_pending"] == dispatcher.oco_manager.leg_fill_pending
+    )  # #1059
+    loader = wiring["persisted_loader"]
     with patch(
         "tradeengine.dispatcher._load_persisted_open_strategy_rows", AsyncMock()
     ) as load:

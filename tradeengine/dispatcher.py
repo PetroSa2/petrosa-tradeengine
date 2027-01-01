@@ -40,6 +40,7 @@ from tradeengine.commission_rates import commission_rates
 from tradeengine.entry_fills import EntryFillAggregator
 from tradeengine.exchange_truth_store import ExchangeTruthStore, UserDataStreamConsumer
 from tradeengine.execution_observability import TradeExecutionObservability
+from tradeengine.external_close_fills import note_leg_exit
 from tradeengine.hedge_netting import (
     decide as decide_hedge_netting,
     offset_notional,
@@ -618,6 +619,13 @@ class OCOManager:
             return True
         lowered = text.lower()
         return "unknown order sent" in lowered or "order does not exist" in lowered
+
+    def leg_fill_pending(self, exchange_position_key: str) -> bool:
+        """Whether a leg of this side ("SYMBOL_LONG") may have filled without its exit order read yet (#1059)."""
+        return any(
+            pair.get("status") == "active" or pair.get("exit_unread")
+            for pair in self.active_oco_pairs.get(exchange_position_key) or []
+        )
 
     def _notify_leg_manager(
         self,
@@ -2334,6 +2342,8 @@ class OCOManager:
 
             # If an order filled, cancel the other order and close the strategy position
             if filled_order_id:
+                # #1059: the cancel below completes the pair before its exit order is read.
+                oco_info["exit_unread"] = True
                 try:
                     # Cancel the other order (OCO behavior)
                     # Note: position_id is legacy parameter (not used by _close_position_on_oco_completion)
@@ -2384,6 +2394,7 @@ class OCOManager:
                 except Exception as e:
                     self.logger.error(f"❌ Failed to process OCO completion: {e}")
                 finally:
+                    oco_info.pop("exit_unread", None)
                     # #651: post-fill inversion guard + side sync. Runs even
                     # when the close bookkeeping above failed.
                     self._notify_leg_manager(
@@ -2861,6 +2872,24 @@ class OCOManager:
                     f"position_id={owning_oco.get('position_id')}) — skipping "
                     f"strategy close/P&L; protective-leg cleanup continues"
                 )
+                # #1059: the reconcilers book the rows; they get the leg's reason by its exit order.
+                leg_details: dict[str, Any] = {}
+                try:
+                    leg_details = await asyncio.to_thread(
+                        self._fetch_oco_exit_details,
+                        symbol,
+                        filled_order_id,
+                        owning_oco,
+                    )
+                except Exception as e:
+                    self.logger.warning(
+                        "⚠️ Exit order of leg %s not readable: %s", filled_order_id, e
+                    )
+                note_leg_exit(
+                    symbol,
+                    self._oco_exit_ids(filled_order_id, owning_oco, leg_details)[0],
+                    close_reason,
+                )
             else:
                 self.logger.info(
                     f"  🎯 Owning Strategy Position: {strategy_position_id}"
@@ -2936,6 +2965,8 @@ class OCOManager:
                     exit_order_id, exit_algo_id = self._oco_exit_ids(
                         filled_order_id, owning_oco, order_details
                     )
+                    # #1059: the other rows this leg closed are booked by the reconcilers.
+                    note_leg_exit(symbol, exit_order_id, close_reason)
                     # #975: a fetched order carries no fee; the stream has it, by exact order id.
                     exit_fee = order_details.get("commission")
                     exit_fee_asset = order_details.get("commission_asset")
@@ -3595,6 +3626,7 @@ class Dispatcher:
                     persisted_loader=lambda: _load_persisted_open_strategy_rows(
                         self.position_manager.position_records
                     ),
+                    leg_fill_pending=self.oco_manager.leg_fill_pending,
                 )
                 try:
                     await self.strategy_position_reconciler.start()

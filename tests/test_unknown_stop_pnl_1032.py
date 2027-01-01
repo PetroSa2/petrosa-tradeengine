@@ -33,7 +33,7 @@ def _ms(when: datetime) -> int:
 
 
 def _fill(
-    order: int = 801,
+    order: int | str = 801,
     qty: float = 1.0,
     price: float = 107.0,
     ago: float = 0.5,
@@ -69,6 +69,7 @@ class _Engine:
         self.sent: list[dict[str, Any]] = []
         self.fills: list[dict[str, Any]] | None = None
         self.reads = 0
+        self.fetched_from = 0
         self.clock_ahead = 61.0
         self.held = 0.0  # the exchange quantity of the side
         self.days: dict[str, float] = {}
@@ -127,8 +128,9 @@ class _Engine:
     async def publish(self, _subject: str, data: bytes) -> None:
         self.sent.append(json.loads(data))
 
-    async def fetch(self, _symbol: str, _start: int) -> list[dict[str, Any]]:
+    async def fetch(self, _symbol: str, start: int) -> list[dict[str, Any]]:
         self.reads += 1
+        self.fetched_from = start
         if self.fills is None:
             raise RuntimeError("exchange read failed")
         return list(self.fills)
@@ -267,6 +269,13 @@ async def test_two_rows_closed_by_one_stop_both_get_their_profit(
         pytest.param([{"positionSide": "SHORT"}], id="other_side"),
         pytest.param([{"ago": 90.0}], id="too_early"),
         pytest.param([{}, {"order": 802, "ago": 300.0}], id="older_free_order"),
+        pytest.param(
+            [{"ago": -0.3}, {"order": 802, "price": 104.0, "ago": 5.0}],
+            id="the_real_stop_just_after_the_exit_time_and_a_rival",
+        ),
+        pytest.param(
+            [{"ago": -0.3}], id="the_real_stop_alone_just_after_the_exit_time"
+        ),
     ],
 )
 async def test_an_unproven_fill_leaves_the_row_unknown_and_names_it_once(
@@ -353,6 +362,77 @@ async def test_a_row_closed_earlier_still_shifts_the_exchange_average(
     ]
     await engine.reconcile(2)
     assert row["pnl"] == 7.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [2], indirect=True)
+async def test_a_neighbour_that_left_memory_does_not_change_the_profit(
+    engine: _Engine,
+) -> None:
+    """The exchange's 6.6 uses the average entry (100.4) of both rows, but only this row is still known."""
+    engine.pm.position_records["P2"]["entry_price"] = 100.8
+    del engine.pm.position_records["P1"]
+    row = await engine.stop(2)
+    engine.fills = [_fill(801, realizedPnl="6.6")]
+    await engine.reconcile(2)
+    assert row["pnl"] == pytest.approx(6.2)
+    assert engine.today() == pytest.approx(6.1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row_changes,entry_changes,expected",
+    [
+        pytest.param({}, {}, 7.0, id="whole"),
+        pytest.param({"entry_quantity": None}, {}, 7.0, id="opened_since_the_start"),
+        pytest.param({}, {"qty": "0.5"}, 6.7, id="incomplete"),
+        pytest.param({}, {"price": None}, 6.7, id="unreadable"),
+        pytest.param({}, {"side": "SELL"}, 6.7, id="not_an_entry"),
+        pytest.param({}, {"orderId": "999"}, 6.7, id="another_order"),
+        pytest.param({"entry_order_id": None}, {"orderId": None}, 6.7, id="no_ids"),
+    ],
+)
+async def test_the_entry_orders_own_fills_beat_an_inexact_recorded_price(
+    engine: _Engine,
+    row_changes: dict[str, Any],
+    entry_changes: dict[str, Any],
+    expected: float,
+) -> None:
+    filled = _ms(OPENED + timedelta(minutes=1)) - 800  # before the engine's entry time
+    engine.pm.position_records["P1"].update({"entry_price": 100.3, **row_changes})
+    row = await engine.stop()
+    engine.fills = [_entry_fill(1) | {"time": filled, **entry_changes}, _fill(801)]
+    await engine.reconcile(2)
+    assert row["pnl"] == pytest.approx(expected)
+    assert engine.fetched_from <= filled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["700", ALGO_ID])
+async def test_an_exit_before_the_entry_is_no_exit_of_this_row(
+    engine: _Engine, order: str
+) -> None:
+    """The trades are read from a minute before the entry, for the entry price only."""
+    opened = _ms(OPENED + timedelta(minutes=1))
+    row = engine.pm.position_records["P1"]
+    await engine.pm.record_position_close(
+        position_id="P1",
+        exit_price=None,
+        exit_qty=1.0,
+        exit_order_id=ALGO_ID,
+        exit_time=OPENED + timedelta(minutes=1, seconds=20),
+        close_reason="stop_loss",
+        pnl_unknown=True,
+    )
+    earlier = {"price": 90.0, "commission": "5", "time": opened - 30_000}
+    engine.fills = [
+        _fill(order, **earlier),
+        _entry_fill(1) | {"time": opened - 800},
+        _fill(801, time=opened + 19_000),
+    ]
+    await engine.reconcile(2)
+    assert (row["pnl"], row["exit_order_id"]) == (7.0, "801")
+    assert (row["exit_price"], row["final_commission"]) == (107.0, 0.1)
 
 
 @pytest.mark.asyncio
@@ -527,6 +607,22 @@ async def test_a_refused_store_write_is_sent_again_without_a_second_booking(
     await engine.reconcile(5)
     assert write.await_count == 3
     assert len({json.dumps(c.args, sort_keys=True) for c in write.await_args_list}) == 1
+    assert engine.today() == pytest.approx(6.9)
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_always_refuses_is_given_up_with_one_error(
+    engine: _Engine, caplog: pytest.LogCaptureFixture
+) -> None:
+    await engine.stop()
+    engine.fills = [_fill(801)]
+    write = engine.store.correct_closed_position
+    write.return_value = SimpleNamespace(ok=False, error="refused")
+    with caplog.at_level(logging.WARNING):
+        await engine.reconcile(65)
+    assert write.await_count == 60
+    lines = [r for r in caplog.records if "not stored" in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.WARNING] * 59 + [logging.ERROR]
     assert engine.today() == pytest.approx(6.9)
 
 

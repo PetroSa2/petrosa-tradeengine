@@ -2007,8 +2007,7 @@ class PositionManager:
 
         Row and day total change here; the store is written by ``send_late_corrections``. ``commission`` is
         the USDT fee, None when unknown; a fee booked at the close is kept. False when nothing was booked.
-        No event is sent: data-manager would count or drop a second close, and CIO forgets the strategy's
-        current position on every one.
+        No event is sent: data-manager keeps the first event of a close, so a second one is dropped or counted twice.
         """
         record = self.position_records.get(position_id)
         closed = self.unpriced_stops.get(position_id)

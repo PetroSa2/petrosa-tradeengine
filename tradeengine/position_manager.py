@@ -1435,6 +1435,22 @@ class PositionManager:
             self.daily_pnl = float(self._fill_ledger[day])
         return pending
 
+    async def _persist_day_total(self, day: str) -> None:
+        """Persist a seeded day's total, keeping it marked until confirmed."""
+        self._unpersisted_days.add(day)
+        snapshot = self._fill_ledger[day]
+        try:
+            result = await self._write_daily_pnl(day, float(snapshot))
+        except Exception as exc:
+            logger.error("Failed to persist daily ledger for %s: %s", day, exc)
+            return
+        if getattr(result, "ok", True) is False:
+            logger.error("Daily ledger write for %s not confirmed; will retry", day)
+            return
+        # A fill booked during the write is not in the stored value: stay marked.
+        if self._fill_ledger[day] == snapshot:
+            self._unpersisted_days.discard(day)
+
     async def _persist_merged(self, day: str, pending: Decimal) -> None:
         """Persist the day's total after held fills were merged into it.
 
@@ -1445,18 +1461,7 @@ class PositionManager:
             self._unpersisted_days.add(day)
         if day not in self._unpersisted_days:
             return
-        snapshot = self._fill_ledger[day]
-        try:
-            result = await self._write_daily_pnl(day, float(snapshot))
-        except Exception as exc:
-            logger.error("Failed to persist merged ledger for %s: %s", day, exc)
-            return
-        if getattr(result, "ok", True) is False:
-            logger.error("Merged ledger write for %s not confirmed; will retry", day)
-            return
-        # A fill booked during the write is not in the stored value: stay marked.
-        if self._fill_ledger[day] == snapshot:
-            self._unpersisted_days.discard(day)
+        await self._persist_day_total(day)
 
     async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
         """Add a fill to the day's ledger, seeding it from the store first.
@@ -1880,9 +1885,7 @@ class PositionManager:
             )
             seeded = await self._apply_to_ledger(booking_day, fill_value)
             if seeded:
-                await self._write_daily_pnl(
-                    booking_day, float(self._fill_ledger[booking_day])
-                )
+                await self._persist_day_total(booking_day)
                 if booking_day == self._daily_pnl_date.isoformat():
                     total_daily_pnl_usd.labels(
                         exchange=record.get("exchange", "binance")
@@ -1986,9 +1989,7 @@ class PositionManager:
                 booking_day, -fee_cost_usdt(fee, fee_asset, f"day={booking_day}")
             )
             if seeded:
-                await self._write_daily_pnl(
-                    booking_day, float(self._fill_ledger[booking_day])
-                )
+                await self._persist_day_total(booking_day)
             return update_data
         except Exception as e:
             logger.error("Error booking exit fee share for %s: %s", position_id, e)
@@ -2067,7 +2068,7 @@ class PositionManager:
         day = exit_time.astimezone(UTC).date().isoformat()
         await self._roll_daily_pnl_if_new_day()
         if await self._apply_to_ledger(day, realized_pnl - late_fee):
-            await self._write_daily_pnl(day, float(self._fill_ledger[day]))
+            await self._persist_day_total(day)
         logger.info(
             "Late stop P&L booked for %s: order=%s pnl=%s day=%s",
             position_id,

@@ -314,6 +314,8 @@ async def test_update_position_long_partial_close(
     position_manager, sample_long_order, sample_fill_result
 ):
     """Test partially closing a LONG position"""
+    # Today's total is loaded; until then a close is held, not added (#1045).
+    position_manager._fill_ledger[datetime.now(UTC).date().isoformat()] = Decimal("0")
     # Open position
     await position_manager.update_position(sample_long_order, sample_fill_result)
 
@@ -391,6 +393,8 @@ async def test_update_position_short_profit_calculation(
     position_manager, sample_short_order, sample_fill_result
 ):
     """Test PnL calculation for SHORT position (profit when price goes down)"""
+    # Today's total is loaded; until then a close is held, not added (#1045).
+    position_manager._fill_ledger[datetime.now(UTC).date().isoformat()] = Decimal("0")
     # Open SHORT position at 50000
     short_result = sample_fill_result.copy()
     short_result["amount"] = 0.002

@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -504,3 +504,136 @@ async def test_a_late_opening_zero_does_not_replace_a_newer_total(
     await rolling
     await engine.check()
     assert engine.stored() == pytest.approx(-0.1)
+
+
+async def _reduce(engine: _Engine, position_id: str | None, price: float) -> None:
+    engine.pm.positions[("BTCUSDT", "LONG")] = {
+        "symbol": "BTCUSDT",
+        "position_side": "LONG",
+        "quantity": 1.0,
+        "avg_price": 100.0,
+    }
+    order = SimpleNamespace(
+        symbol="BTCUSDT",
+        position_side="LONG",
+        side="sell",
+        amount=1.0,
+        target_price=None,
+        position_id=position_id,
+        exchange="binance",
+        reduce_only=True,
+    )
+    await engine.pm.update_position(
+        cast(Any, order),
+        {"fill_price": price, "amount": 1.0, "order_id": "801", "commission": 0.0},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("seeded", [True, False], ids=["seeded", "unseeded"])
+@pytest.mark.parametrize("then", [_sync, _Engine.check], ids=["sync", "check"])
+async def test_a_close_without_a_position_row_reaches_the_stored_total(
+    engine: _Engine, seeded: bool, then: Step
+) -> None:
+    engine.pm.max_daily_loss_pct = 0.05
+    if seeded:
+        await engine.check()
+    await _reduce(engine, None, 50.0)
+    await then(engine)
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+    assert await engine.pm.check_daily_loss_limits() is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("position_id", ["P1", None], ids=["same-row", "no-row"])
+async def test_a_close_the_fill_stream_recorded_first_is_booked_once(
+    engine: _Engine, position_id: str | None
+) -> None:
+    await engine.close(exit_price=50.0, commission=0.0)
+    await _reduce(engine, position_id, 50.0)
+    await engine.check()
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("parts", [1, 2])
+async def test_a_row_that_records_the_same_fill_later_books_it_once(
+    engine: _Engine, parts: int
+) -> None:
+    await _reduce(engine, None, 50.0)
+    await engine.check()
+    for part in range(parts):
+        await engine.close(
+            exit_price=50.0, exit_qty=1.0 / parts, commission=0.0, trade_id=str(part)
+        )
+        assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_row_that_records_the_fill_while_the_day_is_read_books_it_once(
+    engine: _Engine,
+) -> None:
+    reading, read = asyncio.Event(), asyncio.Event()
+
+    async def slow_read(day: str) -> float:
+        reading.set()
+        await read.wait()
+        return STORED
+
+    with patch.object(position_module.position_client, "get_daily_pnl", slow_read):
+        reducing = asyncio.create_task(_reduce(engine, None, 50.0))
+        await asyncio.wait_for(reading.wait(), 1)
+        closing = asyncio.create_task(engine.close(exit_price=50.0, commission=0.0))
+        await _settle()
+        read.set()
+        await asyncio.gather(reducing, closing)
+    await engine.check()
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_the_same_reduce_result_twice_is_booked_once(engine: _Engine) -> None:
+    await _reduce(engine, None, 50.0)
+    await _reduce(engine, None, 50.0)
+    await engine.check()
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_rowless_close_waits_for_a_day_that_cannot_be_read(
+    engine: _Engine,
+) -> None:
+    engine.pm.max_daily_loss_pct = 0.05
+    with patch.object(
+        position_module.position_client,
+        "get_daily_pnl",
+        AsyncMock(side_effect=RuntimeError("store down")),
+    ):
+        await _reduce(engine, None, 50.0)
+    assert engine.stored() == STORED
+    assert await engine.pm.check_daily_loss_limits() is False
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("failure", ["refused", "raises"])
+async def test_a_rowless_close_is_stored_once_the_store_takes_writes(
+    engine: _Engine, failure: str
+) -> None:
+    engine.pm.max_daily_loss_pct = 0.05
+    await engine.check()
+    engine.store.failure, engine.store.failures = failure, 3
+    await _reduce(engine, None, 50.0)
+    await _sync(engine)
+    await engine.check(2)
+    assert engine.stored() == STORED
+    assert await engine.pm.check_daily_loss_limits() is False
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+    assert engine.store.days[engine.day]["daily_loss_base"] == BASE

@@ -230,6 +230,8 @@ class PositionManager:
         # Open writes per day; the value is False once another write of that day overlapped (#1045).
         self._open_day_writes: dict[str, dict[object, bool]] = {}
         self._catch_up_task: asyncio.Task[None] | None = None
+        # Closes booked without a position row: exit order id -> (day, P&L, quantity).
+        self._rowless_closes: dict[str, tuple[str, Decimal, Decimal]] = {}
         self._store_reachable = False
         self._store_health_task: asyncio.Task[None] | None = None
         self._entry_persist_failures_consecutive = 0
@@ -994,7 +996,11 @@ class PositionManager:
                         )
                     if not durable_close_recorded:
                         await self._roll_daily_pnl_if_new_day()
-                        self.daily_pnl += realized_pnl
+                        await self._book_rowless_close(
+                            str(result.get("order_id") or ""),
+                            _decimal(realized_pnl),
+                            _decimal(min(fill_quantity, position["quantity"])),
+                        )
 
                     # Update position
                     position["quantity"] -= fill_quantity
@@ -1509,6 +1515,43 @@ class PositionManager:
             self.daily_pnl = float(self._fill_ledger[day])
         return True
 
+    async def _book_rowless_close(
+        self, exit_order_id: str, pnl: Decimal, quantity: Decimal
+    ) -> None:
+        """Book a reduce fill that has no known position row, once per exit order.
+
+        Nothing is written here: a slow write would make the caller repeat the
+        update. The day is on the unconfirmed list; the next sync or loss check
+        stores it.
+        """
+        if exit_order_id in self._rowless_closes:
+            return
+        day = datetime.now(UTC).date().isoformat()
+        await self._apply_to_ledger(day, pnl)
+        # Asked only now: a row can take the same fill while the day total is being read.
+        if exit_order_id in self._recorded_exit_order_ids:
+            await self._apply_to_ledger(day, -pnl)
+        elif exit_order_id:
+            self._rowless_closes[exit_order_id] = (day, pnl, quantity)
+
+    async def _replace_rowless_close(
+        self, exit_order_id: str, quantity: Decimal
+    ) -> None:
+        """Take back the part of a rowless booking that a position row now books itself."""
+        booked = self._rowless_closes.pop(exit_order_id, None)
+        if booked is None:
+            return
+        day, pnl, open_quantity = booked
+        if quantity < open_quantity:
+            part = pnl * quantity / open_quantity
+            self._rowless_closes[exit_order_id] = (
+                day,
+                pnl - part,
+                open_quantity - quantity,
+            )
+            pnl = part
+        await self._apply_to_ledger(day, -pnl)
+
     async def update_position_risk_orders(
         self,
         position_id: str,
@@ -1901,6 +1944,8 @@ class PositionManager:
                 if fee_known
                 else Decimal("0")
             )
+            if gross_pnl is not None:
+                await self._replace_rowless_close(str(exit_order_id or ""), close_qty)
             seeded = await self._apply_to_ledger(booking_day, fill_value)
             if seeded:
                 await self._persist_merged(booking_day, Decimal("0"))

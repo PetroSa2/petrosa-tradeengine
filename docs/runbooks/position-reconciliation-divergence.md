@@ -24,6 +24,13 @@ any positions. Two dedicated write-mode remediators act on its output:
 and `GhostPositionRemediator` (#592, local-journal-only void for `ghost`) — see
 "Remediation by category" below.
 
+The bookings of rows the exchange already closed (`OpenRowReconciler`, which writes to
+data-manager) run in their own task, started by the pass. The check for positions without a
+stop does not wait for them (#1048). Just before it places an order it reads the open orders
+and then the positions of those symbols again. While the bookings of an earlier pass still run,
+a pass starts none and logs `the bookings of an earlier pass still run`. If that line repeats
+for minutes, data-manager is slow or down.
+
 ### Verdict states (#592)
 
 `evaluator.execution.verdict` (`tradeengine_position_reconciliation_verdict_state`) is now

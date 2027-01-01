@@ -507,9 +507,9 @@ class PositionManager:
                 previous_write_ok = closing_day not in self._unpersisted_days
 
             self._daily_pnl_date = today
-            self.daily_pnl = 0.0
-            # Opening baseline: zero plus any fills already held for today.
-            self._seed_ledger(today.isoformat(), 0)
+            # Opening baseline: zero plus any fills already held or booked for today.
+            booked = self._fill_ledger.get(today.isoformat(), Decimal("0"))
+            self._seed_ledger(today.isoformat(), 0 if force else booked)
             # The next account refresh captures the new day's base. Keeping
             # this unset prevents yesterday's intraday balance from becoming
             # today's loss-limit denominator.
@@ -801,10 +801,7 @@ class PositionManager:
                 # The rollover helper already persisted the new-day zero.
                 if not rolled_over:
                     today = datetime.now(UTC).date().isoformat()
-                    # Not ``daily_pnl``: the loss check may have set it to an older stored total.
-                    persist_result = await self._write_daily_pnl(
-                        today, float(self._fill_ledger.get(today, self.daily_pnl))
-                    )
+                    persist_result = await self._persist_today(today)
                     if persist_result.ok:
                         daily_pnl_persist_failures_consecutive.set(0)
                     else:
@@ -1443,6 +1440,26 @@ class PositionManager:
         ):
             self._unpersisted_days.discard(day)
         return result
+
+    async def _persist_today(self, today: str) -> Any:
+        """Write today's ledger total for the sync, which never replaces an unread one.
+
+        After a failed read at start the stored total is loaded first: writing
+        without it would put zero over a loss (#1055). No stored row means zero.
+        """
+        if today not in self._fill_ledger:
+            try:
+                record = await position_client.get_daily_pnl_record(today)
+            except Exception as exc:
+                return SimpleNamespace(ok=False, error=str(exc) or repr(exc))
+            if record is not None:
+                self._restore_loss_base(record)
+            if today not in self._fill_ledger and self._seed_ledger(
+                today, (record or {}).get("daily_pnl") or 0
+            ):
+                self._unpersisted_days.add(today)
+        # Not ``daily_pnl``: the loss check may have set it to an older stored total.
+        return await self._write_daily_pnl(today, float(self._fill_ledger[today]))
 
     async def _persist_loss_base(self) -> None:
         """Persist a freshly captured base once, with the seeded day total.
@@ -2902,10 +2919,18 @@ class PositionManager:
                 return
             await self._catch_up_held_days()
             today = datetime.now(UTC).date().isoformat()
+            before = self._fill_ledger.get(today)
+            unconfirmed = today in self._unpersisted_days
             record = await position_client.get_daily_pnl_record(today)
             daily_pnl = None if record is None else record["daily_pnl"]
             if record is not None and daily_pnl is not None:
                 self.daily_pnl = float(daily_pnl)
+                # The stored total may lack a booking that is unconfirmed or was made during
+                # the read. Use the lower of the two totals: that can stop an order the
+                # stored total allows, never the other way round (#1055).
+                total = self._fill_ledger.get(today)
+                if total is not None and (unconfirmed or total != before):
+                    self.daily_pnl = min(self.daily_pnl, float(total))
                 # The startup load may have failed: restore the stored base
                 # before unblocking, so a post-loss sample does not replace it.
                 self._restore_loss_base(record)

@@ -46,7 +46,10 @@ from tradeengine.metrics import (
     strategy_position_external_close_total,
 )
 from tradeengine.services.alert_publisher import alert_publisher
-from tradeengine.services.execution_event_publisher import execution_event_publisher
+from tradeengine.services.execution_event_publisher import (
+    close_part_id,
+    execution_event_publisher,
+)
 from tradeengine.services.persist_retry_queue import PendingWrite, persist_retry_queue
 
 logger = logging.getLogger(__name__)
@@ -628,6 +631,13 @@ class StrategyPositionManager:
             )
             # #1032: an unread stop is known by its conditional id only; the positions row's event carries the same one.
             event_order_id = exit_order_id or exit_algo_id
+            part_id = close_part_id(
+                "strategy",
+                event_order_id,
+                position.get("entry_order_id") or position.get("position_id"),
+                # closed in one piece: no part, no id
+                None if exit_quantity >= entry_quantity else trade_id,
+            )
             await execution_event_publisher.publish(
                 event_type="position_closed",
                 strategy_id=str(position.get("strategy_id") or "unknown"),
@@ -638,6 +648,7 @@ class StrategyPositionManager:
                 client_order_id=client_order_id,
                 idempotency_key=(
                     f"position_closed:{event_order_id}:{client_order_id}"
+                    + (f":{part_id}" if part_id else "")
                     if event_order_id and client_order_id
                     else None
                 ),
@@ -672,6 +683,7 @@ class StrategyPositionManager:
                     "pnl_basis": "unknown" if pnl_unknown else "fifo_attributed",
                     "pnl": net_pnl,
                     "fee": exit_fee_value,
+                    **({"trade_id": part_id} if part_id else {}),
                 },
             )
 

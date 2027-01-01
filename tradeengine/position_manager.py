@@ -1004,6 +1004,7 @@ class PositionManager:
                             str(result.get("order_id") or ""),
                             _decimal(realized_pnl),
                             _decimal(min(fill_quantity, position["quantity"])),
+                            _decimal(fill_quantity),
                         )
 
                     # Update position
@@ -1527,10 +1528,13 @@ class PositionManager:
         return self._add_to_ledger(day, delta)
 
     async def _book_rowless_close(
-        self, exit_order_id: str, pnl: Decimal, quantity: Decimal
+        self, exit_order_id: str, pnl: Decimal, quantity: Decimal, filled: Decimal
     ) -> None:
         """Book the part of a reduce order that no position row has booked, once per order.
 
+        An order has one result: a second one, also a different one, is not booked.
+        ``filled`` is the whole fill of the order. ``quantity``, which ``pnl`` is for, is at
+        most what memory still holds: a part a row booked may already be gone from it.
         Nothing is written here: a slow write would make the caller repeat the
         update. The day is on the unconfirmed list; the next sync or loss check
         stores it.
@@ -1538,7 +1542,8 @@ class PositionManager:
         day = datetime.now(UTC).date().isoformat()
         await self._load_day(day)
         # No await from here on: a row that books the same order cannot come in between.
-        rest = quantity - self._row_booked_exits.get(exit_order_id, Decimal("0"))
+        booked = self._row_booked_exits.get(exit_order_id, Decimal("0"))
+        rest = min(quantity, filled - booked)
         if rest <= 0 or exit_order_id in self._rowless_closes:
             return
         pnl = pnl * rest / quantity

@@ -507,18 +507,24 @@ async def test_a_late_opening_zero_does_not_replace_a_newer_total(
     assert engine.stored() == pytest.approx(-0.1)
 
 
-async def _reduce(engine: _Engine, position_id: str | None, price: float) -> None:
+async def _reduce(
+    engine: _Engine,
+    position_id: str | None,
+    price: float,
+    filled: float = 1.0,
+    held: float = 1.0,
+) -> None:
     engine.pm.positions[("BTCUSDT", "LONG")] = {
         "symbol": "BTCUSDT",
         "position_side": "LONG",
-        "quantity": 1.0,
+        "quantity": held,
         "avg_price": 100.0,
     }
     order = SimpleNamespace(
         symbol="BTCUSDT",
         position_side="LONG",
         side="sell",
-        amount=1.0,
+        amount=filled,
         target_price=None,
         position_id=position_id,
         exchange="binance",
@@ -526,7 +532,7 @@ async def _reduce(engine: _Engine, position_id: str | None, price: float) -> Non
     )
     await engine.pm.update_position(
         cast(Any, order),
-        {"fill_price": price, "amount": 1.0, "order_id": "801", "commission": 0.0},
+        {"fill_price": price, "amount": filled, "order_id": "801", "commission": 0.0},
     )
 
 
@@ -704,6 +710,8 @@ async def test_an_order_recorded_in_parts_and_reported_whole_is_booked_once(
     for step in range(3):
         if step == before:
             await _reduce(engine, None, 50.0)
+            await engine.check()
+            assert engine.stored() == pytest.approx(STORED - 50.0)
         if step < 2:
             await engine.close(
                 exit_price=50.0, exit_qty=0.5, commission=0.0, trade_id=str(step)
@@ -753,4 +761,36 @@ async def test_a_reply_during_the_row_write_is_booked_once(engine: _Engine) -> N
         assert float(engine.pm._fill_ledger[engine.day]) == STORED - 50.0
         written.set()
         await closing
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_part_a_row_booked_is_left_out_once_when_memory_already_lacks_it(
+    engine: _Engine,
+) -> None:
+    await engine.close(exit_price=50.0, exit_qty=0.4, commission=0.0, trade_id="1")
+    await _reduce(engine, None, 50.0, filled=1.0, held=0.6)
+    await engine.check()
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_row_larger_than_the_rowless_booking_takes_back_no_more_than_it(
+    engine: _Engine,
+) -> None:
+    await _reduce(engine, None, 50.0, filled=0.5)
+    await engine.close(exit_price=50.0, commission=0.0)
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_row_without_a_known_result_keeps_the_rowless_booking(
+    engine: _Engine,
+) -> None:
+    await _reduce(engine, None, 50.0)
+    await engine.unpriced_close()
+    await engine.check()
     assert engine.stored() == pytest.approx(STORED - 50.0)

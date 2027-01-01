@@ -343,3 +343,73 @@ async def test_rejected_calls_do_not_reach_the_guard(monkeypatch, exchange) -> N
         {"Authorization": f"Bearer {TOKEN}", "X-Petrosa-Service": "data-manager"}
     )
     assert await routes.require_data_manager(ok) == "data-manager"
+
+
+# --- #835: dedicated data-manager token ------------------------------------------
+
+NEW = "test-dedicated-token-not-a-real-secret"
+
+
+def _dm(token: str) -> Request:
+    return _request(
+        {"Authorization": f"Bearer {token}", "X-Petrosa-Service": "data-manager"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_dedicated_token_is_accepted(monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_TOKEN", NEW)
+    monkeypatch.setenv("DM_SERVICE_TOKEN", TOKEN)
+    assert await routes.require_data_manager(_dm(NEW)) == "data-manager"
+
+
+@pytest.mark.asyncio
+async def test_dedicated_token_alone_is_enough(monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_TOKEN", NEW)
+    monkeypatch.delenv("DM_SERVICE_TOKEN", raising=False)
+    assert await routes.require_data_manager(_dm(NEW)) == "data-manager"
+
+
+@pytest.mark.asyncio
+async def test_pair_token_still_accepted_during_rollout(monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_TOKEN", NEW)
+    monkeypatch.setenv("DM_SERVICE_TOKEN", TOKEN)
+    assert await routes.require_data_manager(_dm(TOKEN)) == "data-manager"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", ["false", "FALSE"])
+async def test_pair_token_refused_once_dropped(monkeypatch, flag) -> None:
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_TOKEN", NEW)
+    monkeypatch.setenv("DM_SERVICE_TOKEN", TOKEN)
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_ACCEPT_PAIR_TOKEN", flag)
+    with pytest.raises(HTTPException) as err:
+        await routes.require_data_manager(_dm(TOKEN))
+    assert err.value.status_code == 401
+    assert await routes.require_data_manager(_dm(NEW)) == "data-manager"
+
+
+@pytest.mark.asyncio
+async def test_wrong_or_missing_token_refused_with_dedicated_set(monkeypatch) -> None:
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_TOKEN", NEW)
+    monkeypatch.setenv("DM_SERVICE_TOKEN", TOKEN)
+    for req in (_dm("wrong"), _dm(""), _request({"X-Petrosa-Service": "data-manager"})):
+        with pytest.raises(HTTPException) as err:
+            await routes.require_data_manager(req)
+        assert err.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_dropped_pair_token_without_dedicated_fails_closed(monkeypatch) -> None:
+    monkeypatch.delenv("DM_EXCHANGE_HISTORY_TOKEN", raising=False)
+    monkeypatch.setenv("DM_SERVICE_TOKEN", TOKEN)
+    monkeypatch.setenv("DM_EXCHANGE_HISTORY_ACCEPT_PAIR_TOKEN", "false")
+    with pytest.raises(HTTPException) as err:
+        await routes.require_data_manager(_dm(TOKEN))
+    assert err.value.status_code == 503
+
+
+def test_other_routes_do_not_use_the_history_auth() -> None:
+    import tradeengine.api as api
+
+    assert "DM_EXCHANGE_HISTORY_TOKEN" not in inspect.getsource(api)

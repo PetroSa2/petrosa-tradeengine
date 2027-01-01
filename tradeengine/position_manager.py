@@ -98,6 +98,8 @@ CLOSED_RECORD_RETENTION_S = 3600
 LATE_CORRECTION_TRIES = 60
 # Seconds all late corrections of one pass may take together: the check for positions without a stop waits (#1043).
 LATE_CORRECTION_LIMIT_S = 10.0
+# Seconds the loss check, and so an order, waits for the repeat of unconfirmed day totals (#1045).
+DAY_TOTAL_REPEAT_LIMIT_S = 2.0
 # A closed record is kept past the window until a reconcile pass has finished after its exit (a
 # delayed or failing reconciler must not lose it); this hard bound keeps memory bounded.
 CLOSED_RECORD_MAX_RETENTION_S = 24 * 3600
@@ -225,6 +227,9 @@ class PositionManager:
         self._pending_fills: dict[str, Decimal] = {}
         # Days whose total changed with no confirmed write yet; retried on refresh.
         self._unpersisted_days: set[str] = set()
+        # Open writes per day; the value is False once another write of that day overlapped (#1045).
+        self._open_day_writes: dict[str, dict[object, bool]] = {}
+        self._catch_up_task: asyncio.Task[None] | None = None
         self._store_reachable = False
         self._store_health_task: asyncio.Task[None] | None = None
         self._entry_persist_failures_consecutive = 0
@@ -506,9 +511,7 @@ class PositionManager:
             self._loss_base_persisted = False
 
             try:
-                result = await position_client.update_daily_pnl(
-                    today.isoformat(), self.daily_pnl
-                )
+                result = await self._write_daily_pnl(today.isoformat(), self.daily_pnl)
                 current_write_ok = getattr(result, "ok", True) is not False
             except Exception as exc:
                 current_write_ok = False
@@ -792,7 +795,10 @@ class PositionManager:
                 # The rollover helper already persisted the new-day zero.
                 if not rolled_over:
                     today = datetime.now(UTC).date().isoformat()
-                    persist_result = await self._write_daily_pnl(today, self.daily_pnl)
+                    # Not ``daily_pnl``: the loss check may have set it to an older stored total.
+                    persist_result = await self._write_daily_pnl(
+                        today, float(self._fill_ledger.get(today, self.daily_pnl))
+                    )
                     if persist_result.ok:
                         daily_pnl_persist_failures_consecutive.set(0)
                     else:
@@ -1391,19 +1397,40 @@ class PositionManager:
             self._loss_base_persisted = True
 
     async def _write_daily_pnl(self, day: str, value: float) -> Any:
-        """Write a day's P&L, sending today's loss base along when it is known."""
-        base = self._daily_loss_base
+        """Write a day's P&L, sending today's loss base along when it is known.
+
+        Every write of a day total goes through here. A day leaves the
+        unconfirmed list only when the store confirmed the current total and no
+        other write of that day overlapped: the answers do not tell which of two
+        overlapping writes landed last.
+        """
+        writes = self._open_day_writes.setdefault(day, {})
+        write, alone = object(), not writes
+        writes.update(dict.fromkeys(writes, False))
+        writes[write] = alone
+        try:
+            base = self._daily_loss_base
+            if (
+                base is None
+                or self._daily_pnl_date is None
+                or day != self._daily_pnl_date.isoformat()
+            ):
+                result = await position_client.update_daily_pnl(day, value)
+            else:
+                result = await position_client.update_daily_pnl(
+                    day, value, daily_loss_base=base
+                )
+                if getattr(result, "ok", True) is not False:
+                    self._loss_base_persisted = True
+        finally:
+            alone = writes.pop(write)
         if (
-            base is None
-            or self._daily_pnl_date is None
-            or day != self._daily_pnl_date.isoformat()
+            alone
+            and getattr(result, "ok", True) is not False
+            and day in self._fill_ledger
+            and float(self._fill_ledger[day]) == value
         ):
-            return await position_client.update_daily_pnl(day, value)
-        result = await position_client.update_daily_pnl(
-            day, value, daily_loss_base=base
-        )
-        if getattr(result, "ok", True) is not False:
-            self._loss_base_persisted = True
+            self._unpersisted_days.discard(day)
         return result
 
     async def _persist_loss_base(self) -> None:
@@ -1437,25 +1464,20 @@ class PositionManager:
     async def _persist_merged(self, day: str, pending: Decimal) -> None:
         """Persist the day's total after a booking or held fills changed it.
 
-        The day stays marked until the write is confirmed (ok), so the next
-        refresh retries it after an exception or an ok=false result.
+        The day stays marked until ``_write_daily_pnl`` sees its total confirmed,
+        so the next refresh retries it after an exception or an ok=false result.
         """
         if pending != 0:
             self._unpersisted_days.add(day)
         if day not in self._unpersisted_days:
             return
-        snapshot = self._fill_ledger[day]
         try:
-            result = await self._write_daily_pnl(day, float(snapshot))
+            result = await self._write_daily_pnl(day, float(self._fill_ledger[day]))
         except Exception as exc:
             logger.error("Failed to persist merged ledger for %s: %s", day, exc)
             return
         if getattr(result, "ok", True) is False:
             logger.error("Merged ledger write for %s not confirmed; will retry", day)
-            return
-        # A fill booked during the write is not in the stored value: stay marked.
-        if self._fill_ledger[day] == snapshot:
-            self._unpersisted_days.discard(day)
 
     async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
         """Add a fill to the day's ledger, seeding it from the store first.
@@ -2771,13 +2793,32 @@ class PositionManager:
         return True
 
     async def _catch_up_held_days(self) -> None:
+        """Repeat unconfirmed day totals; the caller waits DAY_TOTAL_REPEAT_LIMIT_S at most.
+
+        The step itself is not cancelled: a write given up on could still land
+        later, over a newer total, and nobody would know. One step runs at a time.
+        """
+        if self._catch_up_task is None or self._catch_up_task.done():
+            self._catch_up_task = asyncio.create_task(self._persist_held_days())
+        task = self._catch_up_task
+        await asyncio.wait({task}, timeout=DAY_TOTAL_REPEAT_LIMIT_S)
+        if task.done():
+            task.result()
+        else:
+            logger.warning(
+                "Day total repeat still open after %ss; unconfirmed days: %s",
+                DAY_TOTAL_REPEAT_LIMIT_S,
+                sorted(self._unpersisted_days),
+            )
+
+    async def _persist_held_days(self) -> None:
         """Merge and persist fills held for past days once the store answers.
 
         Without this a held closing day waits for a later same-day fill and
         is lost on restart if none arrives.
         """
         today = datetime.now(UTC).date().isoformat()
-        for day in sorted(self._unpersisted_days):
+        for day in sorted(self._unpersisted_days, reverse=True):  # today first
             await self._persist_merged(day, Decimal("0"))
         for day in [d for d in self._pending_fills if d != today]:
             if day in self._fill_ledger:

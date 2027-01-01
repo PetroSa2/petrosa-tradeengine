@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -20,14 +21,28 @@ BASE = 1000.0
 STORED = -3.0
 
 
+class _SlowWrite:
+    """A day write that lands and answers when told, also after its caller gave up."""
+
+    def __init__(self, ok: bool = True) -> None:
+        self.ok = ok
+        self.started = asyncio.Event()
+        self.land = asyncio.Event()
+        self.answer = asyncio.Event()
+
+
 class _Store:
-    """The stored day rows; the next ``failures`` day writes are refused, raise or hang."""
+    """The stored day rows; the next ``failures`` day writes are refused, raise or hang.
+
+    Each entry of ``slow`` takes one day write instead.
+    """
 
     def __init__(self) -> None:
         self.days: dict[str, dict[str, float | None]] = {}
         self.writes: list[tuple[str, float]] = []
         self.failures = 0
         self.failure = "refused"
+        self.slow: list[_SlowWrite] = []
 
     async def get_record(self, day: str) -> dict[str, float | None] | None:
         return self.days.get(day)
@@ -40,6 +55,12 @@ class _Store:
         self, day: str, value: float, daily_loss_base: float | None = None
     ) -> SimpleNamespace:
         self.writes.append((day, value))
+        if self.slow:
+            # The server finishes a request its client no longer waits for.
+            write = self.slow.pop(0)
+            return await asyncio.shield(
+                asyncio.ensure_future(self._slowly(write, day, value, daily_loss_base))
+            )
         if self.failures:
             self.failures -= 1
             if self.failure == "raises":
@@ -47,11 +68,23 @@ class _Store:
             if self.failure == "hangs":
                 await asyncio.sleep(60)
             return SimpleNamespace(ok=False, error="refused")
+        self._take(day, value, daily_loss_base)
+        return SimpleNamespace(ok=True, error=None)
+
+    async def _slowly(
+        self, write: _SlowWrite, day: str, value: float, daily_loss_base: float | None
+    ) -> SimpleNamespace:
+        write.started.set()
+        await write.land.wait()
+        self._take(day, value, daily_loss_base)
+        await write.answer.wait()
+        return SimpleNamespace(ok=write.ok, error=None if write.ok else "timeout")
+
+    def _take(self, day: str, value: float, daily_loss_base: float | None) -> None:
         row = self.days.setdefault(day, {"daily_loss_base": None})
         row["daily_pnl"] = value
         if daily_loss_base is not None:
             row["daily_loss_base"] = daily_loss_base
-        return SimpleNamespace(ok=True, error=None)
 
 
 class _Engine:
@@ -293,3 +326,181 @@ async def test_a_failed_total_of_today_survives_the_change_of_day(
     engine.store.failures = 1  # the rollover's own write of the closing day
     await engine.check(2)
     assert engine.stored(yesterday) == pytest.approx(3.9)
+
+
+HALF = {"exit_qty": 0.5, "commission": 0.0}
+REAL = STORED + 7.0  # both halves of the close booked
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def _first_half(engine: _Engine) -> None:
+    await engine.close(**HALF)
+
+
+async def _second_half(engine: _Engine) -> None:
+    await engine.close(**HALF, exit_order_id="802")
+
+
+async def _sync(engine: _Engine) -> None:
+    await engine.pm._sync_positions_to_store()
+
+
+@pytest.fixture
+def short_limit() -> Iterator[None]:
+    with patch.object(position_module, "DAY_TOTAL_REPEAT_LIMIT_S", 0.02):
+        yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("short_limit")
+async def test_a_hanging_repeat_holds_the_check_for_one_limit_only(
+    engine: _Engine,
+) -> None:
+    await engine.close()
+    days = {engine.day, "2026-01-02", "2026-01-03", "2026-01-04"}
+    for day in days:
+        engine.pm._fill_ledger[day] = Decimal("3.9")
+        engine.pm._unpersisted_days.add(day)
+    writes = [_SlowWrite(ok=False) for _ in days]
+    engine.store.slow = list(writes)
+    engine.store.writes.clear()
+
+    await asyncio.wait_for(engine.check(3), 5)
+    assert engine.pm._unpersisted_days == days
+    # One step at a time, no pile of requests; the newest day goes first.
+    assert [day for day, _ in engine.store.writes] == [max(days)]
+
+    for write in writes:
+        write.land.set()
+        write.answer.set()
+    await _settle()
+    await engine.check()
+    assert engine.pm._unpersisted_days == set()
+    assert {engine.stored(day) for day in days} == {3.9}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("short_limit")
+async def test_a_close_does_not_wait_for_a_hanging_repeat(engine: _Engine) -> None:
+    engine.store.failures = 1
+    await _first_half(engine)
+    hanging = _SlowWrite()
+    engine.store.slow = [hanging]
+    await engine.check()
+    await asyncio.wait_for(_second_half(engine), 1)
+    assert engine.stored() == pytest.approx(REAL)
+    hanging.land.set()
+    hanging.answer.set()
+    await _settle()
+
+
+# The ways two open writes can land (l) and answer (a): each lands before its own answer.
+ORDERS = [
+    order
+    for order in itertools.permutations(["l1", "a1", "l2", "a2"])
+    if order.index("l1") < order.index("a1") and order.index("l2") < order.index("a2")
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("short_limit")
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("order", ORDERS, ids="-".join)
+@pytest.mark.parametrize("first_ok", [True, False], ids=["ok1", "failed1"])
+@pytest.mark.parametrize("second_ok", [True, False], ids=["ok2", "failed2"])
+@pytest.mark.parametrize("first", ["booking", "repeat", "sync"])
+async def test_two_open_writes_end_right_in_every_order(
+    engine: _Engine,
+    first: str,
+    first_ok: bool,
+    second_ok: bool,
+    order: tuple[str, ...],
+) -> None:
+    one, two = _SlowWrite(first_ok), _SlowWrite(second_ok)
+    if first == "booking":
+        engine.store.slow = [one]
+        older = asyncio.create_task(_first_half(engine))
+    else:
+        engine.store.failures = 1 if first == "repeat" else 0
+        await _first_half(engine)
+        engine.store.slow = [one]
+        older = asyncio.create_task(
+            engine.check() if first == "repeat" else _sync(engine)
+        )
+    await asyncio.wait_for(one.started.wait(), 1)
+    if first == "repeat":
+        await older  # the limit cut the wait; the write is still open
+    engine.store.slow = [two]
+    newer = asyncio.create_task(_second_half(engine))
+    await asyncio.wait_for(two.started.wait(), 1)
+
+    for step in order:
+        write = one if step[1] == "1" else two
+        (write.land if step[0] == "l" else write.answer).set()
+        await _settle()
+    await asyncio.gather(older, newer)
+
+    assert float(engine.pm._fill_ledger[engine.day]) == pytest.approx(REAL)
+    assert (
+        engine.stored() == pytest.approx(REAL)
+        or engine.day in engine.pm._unpersisted_days
+    )
+    await engine.check()
+    assert engine.stored() == pytest.approx(REAL)
+    assert engine.day not in engine.pm._unpersisted_days
+    assert engine.store.days[engine.day]["daily_loss_base"] == BASE
+
+
+@pytest.mark.asyncio
+async def test_a_value_booked_during_a_confirmed_write_keeps_the_day_listed(
+    engine: _Engine,
+) -> None:
+    write = _SlowWrite()
+    engine.store.slow = [write]
+    closing = asyncio.create_task(_first_half(engine))
+    await asyncio.wait_for(write.started.wait(), 1)
+    # The second booking is in the ledger, its own write has not started yet.
+    assert await engine.pm._apply_to_ledger(engine.day, Decimal("3.5"))
+    write.land.set()
+    write.answer.set()
+    await closing
+    assert engine.day in engine.pm._unpersisted_days
+    await engine.check()
+    assert engine.stored() == pytest.approx(REAL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_the_sync_does_not_store_an_older_total(engine: _Engine) -> None:
+    engine.store.failures = 2
+    await engine.close(exit_price=50.0, commission=0.0)
+    await engine.check()  # the repeat fails; the read sets daily_pnl to the old total
+    assert engine.pm.daily_pnl == STORED
+    await _sync(engine)
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+    engine.pm.max_daily_loss_pct = 0.05
+    assert await engine.pm.check_daily_loss_limits() is False
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+    assert engine.store.days[engine.day]["daily_loss_base"] == BASE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_late_opening_zero_does_not_replace_a_newer_total(
+    engine: _Engine,
+) -> None:
+    engine.pm._daily_pnl_date = datetime.now(UTC).date() - timedelta(days=1)
+    opening = _SlowWrite()
+    engine.store.slow = [opening]
+    rolling = asyncio.create_task(engine.pm._roll_daily_pnl_if_new_day())
+    await asyncio.wait_for(opening.started.wait(), 1)
+    await asyncio.wait_for(_entry_fee(engine), 1)  # a close waits for the new day
+    opening.land.set()
+    opening.answer.set()
+    await rolling
+    await engine.check()
+    assert engine.stored() == pytest.approx(-0.1)

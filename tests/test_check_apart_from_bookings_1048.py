@@ -259,6 +259,34 @@ async def test_the_check_acts_on_a_second_read_of_the_exchange(
 
 
 @pytest.mark.asyncio
+async def test_a_symbol_whose_second_order_read_fails_waits_for_the_next_pass(
+    engine: _Engine,  # noqa: F811
+) -> None:
+    """Unread orders are not "no orders": a second stop could land beside an existing one."""
+    exchange = ReconcileExchange(
+        positions=[NAKED, _position_info("BTCUSDT", "LONG", 0.1, 60000.0)]
+    )
+    read, eth_reads = exchange.get_open_algo_orders, 0
+
+    async def second_eth_read_fails(symbol: str | None = None, **_: Any) -> Any:
+        nonlocal eth_reads
+        eth_reads += symbol == "ETHUSDT"
+        if symbol == "ETHUSDT" and eth_reads == 2:
+            raise RuntimeError("down")
+        return await read(symbol)
+
+    exchange.get_open_algo_orders = second_eth_read_fails  # type: ignore[method-assign]
+    reconciler = _reconciler(engine, exchange)
+    await reconciler.reconcile_once()
+    assert eth_reads == 2
+    assert [o.symbol for o in exchange.executed] == ["BTCUSDT", "BTCUSDT"]
+    assert len({o.type for o in exchange.executed}) == 2
+
+    await reconciler.reconcile_once()
+    assert [o.symbol for o in exchange.executed[2:]] == ["ETHUSDT", "ETHUSDT"]
+
+
+@pytest.mark.asyncio
 async def test_a_position_closed_and_another_side_opened_between_the_reads(
     engine: _Engine,  # noqa: F811
 ) -> None:

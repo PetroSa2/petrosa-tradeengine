@@ -446,7 +446,9 @@ def exchange_name_of(value: Any) -> str:
     return DEFAULT_EXCHANGE_NAME
 
 
-async def _load_persisted_open_strategy_rows() -> list[dict[str, Any]]:
+async def _load_persisted_open_strategy_rows(
+    position_records: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """#837: every persisted open strategy row (data-manager), for the reconciler's startup load."""
     from shared.mysql_client import position_client as strategy_store
     from tradeengine.strategy_position_rebase import OPEN_STATUSES
@@ -455,6 +457,12 @@ async def _load_persisted_open_strategy_rows() -> list[dict[str, Any]]:
     rows = await strategy_store.list_open_strategy_positions(tuple(OPEN_STATUSES))
     # #1010: rows saved before the id was kept get it from the entry's pending record
     await pending_entries_module.fill_client_order_ids(rows, force=True)
+    # #1028: the same for the id of their positions row
+    records = list((position_records or {}).values())
+    for row in pending_entries_module.match_position_ids(rows, records, rows):
+        await pending_entries_module.persist_row_id(
+            str(row["strategy_position_id"]), "position_id", row["position_id"]
+        )
     return rows
 
 
@@ -3049,9 +3057,13 @@ class OCOManager:
                     # Persist the real exchange fill against the durable position
                     # row. The strategy-position id is only a virtual attribution
                     # key, while OCO ``position_id`` is the MySQL row key.
-                    if owning_oco.get("position_id") and position_manager is not None:
+                    row_id = str(owning_oco.get("position_id") or "")
+                    if row_id.startswith("reconciled"):
+                        # #1028: a pair rebuilt after a restart has a made-up id; the strategy row has the real one
+                        row_id = str((strategy_pos or {}).get("position_id") or row_id)
+                    if row_id and position_manager is not None:
                         await position_manager.record_position_close(
-                            position_id=str(owning_oco["position_id"]),
+                            position_id=row_id,
                             exit_price=exit_price,
                             exit_qty=filled_quantity,
                             exit_order_id=str(exit_order_id or filled_order_id),
@@ -3580,7 +3592,9 @@ class Dispatcher:
                     ),
                     # #837: after a restart, load the persisted open rows that
                     # cover the exchange's positions (covered rows only).
-                    persisted_loader=_load_persisted_open_strategy_rows,
+                    persisted_loader=lambda: _load_persisted_open_strategy_rows(
+                        self.position_manager.position_records
+                    ),
                 )
                 try:
                     await self.strategy_position_reconciler.start()
@@ -9456,8 +9470,21 @@ class Dispatcher:
         # CIO addresses the virtual strategy position; persistence is keyed by
         # the exchange position created from the original signal.
         position_id = getattr(self, "strategy_position_to_position", {}).get(
-            strategy_position_id, pos.get("position_id", strategy_position_id)
+            strategy_position_id
         )
+        if not position_id:
+            # #1028: a reloaded row whose id could not be filled at the restart gets one more try. No store
+            # write here (it would delay the exit): the close writes the whole row.
+            pending_entries_module.match_position_ids(
+                [pos],
+                list(
+                    getattr(
+                        getattr(self, "position_manager", None), "position_records", {}
+                    ).values()
+                ),
+                list(strategy_position_manager.strategy_positions.values()),
+            )
+            position_id = pos.get("position_id") or strategy_position_id
         close_result = await self.close_position_with_cleanup(
             position_id=position_id,
             symbol=pos["symbol"],

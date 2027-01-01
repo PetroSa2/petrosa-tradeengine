@@ -231,7 +231,7 @@ class TestPositionContractRequests:
             "entry_quantity": 1.0,
             "entry_price": 100.0,
             "entry_time": "2026-09-28T00:00:00Z",
-            "position_id": "must-be-dropped",
+            "position_id": "position-1",
             "signed_quantity": 1.0,
         }
 
@@ -241,7 +241,7 @@ class TestPositionContractRequests:
         call = position_client.data_manager_client._client.insert_one.call_args
         assert call.kwargs["collection"] == "strategy_positions"
         assert call.kwargs["database"] == "mongodb"
-        assert "position_id" not in call.kwargs["record"]
+        assert call.kwargs["record"]["position_id"] == "position-1"
         assert "signed_quantity" not in call.kwargs["record"]
 
     @pytest.mark.asyncio
@@ -258,7 +258,7 @@ class TestPositionContractRequests:
                 "status": "closed",
                 "exit_price": 101.0,
                 "realized_pnl": 1.0,
-                "position_id": "must-be-dropped",
+                "signed_quantity": 1.0,
             },
         )
 

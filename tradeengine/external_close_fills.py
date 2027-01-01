@@ -302,6 +302,7 @@ def attribute_shared_closing_fills(
     pass, so the exchange position on that side is gone. Something is booked only when all of
     this holds; anything else stays unattributed with the reason:
 
+    - no member was booked already when the fills come from several orders (``shared_several_orders``);
     - every member was open before the first closing fill (``shared_not_concurrent``): a
       position that closed before another opened would otherwise get a blended exit;
     - the closing-side fills since then, minus every known position's entry orders on the
@@ -384,6 +385,17 @@ def attribute_shared_closing_fills(
     summaries = [_fill_summary(t) for t in candidates]
     if not candidates:
         return {**refused, "reason": "shared_quantity_mismatch", "candidate_fills": []}
+    # #1028: a booked member has its own order's price, so the average of several orders is wrong for the rest.
+    # shortcut: refused, not split; leave the booked order's fills out once its row is proven to own them all.
+    if (
+        any(m.get("already_booked") for m in group)
+        and len({str(t.get("orderId")) for t in candidates}) > 1
+    ):
+        return {
+            **refused,
+            "reason": "shared_several_orders",
+            "candidate_fills": summaries,
+        }
     first_fill = min(_to_ms(t.get("time")) or 0 for t in candidates)
     if first_fill < max(open_times):
         return {

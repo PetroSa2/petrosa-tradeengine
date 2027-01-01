@@ -45,6 +45,7 @@ A position closed in several parts sends one event per part. Such an event also 
 same value in the copy of the positions row and in the copy of the strategy position; the value is also the end of
 its idempotency key, and its `pnl` is that of the part. A position closed in one piece, or a part without a known
 exchange trade id, has no `trade_id`; `pnl` of the positions row is then the running total of the row.
+If the other copy was closed in parts and published first, the copy without an id carries the id of its first part.
 
 Rows are allocated oldest first for the matching symbol and position side. Existing
 event types and their consumers are unchanged; the data-manager round-book consumer

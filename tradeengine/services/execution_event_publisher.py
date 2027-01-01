@@ -65,7 +65,7 @@ def close_part_id(copy: str, order_id: Any, position: Any, trade_id: Any) -> str
     piece: its event is named by the order, as before, whichever trades a caller knows.
     Of several ids joined with commas the last one counts, as in the order lookup; an id with a colon is made up by
     ``open_row_reconciler`` and counts as none. When one copy has no id, both use what was published first, or
-    data-manager would store one part twice.
+    data-manager would store one part twice. Both copies are taken to report the parts in the same order.
     shortcut: in memory, lost on restart; a part's copy published after it uses its own id.
     """
     reported = str(trade_id or "").rpartition(",")[2] or None
@@ -80,7 +80,7 @@ def close_part_id(copy: str, order_id: Any, position: Any, trade_id: Any) -> str
         if mine and (reported is None or None in mine):
             part = list(mine.values())[-1]  # the whole order again, not a new part
         elif reported is None and others:
-            part = others[-1]
+            part = others[0]  # this is the first part of this copy
         elif None in others and None not in mine.values():
             part = None
         else:

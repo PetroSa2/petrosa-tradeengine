@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -206,3 +207,54 @@ async def test_parts_after_a_copy_without_an_id_are_still_published(
     await engine.strategy("11")
     await engine.strategy("12")
     assert [b.get("trade_id") for b in engine.sent("strategy")] == [None, "12"]
+
+
+@pytest.mark.asyncio
+async def test_a_part_without_an_id_takes_the_id_of_the_same_part(
+    engine: Engine,
+) -> None:
+    await engine.row("11", 0.4)
+    await engine.row("12", 0.6)
+    await engine.strategy(None, 0.4)
+    assert [b["trade_id"] for b in engine.sent("row")] == ["11", "12"]
+    assert [b["trade_id"] for b in engine.sent("strategy")] == ["11"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("copy", ["row", "strategy"])
+async def test_a_part_reported_again_with_its_id_is_published_once(
+    engine: Engine, copy: str
+) -> None:
+    report = getattr(engine, copy)
+    await report(None, 0.4)  # the order poll
+    await report("12", 0.4)  # the user-data stream, the same part
+    assert [b.get("trade_id") for b in engine.sent(copy)] == [None]
+
+
+def test_positions_closed_by_one_order_do_not_share_ids() -> None:
+    with patch.dict(events._close_part_ids, clear=True):
+        ids = [
+            events.close_part_id("strategy", ORDER, position, trade_id)
+            for position, trade_id in (("P1", None), ("P2", "11"), ("P2", "12"))
+        ]
+    assert ids == [None, "11", "12"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", list(itertools.permutations(["whole", "11", "12"])))
+async def test_a_row_closed_whole_shares_the_id_of_one_part(
+    engine: Engine, order: tuple[str, ...]
+) -> None:
+    """The row closes in one piece without an id, the strategy position in two parts (an exit_now reply without fills)."""
+    for step in order:
+        if step == "whole":
+            await engine.row(None, 1.0)
+        else:
+            await engine.strategy(step, {"11": 0.4, "12": 0.6}[step])
+    (row,) = engine.sent("row")
+    parts = engine.sent("strategy")
+    part_ids = [b.get("trade_id") for b in parts]
+    assert row["pnl"] == 10.0
+    assert sum(float(b["pnl"]) for b in parts) == pytest.approx(10.0)
+    assert len({b["idempotency_key"] for b in parts}) == len(set(part_ids)) == 2
+    assert row.get("trade_id") == part_ids[0]

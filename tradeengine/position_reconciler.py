@@ -511,6 +511,10 @@ class PositionReconciler:
             position_manager=position_manager
         )
         self._task: asyncio.Task | None = None  # type: ignore[type-arg]
+        # #1048: one check at a time (loop or admin route), from its exchange reads to its orders.
+        self._check_lock = asyncio.Lock()
+        # #1048: the running bookings (data-manager writes); the check never waits for them.
+        self._bookings: asyncio.Task[None] | None = None
         self._last_divergence_count: int = 0
         # #592: last computed verdict string ("healthy" | "degraded" |
         # "unhealthy"), surfaced via health_check() and the admin
@@ -539,18 +543,21 @@ class PositionReconciler:
         logger.info("PositionReconciler started (interval=%ss)", self._interval)
 
     async def stop(self) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+        # The loop first: it is what starts new bookings.
+        for name in ("_task", "_bookings"):
+            task: asyncio.Task[None] | None = getattr(self, name)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         logger.info("PositionReconciler stopped")
 
     async def _loop(self) -> None:
         while True:
             try:
-                await self.reconcile_once()
+                await self._check_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -659,7 +666,80 @@ class PositionReconciler:
             )
 
     async def reconcile_once(self) -> list[dict[str, Any]]:
-        """Run one reconciliation pass; return the divergence list."""
+        """Run one reconciliation pass; return the divergence list.
+
+        Waits for the bookings this pass started (none while earlier ones still run). A caller
+        that gives up must not cut off a booking halfway, hence the shield.
+        """
+        divergences, bookings = await self._check_once()
+        if bookings is not None:
+            await asyncio.shield(bookings)
+        return divergences
+
+    def _start_bookings(
+        self, binance_positions: dict[tuple[str, str], dict[str, Any]]
+    ) -> asyncio.Task[None] | None:
+        """#739: allocate any excess of the open rows over the exchange quantity (dry_run by default).
+
+        #1048: a separate task, because its writes wait for data-manager. Never two at once: while
+        an earlier one still writes, this pass books nothing and the next one starts from fresh positions.
+        """
+        if self._row_reconciler is None:
+            return None
+        if self._bookings is not None and not self._bookings.done():
+            logger.warning(
+                "PositionReconciler: the bookings of an earlier pass still run; "
+                "none started in this pass"
+            )
+            return None
+        self._bookings = asyncio.create_task(
+            self._book(binance_positions), name="position-reconciler-bookings"
+        )
+        return self._bookings
+
+    async def _book(
+        self, binance_positions: dict[tuple[str, str], dict[str, Any]]
+    ) -> None:
+        try:
+            await self._row_reconciler.reconcile(binance_positions)  # type: ignore[union-attr]
+        except Exception:
+            logger.exception(
+                "PositionReconciler: row reconciler raised — read-only pass continues"
+            )
+
+    async def _still_unprotected(
+        self,
+        found: list[dict[str, Any]],
+        binance_positions: dict[tuple[str, str], dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], dict[str, Any]]]:
+        """#1048: read ``found`` again just before acting: the orders first, then the positions.
+
+        A stop that fills in between has closed its position in the second read, so neither a closed
+        position nor one that has its orders by now gets another. Raises when nothing could be read:
+        an empty list would tell the remediator that all is well and reset its timers.
+        """
+        keys = {(d["symbol"], d["side"]) for d in found}
+        _, orders = await self._detect_unhedged_for(
+            {key: binance_positions[key] for key in keys}
+        )
+        if not orders:
+            raise RuntimeError("open algo orders unreadable just before acting")
+        fresh = _index_binance_positions(await self._exchange.get_position_info())
+        still_open = {
+            key: fresh[key] for key in keys if key in fresh and key[0] in orders
+        }
+        return detect_unhedged_positions(still_open, orders), fresh
+
+    async def _check_once(
+        self,
+    ) -> tuple[list[dict[str, Any]], asyncio.Task[None] | None]:
+        async with self._check_lock:
+            return await self._check()
+
+    async def _check(
+        self,
+    ) -> tuple[list[dict[str, Any]], asyncio.Task[None] | None]:
+        """Compare with the exchange, start the bookings, protect naked positions."""
         # #566: verify the hedge-mode assumption before classifying rows —
         # independent of the fetch/divergence pipeline below so a failure
         # here never blocks reconciliation.
@@ -672,7 +752,7 @@ class PositionReconciler:
                 "PositionReconciler: failed to fetch Binance position info"
             )
             reconciliation_runs_total.labels(result="error").inc()
-            return []
+            return [], None
 
         binance_positions = _index_binance_positions(raw)
         local_positions = self._position_manager.get_positions()
@@ -723,14 +803,7 @@ class PositionReconciler:
                     "reconciliation pass continues"
                 )
 
-        # #739: allocate any excess of the open rows over the exchange quantity (dry_run by default)
-        if self._row_reconciler is not None:
-            try:
-                await self._row_reconciler.reconcile(binance_positions)
-            except Exception:
-                logger.exception(
-                    "PositionReconciler: row reconciler raised — read-only pass continues"
-                )
+        bookings = self._start_bookings(binance_positions)
 
         verdict = classify_verdict(divergences)
         self._last_verdict = verdict
@@ -745,6 +818,8 @@ class PositionReconciler:
 
         # AC1 (446-B) — write REST snapshot into ExchangeTruthStore so the store
         # stays accurate even when the stream missed events or was briefly down.
+        missed_update = False
+        stale_secs = 0.0
         if self._store is not None:
             all_orders = [o for orders in orders_by_symbol.values() for o in orders]
             store_positions_before = self._store.get_positions()
@@ -760,8 +835,6 @@ class PositionReconciler:
             if ws_ts is not None:
                 stale_secs = (datetime.now(UTC) - ws_ts).total_seconds()
                 exchange_truth_store_stale_seconds.set(stale_secs)
-            else:
-                stale_secs = 0.0
             missed_update = (
                 prev_rest_sync is not None
                 and (ws_ts is None or ws_ts <= prev_rest_sync)
@@ -774,7 +847,6 @@ class PositionReconciler:
                     "— forcing reconnect",
                     stale_secs,
                 )
-                await self._maybe_force_stream_reconnect(stale_secs)
             elif ws_ts is not None and stale_secs > 2 * self._interval:
                 logger.debug(
                     "ExchangeTruthStore stream idle: %.0fs since last WS event, "
@@ -796,17 +868,25 @@ class PositionReconciler:
                 if d.get("category") in ("unhedged", "malformed_position")
             ]
             try:
+                if remediable:
+                    remediable, binance_positions = await self._still_unprotected(
+                        remediable, binance_positions
+                    )
                 await self._remediator.remediate(
                     remediable, binance_positions=binance_positions
                 )
             except Exception:
                 logger.exception(
-                    "PositionReconciler: remediator raised — read-only "
-                    "reconciliation pass continues"
+                    "PositionReconciler: second read or remediator raised — "
+                    "read-only reconciliation pass continues"
                 )
 
+        # After the check (#1048): closing a stuck stream can take seconds.
+        if missed_update:
+            await self._maybe_force_stream_reconnect(stale_secs)
+
         reconciliation_runs_total.labels(result="ok").inc()
-        return divergences
+        return divergences, bookings
 
     async def _detect_unhedged_for(
         self,

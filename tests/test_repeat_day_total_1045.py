@@ -777,6 +777,16 @@ async def test_a_part_a_row_booked_is_left_out_once_when_memory_already_lacks_it
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_fill_larger_than_memory_holds_books_only_what_memory_holds(
+    engine: _Engine,
+) -> None:
+    await _reduce(engine, None, 50.0, filled=1.0, held=0.6)
+    await engine.check()
+    assert engine.stored() == pytest.approx(STORED - 30.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
 async def test_a_row_larger_than_the_rowless_booking_takes_back_no_more_than_it(
     engine: _Engine,
 ) -> None:

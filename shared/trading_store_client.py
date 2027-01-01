@@ -309,6 +309,35 @@ class TradingStoreClient:
                 status_code=getattr(exc, "status_code", None),
             )
 
+    async def correct_closed_position(
+        self,
+        position_id: str,
+        correction: dict[str, object],
+        fields: dict[str, object],
+    ) -> PersistResult:
+        """Give a closed row its late P&L (#1032); safe to send again.
+
+        PATCH answers 404 for a closed row. The correction route takes one only while its P&L is unknown and
+        audits it, but takes no ``fields`` (the exit order id), so those follow in a PUT.
+        """
+        path = f"/api/v1/trading/positions/{position_id}"
+        try:
+            request = self.data_manager_client._client.request
+            await request("POST", f"{path}/pnl-correction", json=correction)
+            await request("PUT", path, json=fields)
+            return PersistResult(
+                ok=True, operation="correct_closed_position", position_id=position_id
+            )
+        except Exception as exc:
+            return PersistResult(
+                ok=False,
+                error=str(exc),
+                reason="transient" if is_transient_error(exc) else "permanent",
+                operation="correct_closed_position",
+                position_id=position_id,
+                status_code=getattr(exc, "status_code", None),
+            )
+
     async def get_position_with_version(
         self, position_id: str
     ) -> tuple[dict[str, object], int] | None:

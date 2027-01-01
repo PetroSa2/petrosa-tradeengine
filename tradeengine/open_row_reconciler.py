@@ -28,9 +28,13 @@ from typing import Any, Literal
 
 from prometheus_client import Counter, Gauge
 
+from shared.fees import fills_fee_problem
 from tradeengine.external_close_fills import (
     PNL_SOURCE_EXCHANGE_FILLS,
+    SHARED_PNL_TOLERANCE_ABS,
+    SHARED_PNL_TOLERANCE_NOTIONAL,
     FillsFetcher,
+    attribute_closing_fills,
     closing_fill_candidates,
     fetch_closure,
     position_open_ms,
@@ -176,6 +180,7 @@ def plan_rows(
 
 
 _ALGO_JOIN_WINDOW_MS = 60_000
+_RIVAL_ORDER_MS = 3_600_000
 
 
 def _unresolved_algo_leg_gap_ms(
@@ -202,6 +207,137 @@ def _unresolved_algo_leg_gap_ms(
     return gap_ms if fill_ms and 0 <= gap_ms <= _ALGO_JOIN_WINDOW_MS else None
 
 
+def _entry_fill_price(
+    record: dict[str, Any],
+    side: str,
+    quantity: Decimal,
+    trades: list[dict[str, Any]],
+) -> Decimal | None:
+    """The average price of the row's own entry order, or None unless its fills add up to the row's quantity.
+
+    The recorded entry price can be the order's reported price, 20 to 31 bps off the fills (#831). A row that
+    was opened since the last start has no ``entry_quantity``; ``quantity``, what the stop closed, is then it.
+    """
+    order_id = record.get("entry_order_id")
+    if not order_id:  # it must not match a trade that has no order id either
+        return None
+    fills = [
+        t
+        for t in trades
+        if str(t.get("orderId")) == str(order_id)
+        and str(t.get("side", "")).upper() == ("BUY" if side == "LONG" else "SELL")
+    ]
+    try:
+        filled = sum((Decimal(str(t["qty"])) for t in fills), Decimal("0"))
+        value = sum(
+            (Decimal(str(t["qty"])) * Decimal(str(t["price"])) for t in fills),
+            Decimal("0"),
+        )
+        whole = filled > 0 and filled == Decimal(
+            str(record.get("entry_quantity") or quantity)
+        )
+    except (InvalidOperation, KeyError):
+        return None
+    return value / filled if whole and value.is_finite() else None
+
+
+def late_stop_closure(
+    record: dict[str, Any],
+    quantity: Decimal,
+    trades: list[dict[str, Any]],
+    others: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """The closure of a row a stop closed with an unknown P&L, or ``{"reason": why not}`` (#1032).
+
+    Proven means: one order only can be the closing one (the row's own order id, else the only closing order
+    of the last hour that no row booked, inside the #955 window), no other row can claim it, and it filled
+    exactly the quantity this row closed.
+    """
+    side = normalise_side(record.get("position_side"))
+    others = [
+        r
+        for r in others
+        if r is not record
+        and r.get("symbol") == record.get("symbol")
+        and normalise_side(r.get("position_side")) == side
+    ]
+    entry_fills_price = _entry_fill_price(record, side, quantity, trades)
+    # ``trades`` starts before the entry, for that price only: an exit from then closed an earlier position.
+    opened = position_open_ms(record) or 0
+    trades = [
+        t
+        for t in trades
+        if (position_open_ms({"entry_time": t.get("time")}) or 0) >= opened
+    ]
+    position = {**record, "side": side, "entry_quantity": quantity, "exit_quantity": 0}
+    orders: dict[str, list[dict[str, Any]]] = {}
+    for fill in closing_fill_candidates(position, trades):
+        orders.setdefault(str(fill.get("orderId")), []).append(fill)
+    booked = {str(r.get("exit_order_id")) for r in others}
+    own = str(record.get("exit_order_id"))
+    exit_ms = position_open_ms({"entry_time": record.get("exit_time")}) or 0
+    # An hour, not the window: the engine can close a row late, and an older order is then its own. Rows that
+    # booked an order stay in memory for that hour (#951). An order up to a minute after the exit counts too:
+    # the exit is the engine's clock, which can be behind the exchange's.
+    matches = (
+        [own]
+        if own in orders
+        else [
+            order
+            for order, fills in orders.items()
+            if order not in booked
+            and -_ALGO_JOIN_WINDOW_MS
+            <= exit_ms - (position_open_ms({"entry_time": fills[-1].get("time")}) or 0)
+            <= _RIVAL_ORDER_MS
+        ]
+    )
+    if len(matches) != 1:
+        return {"reason": f"{len(matches)}_orders_could_be_the_closing_one"}
+    order, fills = matches[0], orders[matches[0]]
+    if order != own and _unresolved_algo_leg_gap_ms(record, trades, fills[-1]) is None:
+        return {"reason": "closing_order_outside_the_window"}
+    if order in booked or any(
+        _unresolved_algo_leg_gap_ms(r, trades, fills[-1]) is not None for r in others
+    ):
+        return {"reason": "order_fits_several_rows"}
+    # A missing profit must not count as 0.
+    if any(f.get("realizedPnl") in (None, "") for f in fills):
+        return {"reason": "fill_without_profit"}
+    closure = attribute_closing_fills(position, fills, [])
+    valid = _valid_exchange_closure(closure)
+    if valid is None:
+        return {"reason": closure.get("reason") or "fill_unreadable"}
+    price, profit = valid
+    try:
+        entry = Decimal(str(record.get("entry_price", record.get("avg_price"))))
+    except InvalidOperation:
+        entry = Decimal("0")
+    if not entry.is_finite() or entry <= 0:
+        return {"reason": "entry_price_unknown"}
+    entry = entry_fills_price or entry
+    own_profit = (price - entry) * quantity * (1 if side == "LONG" else -1)
+    shared = any(
+        (position_open_ms(r) or 0) < exit_ms
+        and (
+            str(r.get("status", "open")).lower() != "closed"
+            or (position_open_ms({"entry_time": r.get("exit_time")}) or 0)
+            > (position_open_ms(record) or 0)
+        )
+        for r in others
+    )
+    # The exchange's profit uses the average entry of every row on the side, and a closed row can have left
+    # memory. So it is only a check, and none when other rows are known to share the side.
+    if not shared and abs(own_profit - profit) > max(
+        SHARED_PNL_TOLERANCE_ABS, entry * quantity * SHARED_PNL_TOLERANCE_NOTIONAL
+    ):
+        return {"reason": "profit_disagrees_with_entry"}
+    # This row's own entry against the fill's price.
+    closure["realized_pnl"] = own_profit
+    if fills_fee_problem(fills, quantity) is not None:
+        closure["commission_by_asset"] = {}
+    return closure
+
+
 class OpenRowReconciler:
     """Plans (and in ``close`` mode applies) the row allocation for every (symbol, side) on each pass."""
 
@@ -226,6 +362,7 @@ class OpenRowReconciler:
         self._clock = clock
         self._seen: dict[tuple[str, str], tuple[float, int]] = {}
         self.last_plans: list[dict[str, Any]] = []
+        self._named_unpriced: set[str] = set()
 
     @staticmethod
     def _coerce(mode: str) -> RowReconcileMode:
@@ -325,6 +462,11 @@ class OpenRowReconciler:
                     self._seen.pop((symbol, side), None)
             results.append(record)
         self.last_plans = results
+        if self.mode == "close":
+            try:
+                await self._price_unknown_stops()
+            except Exception:
+                logger.exception("OpenRowReconciler: late stop P&L pass failed")
         # A completed pass has seen every closed record that exists now (#951 follow-up).
         self._pm.last_reconcile_ok_at = datetime.now(UTC)
         return results
@@ -491,10 +633,72 @@ class OpenRowReconciler:
         await self._book_missing_fee_shares(closures)
         return ok
 
+    async def _price_unknown_stops(self) -> None:
+        """#1032: give rows a stop closed with an unknown P&L their value, once the fills prove it."""
+        unpriced = getattr(self._pm, "unpriced_stops", None)
+        if not isinstance(unpriced, dict):
+            return
+        records = self._pm.position_records
+        self._named_unpriced &= set(unpriced)
+        for pid, (quantity, _) in list(unpriced.items()):
+            record = records.get(pid)
+            if record is None:  # aged out of memory (#951)
+                unpriced.pop(pid, None)
+                continue
+            exit_ms = position_open_ms({"entry_time": record.get("exit_time")}) or 0
+            if self._clock() * 1000 - exit_ms < _ALGO_JOIN_WINDOW_MS:
+                continue  # its own fill, or the close of the row next to it, may not be there yet
+            start = position_open_ms(record)
+            if start is None or self._fills_fetcher is None:
+                closure = {"reason": "entry_time_or_fills_unavailable"}
+            else:
+                try:
+                    # The entry time is the engine's clock after the entry filled, so its fills are older.
+                    trades = await self._fills_fetcher(
+                        str(record.get("symbol")), start - _ALGO_JOIN_WINDOW_MS
+                    )
+                    closure = late_stop_closure(
+                        record, quantity, trades, list(records.values())
+                    )
+                except Exception as exc:
+                    closure = {"reason": f"fills_unreadable: {exc}"}
+            if await self._book_late_stop(pid, closure) or pid in self._named_unpriced:
+                continue
+            self._named_unpriced.add(pid)
+            logger.warning(
+                "UNKNOWN_STOP_PNL %s/%s row=%s exit_order_id=%s quantity=%s stays unknown: %s",
+                record.get("symbol"),
+                record.get("position_side"),
+                pid,
+                record.get("exit_order_id"),
+                quantity,
+                closure.get("reason"),
+            )
+        await self._pm.send_late_corrections()
+
+    async def _book_late_stop(self, pid: str, closure: dict[str, Any]) -> bool:
+        """Book ``closure`` on a row that waits for its stop P&L; False when it cannot be (#1032)."""
+        valid = _valid_exchange_closure(closure)
+        if valid is None or pid not in getattr(self._pm, "unpriced_stops", {}):
+            return False
+        by_asset = closure.get("commission_by_asset") or {}
+        booked: bool = await self._pm.record_late_stop_pnl(
+            position_id=pid,
+            exit_price=valid[0],
+            exit_quantity=Decimal(str(closure["exit_quantity"])),
+            realized_pnl=valid[1],
+            exit_order_id=str(closure["exit_order_ids"][-1]),
+            commission=float(by_asset["USDT"]) if set(by_asset) == {"USDT"} else None,
+        )
+        return booked
+
     async def _book_missing_fee_shares(
         self, closures: dict[str, dict[str, Any]]
     ) -> None:
-        """#946: a row another path closed keeps its gross; only its USDT exit fee share is added."""
+        """#946: a row another path closed keeps its gross; only its USDT exit fee share is added.
+
+        #1032: a stop row with an unknown P&L gets its share of the profit too.
+        """
         book = getattr(self._pm, "record_close_fee_share", None)
         if book is None:
             return
@@ -504,10 +708,12 @@ class OpenRowReconciler:
             if _valid_exchange_closure(closure) is None:
                 continue
             by_asset = closure.get("commission_by_asset") or {}
-            if set(by_asset) != {"USDT"}:
-                continue
             order_ids = closure.get("exit_order_ids") or []
             try:
+                if await self._book_late_stop(pid, closure):
+                    continue
+                if set(by_asset) != {"USDT"}:
+                    continue
                 await book(
                     position_id=pid,
                     commission=float(by_asset["USDT"]),

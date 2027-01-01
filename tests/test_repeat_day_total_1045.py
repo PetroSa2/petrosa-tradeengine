@@ -693,3 +693,64 @@ async def test_a_clean_stop_does_not_wait_for_a_hanging_repeat(engine: _Engine) 
     hanging.land.set()
     hanging.answer.set()
     await _settle()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("before", [0, 1, 2], ids=["reply-first", "between", "last"])
+async def test_an_order_recorded_in_parts_and_reported_whole_is_booked_once(
+    engine: _Engine, before: int
+) -> None:
+    for step in range(3):
+        if step == before:
+            await _reduce(engine, None, 50.0)
+        if step < 2:
+            await engine.close(
+                exit_price=50.0, exit_qty=0.5, commission=0.0, trade_id=str(step)
+            )
+        if step >= before:
+            await engine.check()
+            assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+@pytest.mark.parametrize("cut", ["row-write", "day-total-write"])
+async def test_a_close_cut_off_and_retried_is_booked_once(
+    engine: _Engine, cut: str
+) -> None:
+    await engine.check()
+    engine.pm.max_daily_loss_pct = 0.05
+
+    async def hang(*_: Any, **__: Any) -> None:
+        await asyncio.sleep(60)
+
+    method = "update_position" if cut == "row-write" else "update_daily_pnl"
+    with patch.object(position_module.position_client, method, hang):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_reduce(engine, "P1", 50.0), 0.05)
+    await _reduce(engine, "P1", 50.0)  # the caller tries again
+    await _sync(engine)
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+    assert await engine.pm.check_daily_loss_limits() is False
+    assert engine.stored() == pytest.approx(STORED - 50.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [0], indirect=True)
+async def test_a_reply_during_the_row_write_is_booked_once(engine: _Engine) -> None:
+    writing, written = asyncio.Event(), asyncio.Event()
+
+    async def slow_write(*_: Any, **__: Any) -> SimpleNamespace:
+        writing.set()
+        await written.wait()
+        return SimpleNamespace(ok=True, error=None)
+
+    with patch.object(position_module.position_client, "update_position", slow_write):
+        closing = asyncio.create_task(engine.close(exit_price=50.0, commission=0.0))
+        await asyncio.wait_for(writing.wait(), 1)
+        await _reduce(engine, "P1", 50.0)
+        assert float(engine.pm._fill_ledger[engine.day]) == STORED - 50.0
+        written.set()
+        await closing
+    assert engine.stored() == pytest.approx(STORED - 50.0)

@@ -230,7 +230,9 @@ class PositionManager:
         # Open writes per day; the value is False once another write of that day overlapped (#1045).
         self._open_day_writes: dict[str, dict[object, bool]] = {}
         self._catch_up_task: asyncio.Task[None] | None = None
-        # Closes booked without a position row: exit order id -> (day, P&L, quantity).
+        # Exit order id -> quantity whose P&L position rows have booked in the day ledger.
+        self._row_booked_exits: dict[str, Decimal] = {}
+        # Exit order id -> (day, P&L, quantity) booked without a position row.
         self._rowless_closes: dict[str, tuple[str, Decimal, Decimal]] = {}
         self._store_reachable = False
         self._store_health_task: asyncio.Task[None] | None = None
@@ -1487,29 +1489,27 @@ class PositionManager:
         if getattr(result, "ok", True) is False:
             logger.error("Merged ledger write for %s not confirmed; will retry", day)
 
-    async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
-        """Add a fill to the day's ledger, seeding it from the store first.
+    async def _load_day(self, day: str) -> None:
+        """Seed the day's ledger from the store when it is not loaded yet."""
+        if day in self._fill_ledger:
+            return
+        try:
+            stored = await position_client.get_daily_pnl(day)
+        except Exception as exc:
+            stored = None
+            logger.error("Failed to read daily P&L for %s: %s", day, exc)
+        # Re-check after the await: a concurrent seed must not be overwritten.
+        if day not in self._fill_ledger and stored is not None:
+            self._seed_ledger(day, stored)
 
-        Returns False (nothing persisted) while the stored value is unknown;
-        the delta is kept and added when the day is seeded.
-        """
+    def _add_to_ledger(self, day: str, delta: Decimal) -> bool:
+        """Add to the day's total, or hold the value until the day is seeded (False)."""
         if day not in self._fill_ledger:
-            try:
-                stored = await position_client.get_daily_pnl(day)
-            except Exception as exc:
-                stored = None
-                logger.error("Failed to read daily P&L for %s: %s", day, exc)
-            # Re-check after the await: a concurrent seed must not be overwritten.
-            if day not in self._fill_ledger:
-                if stored is None:
-                    self._pending_fills[day] = (
-                        self._pending_fills.get(day, Decimal("0")) + delta
-                    )
-                    logger.error(
-                        "Daily P&L for %s unseeded; fill held, not persisted", day
-                    )
-                    return False
-                self._seed_ledger(day, stored)
+            self._pending_fills[day] = (
+                self._pending_fills.get(day, Decimal("0")) + delta
+            )
+            logger.error("Daily P&L for %s unseeded; fill held, not persisted", day)
+            return False
         self._fill_ledger[day] += delta
         # The store lacks this value until a write is confirmed; a failed write is repeated on refresh (#1045).
         self._unpersisted_days.add(day)
@@ -1517,42 +1517,48 @@ class PositionManager:
             self.daily_pnl = float(self._fill_ledger[day])
         return True
 
+    async def _apply_to_ledger(self, day: str, delta: Decimal) -> bool:
+        """Add a fill to the day's ledger, seeding it from the store first.
+
+        Returns False (nothing persisted) while the stored value is unknown;
+        the delta is kept and added when the day is seeded.
+        """
+        await self._load_day(day)
+        return self._add_to_ledger(day, delta)
+
     async def _book_rowless_close(
         self, exit_order_id: str, pnl: Decimal, quantity: Decimal
     ) -> None:
-        """Book a reduce fill that has no known position row, once per exit order.
+        """Book the part of a reduce order that no position row has booked, once per order.
 
         Nothing is written here: a slow write would make the caller repeat the
         update. The day is on the unconfirmed list; the next sync or loss check
         stores it.
         """
-        if exit_order_id in self._rowless_closes:
-            return
         day = datetime.now(UTC).date().isoformat()
-        await self._apply_to_ledger(day, pnl)
-        # Asked only now: a row can take the same fill while the day total is being read.
-        if exit_order_id in self._recorded_exit_order_ids:
-            await self._apply_to_ledger(day, -pnl)
-        elif exit_order_id:
-            self._rowless_closes[exit_order_id] = (day, pnl, quantity)
-
-    async def _replace_rowless_close(
-        self, exit_order_id: str, quantity: Decimal
-    ) -> None:
-        """Take back the part of a rowless booking that a position row now books itself."""
-        booked = self._rowless_closes.pop(exit_order_id, None)
-        if booked is None:
+        await self._load_day(day)
+        # No await from here on: a row that books the same order cannot come in between.
+        rest = quantity - self._row_booked_exits.get(exit_order_id, Decimal("0"))
+        if rest <= 0 or exit_order_id in self._rowless_closes:
             return
-        day, pnl, open_quantity = booked
-        if quantity < open_quantity:
-            part = pnl * quantity / open_quantity
-            self._rowless_closes[exit_order_id] = (
-                day,
-                pnl - part,
-                open_quantity - quantity,
-            )
-            pnl = part
-        await self._apply_to_ledger(day, -pnl)
+        pnl = pnl * rest / quantity
+        self._add_to_ledger(day, pnl)
+        if exit_order_id:
+            self._rowless_closes[exit_order_id] = (day, pnl, rest)
+
+    def _row_booked_exit(self, exit_order_id: str, quantity: Decimal) -> None:
+        """Note what a row booked for an exit order; take that part of a rowless booking back."""
+        self._row_booked_exits[exit_order_id] = (
+            self._row_booked_exits.get(exit_order_id, Decimal("0")) + quantity
+        )
+        rowless = self._rowless_closes.pop(exit_order_id, None)
+        if rowless is None:
+            return
+        day, pnl, rest = rowless
+        part = pnl * min(quantity, rest) / rest
+        if quantity < rest:
+            self._rowless_closes[exit_order_id] = (day, pnl - part, rest - quantity)
+        self._add_to_ledger(day, -part)
 
     async def update_position_risk_orders(
         self,
@@ -1946,9 +1952,9 @@ class PositionManager:
                 if fee_known
                 else Decimal("0")
             )
-            if gross_pnl is not None:
-                await self._replace_rowless_close(str(exit_order_id or ""), close_qty)
             seeded = await self._apply_to_ledger(booking_day, fill_value)
+            if exit_order_id and gross_pnl is not None:
+                self._row_booked_exit(str(exit_order_id), close_qty)
             if seeded:
                 await self._persist_merged(booking_day, Decimal("0"))
                 if booking_day == self._daily_pnl_date.isoformat():

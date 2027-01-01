@@ -16,6 +16,7 @@ import pytest
 
 import tradeengine.dispatcher as dispatcher_module
 import tradeengine.position_manager as position_module
+import tradeengine.strategy_position_reconciler as reconciler_module
 from tradeengine.dispatcher import Dispatcher, OCOManager
 from tradeengine.exchange_truth_store import ExchangeTruthStore
 from tradeengine.external_close_fills import (
@@ -233,6 +234,7 @@ def engine(request: pytest.FixtureRequest) -> Iterator[_Engine]:
             built.spm, "_update_strategy_position_closure", side_effect=built.journal
         ),
         patch.object(built.pm, "_export_position_closed_metrics", AsyncMock()),
+        patch.object(reconciler_module, "_LEG_LOOK_SECONDS", 0.01),
     ):
         yield built
     execution_event_publisher._published_idempotency_keys.clear()
@@ -367,13 +369,24 @@ async def test_an_unreadable_exit_order_keeps_the_reasons_of_before(
     assert _reasons(engine.closed) == {"no_exchange_position"}
 
 
+def _after_look(engine: _Engine, *steps: Any) -> Any:
+    """Patch the wait between two looks: each look runs the next of ``steps``, then nothing."""
+    left = list(steps)
+
+    async def look(_seconds: float) -> None:
+        if left:
+            await left.pop(0)()
+
+    return patch.object(
+        reconciler_module, "asyncio", SimpleNamespace(sleep=AsyncMock(side_effect=look))
+    )
+
+
 @pytest.mark.asyncio
-async def test_a_pass_before_the_leg_is_read_waits_once(engine: _Engine) -> None:
+async def test_a_leg_read_during_the_pass_names_the_rows(engine: _Engine) -> None:
     await engine.restart()
-    await engine.reconcile_strategy_rows()
-    assert engine.closed == []
-    await engine.leg_fills("take_profit")
-    await engine.reconcile_strategy_rows()
+    with _after_look(engine, lambda: engine.leg_fills("take_profit")):
+        await engine.reconcile_strategy_rows()
     assert len(engine.closed) == ROWS
     assert _reasons(engine.closed) == {"take_profit"}
 
@@ -391,28 +404,164 @@ async def test_a_pass_while_the_exit_order_is_read_waits(engine: _Engine) -> Non
     await engine.restart()
     fill = asyncio.create_task(engine.leg_fills("stop_loss"))
     assert await asyncio.to_thread(started.wait, 5)
-    await engine.reconcile_strategy_rows()
-    seen = list(engine.closed)
-    release.set()
-    await fill
-    assert seen == []
-    await engine.reconcile_strategy_rows()
+
+    async def finish() -> None:
+        assert engine.closed == []
+        release.set()
+        await fill
+
+    with _after_look(engine, finish):
+        await engine.reconcile_strategy_rows()
     assert len(engine.closed) == ROWS
     assert _reasons(engine.closed) == {"stop_loss"}
 
 
 @pytest.mark.asyncio
-async def test_a_pair_that_stays_active_holds_the_rows_for_one_pass_only(
+async def test_a_pair_that_stays_active_holds_the_rows_for_ten_looks_only(
     engine: _Engine,
 ) -> None:
     await engine.restart()
-    await engine.reconcile_strategy_rows()
-    assert engine.closed == []
-    await engine.reconcile_strategy_rows()
+    with _after_look(engine) as clock:
+        await engine.reconcile_strategy_rows()
+    assert clock.sleep.await_count == 10
     assert len(engine.closed) == ROWS
     assert sum(float(r["realized_pnl"]) for r in engine.closed) == pytest.approx(
         PROFIT - FEE, abs=1e-6
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", [3, ROWS], indirect=True)
+async def test_an_entry_during_the_wait_closes_every_old_row_at_once(
+    engine: _Engine,
+) -> None:
+    """Closed by hand with the pair still active, then entered again on the same side."""
+    old = set(engine.spm.strategy_positions)
+    await engine.restart()
+
+    async def enter() -> None:
+        assert engine.closed == []
+        engine.spm.strategy_positions["new"] = {
+            **engine.spm.strategy_positions["sp0"],
+            "strategy_position_id": "new",
+            "position_id": "PN",
+            "entry_time": datetime.now(UTC),
+        }
+        engine.held = QUANTITY
+        await engine.store.update_from_rest(
+            [
+                {
+                    "symbol": "ETHUSDT",
+                    "positionSide": "SHORT",
+                    "positionAmt": str(-QUANTITY),
+                }
+            ],
+            [],
+        )
+
+    with _after_look(engine, enter) as clock:
+        await engine.reconcile_strategy_rows()
+    assert clock.sleep.await_count == 1
+    assert {r["strategy_position_id"] for r in engine.closed} == old
+    assert _reasons(engine.closed) == {"no_exchange_position"}
+    assert sum(float(r["gross_realized_pnl"]) for r in engine.closed) == pytest.approx(
+        PROFIT * len(old) / ROWS, abs=1e-6
+    )
+    assert set(engine.spm.strategy_positions) == {"new"}
+    assert engine.spm.strategy_positions["new"]["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_a_row_the_leg_closes_during_the_wait_is_not_closed_again(
+    engine: _Engine,
+) -> None:
+    await engine.restart()
+
+    async def owner_closes() -> None:
+        engine.spm.strategy_positions.pop("sp0")
+        await engine.leg_fills("take_profit")
+
+    with _after_look(engine, owner_closes):
+        await engine.reconcile_strategy_rows()
+    assert len(engine.closed) == ROWS - 1
+    assert "sp0" not in {r["strategy_position_id"] for r in engine.closed}
+    assert _reasons(engine.closed) == {"take_profit"}
+    assert sum(float(r["exit_quantity"]) for r in engine.closed) == pytest.approx(0.494)
+    gross = sum(float(r["gross_realized_pnl"]) for r in engine.closed)
+    sp0 = PROFIT / ROWS - 19 * 0.5 * QUANTITY
+    assert gross == pytest.approx(PROFIT - sp0, abs=1e-4)
+
+
+@pytest.mark.asyncio
+async def test_a_row_reduced_during_the_wait_books_no_made_up_profit(
+    engine: _Engine,
+) -> None:
+    await engine.restart()
+
+    async def reduce() -> None:
+        engine.spm.strategy_positions["sp0"].update(
+            status="partially_closed", exit_quantity=0.005
+        )
+
+    with _after_look(engine, reduce):
+        await engine.reconcile_strategy_rows()
+    assert len(engine.closed) == ROWS
+    assert {r["realized_pnl"] for r in engine.closed} == {None}
+
+
+@pytest.mark.asyncio
+async def test_another_symbol_closes_before_the_wait(engine: _Engine) -> None:
+    await engine.restart()
+    engine.spm.strategy_positions["btc"] = {
+        **engine.spm.strategy_positions["sp0"],
+        "strategy_position_id": "btc",
+        "symbol": "BTCUSDT",
+    }
+    first: list[Any] = []
+
+    async def look() -> None:
+        first.extend(r["strategy_position_id"] for r in engine.closed)
+
+    with _after_look(engine, look):
+        await engine.reconcile_strategy_rows()
+    assert first == ["btc"]
+    assert len(engine.closed) == ROWS + 1
+
+
+@pytest.mark.asyncio
+async def test_the_start_of_the_engine_does_not_wait_for_a_leg(engine: _Engine) -> None:
+    await engine.restart()
+    await engine.store.update_from_rest([], [])
+    with _after_look(engine) as clock:
+        clock.create_task = MagicMock(side_effect=lambda loop, name: loop.close())
+        await engine.strategy_rows.start()
+    assert clock.sleep.await_count == 0
+    assert len(engine.closed) == ROWS
+
+
+@pytest.mark.asyncio
+async def test_a_pass_that_waited_does_not_push_the_next_one_back(
+    engine: _Engine,
+) -> None:
+    rows = engine.strategy_rows
+    rows._running = True
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        rows._running = len(waits) < 4
+
+    clock = SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError)
+    ticks = SimpleNamespace(
+        monotonic=MagicMock(side_effect=[0, 10, 100, 101, 200, 290])
+    )
+    with (
+        patch.object(reconciler_module, "asyncio", clock),
+        patch.object(reconciler_module, "time", ticks),
+        patch.object(rows, "reconcile_once", AsyncMock()),
+    ):
+        await rows._loop()
+    assert waits == [60, 50, 59, 1]
 
 
 @pytest.mark.asyncio

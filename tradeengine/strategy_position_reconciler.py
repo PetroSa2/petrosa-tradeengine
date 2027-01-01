@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +70,9 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_INTERVAL_SECONDS = 60
 _DEFAULT_MIN_AGE_SECONDS = 300  # 5 minutes
+# #1059: how often, and how far apart, a pass looks again for the leg that closed a side.
+_LEG_LOOKS = 10
+_LEG_LOOK_SECONDS = 1.0
 
 
 def _position_age_seconds(position: dict, now: datetime) -> float:
@@ -151,7 +155,6 @@ class StrategyPositionReconciler:
         self._hydrated = persisted_loader is None
         # #1059: whether the side ("SYMBOL_LONG") still has a pair whose filled leg was not read yet.
         self._leg_fill_pending = leg_fill_pending
-        self._waited_sides: set[str] = set()
         self._interval = max(1, int(interval_seconds))
         self._min_age = max(0, int(min_age_seconds))
         self._task: asyncio.Task | None = None  # type: ignore[type-arg]
@@ -172,7 +175,8 @@ class StrategyPositionReconciler:
         self._running = True
         # AC1: startup pass before the periodic loop kicks in so ghosts
         # left over from the previous boot get cleaned up immediately.
-        await self.reconcile_once()
+        # #1059: it does not wait for a leg, so it never holds up the start of the engine.
+        await self.reconcile_once(leg_looks=0)
         self._task = asyncio.create_task(
             self._loop(), name="strategy-position-reconciler"
         )
@@ -194,19 +198,23 @@ class StrategyPositionReconciler:
         logger.info("StrategyPositionReconciler stopped")
 
     async def _loop(self) -> None:
+        took = 0.0
         while self._running:
             try:
-                await asyncio.sleep(self._interval)
+                # #1059: a pass that waited for a leg does not push the next one back.
+                await asyncio.sleep(max(1.0, self._interval - took))
             except asyncio.CancelledError:
                 raise
             if not self._running:
                 break
+            started = time.monotonic()
             try:
                 await self.reconcile_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("StrategyPositionReconciler loop pass failed")
+            took = time.monotonic() - started
 
     async def _hydrate_persisted_rows(self) -> None:
         """#837: load the persisted open rows a restart left out of memory, covered rows only.
@@ -260,8 +268,62 @@ class StrategyPositionReconciler:
             uncovered,
         )
 
-    async def reconcile_once(self) -> dict[str, int]:
+    def _leg_unread(self, pos: dict[str, Any]) -> bool:
+        """Whether a leg may have closed this row's side and its monitor has not named it yet (#1059).
+
+        Not when the side is held again: the old rows then close at once, before an exit for one of
+        them can sell a part of the new position.
+        """
+        side_key = f"{pos.get('symbol')}_{str(pos.get('side', '')).upper()}"
+        return (
+            self._leg_fill_pending is not None
+            and self._leg_fill_pending(side_key)
+            and not _has_matching_exchange_position(pos, self._store.get_positions())
+        )
+
+    async def _evict(
+        self, rows: list[dict[str, Any]], open_positions: list[dict[str, Any]]
+    ) -> int:
+        """Close ``rows``, whose sides were seen flat; returns how many were still there to close."""
+        # Oldest first: the first read per symbol starts early enough to
+        # cover every later ghost on it (fetch_closure's per-pass cache).
+        rows.sort(key=lambda p: position_open_ms(p) or 0)
+        trades_cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
+        evicted = 0
+        for pos in rows:
+            spid = str(pos["strategy_position_id"])
+            closure = await fetch_closure(
+                self._fills_fetcher,
+                pos,
+                open_positions,
+                trades_cache,
+                # #831: positions sharing a symbol and side that all close in this
+                # pass split the fills pro rata; a sibling still open keeps it refused.
+                closing_group=rows,
+            )
+            reason = (
+                leg_exit_reason(str(pos.get("symbol")), closure)
+                or "no_exchange_position"
+            )
+            ok = await self._manager.evict_ghost_position(
+                strategy_position_id=spid,
+                reason=reason,
+                closure=closure,
+            )
+            if ok:
+                strategy_position_ghost_evicted_total.labels(
+                    symbol=str(pos.get("symbol", "unknown")),
+                    side=str(pos.get("side", "unknown")),
+                    reason=reason,
+                ).inc()
+                evicted += 1
+        return evicted
+
+    async def reconcile_once(self, leg_looks: int | None = None) -> dict[str, int]:
         """Run one reconciliation pass.
+
+        The rows to close are chosen once, when their side is seen flat. Only rows whose closing leg
+        may not be read yet wait, at most ``leg_looks`` looks (#1059); every other row closes first.
 
         Returns a summary dict ``{open, ghosts, evicted, skipped_young}``.
         Never raises — exceptions are recorded against the runs counter.
@@ -284,7 +346,6 @@ class StrategyPositionReconciler:
             evicted = 0
             skipped_young = 0
             evictable: list[dict[str, Any]] = []
-            waited, self._waited_sides = self._waited_sides, set()
 
             for pos in open_positions:
                 if _has_matching_exchange_position(pos, exchange_positions):
@@ -296,50 +357,24 @@ class StrategyPositionReconciler:
                     continue
                 if not pos.get("strategy_position_id"):
                     continue
-                side_key = f"{pos.get('symbol')}_{str(pos.get('side', '')).upper()}"
-                if (
-                    self._leg_fill_pending is not None
-                    and side_key not in waited
-                    and self._leg_fill_pending(side_key)
-                ):
-                    # #1059: a leg may have closed the side seconds ago; its monitor names the reason.
-                    # The whole side waits, once, so the fills are still split over all its rows.
-                    self._waited_sides.add(side_key)
-                    continue
                 evictable.append(pos)
 
-            # Oldest first: the first read per symbol starts early enough to
-            # cover every later ghost on it (fetch_closure's per-pass cache).
-            evictable.sort(key=lambda p: position_open_ms(p) or 0)
-            trades_cache: dict[str, tuple[int, list[dict[str, Any]] | str]] = {}
-
-            for pos in evictable:
-                spid = str(pos["strategy_position_id"])
-                closure = await fetch_closure(
-                    self._fills_fetcher,
-                    pos,
-                    open_positions,
-                    trades_cache,
-                    # #831: positions sharing a symbol and side that all close in this
-                    # pass split the fills pro rata; a sibling still open keeps it refused.
-                    closing_group=evictable,
-                )
-                reason = (
-                    leg_exit_reason(str(pos.get("symbol")), closure)
-                    or "no_exchange_position"
-                )
-                ok = await self._manager.evict_ghost_position(
-                    strategy_position_id=spid,
-                    reason=reason,
-                    closure=closure,
-                )
-                if ok:
-                    strategy_position_ghost_evicted_total.labels(
-                        symbol=str(pos.get("symbol", "unknown")),
-                        side=str(pos.get("side", "unknown")),
-                        reason=reason,
-                    ).inc()
-                    evicted += 1
+            for looks_left in range(
+                _LEG_LOOKS if leg_looks is None else leg_looks, -1, -1
+            ):
+                waiting = [p for p in evictable if looks_left and self._leg_unread(p)]
+                due = [p for p in evictable if p not in waiting]
+                evicted += await self._evict(due, open_positions)
+                if not waiting:
+                    break
+                await asyncio.sleep(_LEG_LOOK_SECONDS)
+                # Same rows, newest values. One the leg's own close took keeps its share of the
+                # fills and is not closed again; one opened meanwhile is not among them.
+                held = {
+                    p.get("strategy_position_id"): p
+                    for p in self._manager.get_all_open_strategy_positions()
+                }
+                evictable = [held.get(p["strategy_position_id"], p) for p in waiting]
 
             strategy_position_ghost_gauge.set(ghosts)
             strategy_position_reconcile_runs_total.labels(result="ok").inc()

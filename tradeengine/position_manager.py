@@ -84,7 +84,10 @@ from tradeengine.metrics import (
     total_realized_pnl_usd,
     total_unrealized_pnl_usd,
 )
-from tradeengine.services.execution_event_publisher import execution_event_publisher
+from tradeengine.services.execution_event_publisher import (
+    close_part_id,
+    execution_event_publisher,
+)
 from tradeengine.services.persist_retry_queue import PendingWrite, persist_retry_queue
 
 logger = logging.getLogger(__name__)
@@ -1993,6 +1996,13 @@ class PositionManager:
             client_order_id = record.get("client_order_id") or record.get(
                 "position_id", position_id
             )
+            part_id = close_part_id(
+                "row",
+                exit_order_id,
+                record.get("entry_order_id") or position_id,
+                # closed in one piece: no part, no id
+                trade_id if status == "open" or current_qty < original_qty else None,
+            )
             await execution_event_publisher.publish(
                 event_type="position_closed",
                 strategy_id=str(record.get("strategy_id", "unknown")),
@@ -2003,6 +2013,7 @@ class PositionManager:
                 client_order_id=str(client_order_id),
                 idempotency_key=(
                     f"position_closed:{exit_order_id}:{client_order_id}"
+                    + (f":{part_id}" if part_id else "")
                     if exit_order_id
                     else None
                 ),
@@ -2020,8 +2031,12 @@ class PositionManager:
                     "pnl_from_exchange": exchange_gross is not None and not pnl_unknown,
                     "closure_reason": closure_reason,
                     "candidate_fills": candidate_fills or [],
-                    "pnl": update_data["pnl"],
+                    # #1027: of this part only; without a part id it stays the running total of the row
+                    "pnl": position_data["gross_pnl"]
+                    if part_id
+                    else update_data["pnl"],
                     "fee": float(commission_decimal) if fee_known else None,
+                    **({"trade_id": part_id} if part_id else {}),
                 },
             )
             return position_data

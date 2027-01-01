@@ -41,6 +41,11 @@ Every event carries `decision_id`, `strategy_id`, `order_id`, `event_type`
 include realized P&L and fees; reconciler closes use `pnl_basis=unknown` and omit
 invented P&L. Its idempotency key is `exit_order_id` plus `client_order_id`.
 
+A position closed in several parts sends one event per part. Such an event also carries `trade_id`, the
+same value in the copy of the positions row and in the copy of the strategy position; the value is also the end of
+its idempotency key, and its `pnl` is that of the part. A position closed in one piece, or a part without a known
+exchange trade id, has no `trade_id`; `pnl` of the positions row is then the running total of the row.
+
 Rows are allocated oldest first for the matching symbol and position side. Existing
 event types and their consumers are unchanged; the data-manager round-book consumer
 for `position_closed` is a separate follow-up.

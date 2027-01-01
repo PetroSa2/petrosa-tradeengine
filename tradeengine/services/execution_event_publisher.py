@@ -54,6 +54,40 @@ execution_events_published = Counter(
     ["event_type", "strategy_id", "result"],
 )
 
+# (exit order, position) -> copy -> the trade id each part was reported with -> the id its event carries
+_close_part_ids: dict[tuple[str, str], dict[str, dict[str | None, str | None]]] = {}
+
+
+def close_part_id(copy: str, order_id: Any, position: Any, trade_id: Any) -> str | None:
+    """The ``trade_id`` of one part of a close, the same in both ``position_closed`` copies (#1027).
+
+    ``copy`` is the module that reports the part: "row" or "strategy". Both pass None for a position closed in one
+    piece: its event is named by the order, as before, whichever trades a caller knows.
+    Of several ids joined with commas the last one counts, as in the order lookup; an id with a colon is made up by
+    ``open_row_reconciler`` and counts as none. When one copy has no id, both use what was published first, or
+    data-manager would store one part twice.
+    shortcut: in memory, lost on restart; a part's copy published after it uses its own id.
+    """
+    reported = str(trade_id or "").rpartition(",")[2] or None
+    if reported and ":" in reported:
+        reported = None
+    if not order_id or not position:
+        return reported
+    copies = _close_part_ids.setdefault((str(order_id), str(position)), {})
+    mine = copies.setdefault(copy, {})
+    others = [i for name, ids in copies.items() if name != copy for i in ids.values()]
+    if reported not in mine:
+        if mine and (reported is None or None in mine):
+            part = list(mine.values())[-1]  # the whole order again, not a new part
+        elif reported is None and others:
+            part = others[-1]
+        elif None in others and None not in mine.values():
+            part = None
+        else:
+            part = reported
+        mine[reported] = part
+    return mine[reported]
+
 
 class ExecutionEventPublisher:
     """Lazy-connect publisher for execution.events.<strategy_id>.

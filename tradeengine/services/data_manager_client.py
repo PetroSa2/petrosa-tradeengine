@@ -150,6 +150,11 @@ class _CircuitBreaker:
                 self.state = CircuitState.OPEN
                 self.opened_at = time.monotonic()
 
+    def release(self) -> None:
+        """Give back the slot of a recovery probe its caller cut off; else no call would ever get through."""
+        if self.state is CircuitState.HALF_OPEN and self.half_open_calls > 0:
+            self.half_open_calls -= 1
+
 
 class BaseDataManagerClient:
     """
@@ -233,6 +238,19 @@ class BaseDataManagerClient:
                 "data-manager retry storm mitigation: circuit open; request suppressed"
             )
             raise
+        try:
+            return await self._send_with_retries(method, path, json_body, params)
+        except asyncio.CancelledError:
+            self._circuit.release()
+            raise
+
+    async def _send_with_retries(
+        self,
+        method: str,
+        path: str,
+        json_body: Any | None,
+        params: dict[str, Any] | None,
+    ) -> dict[str, Any]:
         client = await self._get_client()
         last_exc: Exception | None = None
         for attempt in range(self.max_retries):

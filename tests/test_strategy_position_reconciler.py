@@ -397,9 +397,9 @@ class TestLifecycle:
         original = recon.reconcile_once
         counter = {"n": 0}
 
-        async def _wrapped() -> dict[str, int]:
+        async def _wrapped(**options: int) -> dict[str, int]:
             counter["n"] += 1
-            return await original()
+            return await original(**options)
 
         recon.reconcile_once = _wrapped  # type: ignore[assignment]
         await recon.start()

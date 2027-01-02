@@ -1156,7 +1156,8 @@ class StrategyPositionManager:
         reconcile loop.
         """
         position = self.strategy_positions.get(strategy_position_id)
-        if position is None:
+        # #1059: the engine's own close may have booked the row since the pass chose it.
+        if position is None or position.get("status") == "closed":
             return False
 
         if closure is None:
